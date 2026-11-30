@@ -590,14 +590,14 @@ describe("Phase 3 Cross-Module E2E Wiring — Default Worker (fetch, email, queu
     ).first<{ kind: string; reference: string }>();
     expect(customDlqRow).toEqual({ kind: "email_event", reference: "dlq-custom-ev-001" });
 
-    // Maintenance queue fails closed (retryAll) until Phase 4
-    const maintMsg = createMockQueueMessage("maint-1", { taskId: "mnt_1" });
-    const maintBatch = createMockMessageBatch("rezolv-maintenance", [maintMsg.message]);
-    const maintCtx = createTrackingExecutionContext();
-    await worker.queue!(maintBatch.batch, wiredEnv, maintCtx.ctx);
-    await maintCtx.drain();
-    expect(maintBatch.isRetryAllCalled()).toBe(true);
-    expect(maintMsg.isAcked()).toBe(false);
+    // Unknown queues fail closed (retryAll) so messages are never silently dropped
+    const unknownMsg = createMockQueueMessage("unk-1", { taskId: "unk_1" });
+    const unknownBatch = createMockMessageBatch("rezolv-unknown-queue", [unknownMsg.message]);
+    const unknownCtx = createTrackingExecutionContext();
+    await worker.queue!(unknownBatch.batch, wiredEnv, unknownCtx.ctx);
+    await unknownCtx.drain();
+    expect(unknownBatch.isRetryAllCalled()).toBe(true);
+    expect(unknownMsg.isAcked()).toBe(false);
 
     // -----------------------------------------------------------------------
     // 8. Fail-closed master secret validation on worker.email and worker.queue
