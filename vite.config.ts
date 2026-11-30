@@ -17,6 +17,7 @@ export default defineConfig({
   build: {
     outDir: path.resolve(rootDir, "dist/client"),
     emptyOutDir: true,
+    assetsInlineLimit: 0,
     sourcemap: process.env.VITE_SOURCEMAP === "true" ? "hidden" : false,
   },
   server: {

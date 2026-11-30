@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Rezolv Contributors
+
 name: CI
 
 on:
@@ -44,15 +47,12 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Verify Bend 2 proofs via Lean BendTT kernel (--verdict)
-        if: ${{ hashFiles('formal/PROOF.bend') != '' }}
         run: nix develop --command bend formal/PROOF.bend --verdict
       - name: Verify extracted Tier 1 ESM kernels & Tier 2 oracle have zero drift
-        if: ${{ hashFiles('scripts/build-formal.mjs') != '' }}
         run: |
           nix develop --command node scripts/build-formal.mjs --check --tier2-oracle
           git diff --exit-code src/core/generated/
       - name: Run Bend <-> TypeScript differential tests
-        if: ${{ hashFiles('tests/formal-differential/*.test.ts') != '' }}
         run: npm run test:formal-diff
 
   schema-config-security:
@@ -99,7 +99,6 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Run Web Vitest suite (Testing Library + vitest-axe)
-        if: ${{ hashFiles('src/web/**/*.test.ts', 'src/web/**/*.test.tsx', 'tests/web/**/*.test.ts', 'tests/web/**/*.test.tsx') != '' }}
         run: npm run test:web
 
   governance-audit:
@@ -147,11 +146,8 @@ jobs:
       - run: npm ci
       - name: Build SPA client bundle
         run: npm run build
-      - name: Enforce bundle size budgets
-        if: ${{ hashFiles('scripts/check-bundle-size.mjs') != '' }}
-        run: node scripts/check-bundle-size.mjs
-      - name: Verify Wrangler Worker bundle dry-run
-        run: npx wrangler deploy --dry-run
+      - name: Enforce client chunk & Worker bundle size budgets
+        run: npm run bundle:check
 
   e2e:
     name: 10. Browser E2E Suite (Playwright)
@@ -166,17 +162,15 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Install Playwright Chromium
-        if: ${{ hashFiles('e2e/**/*.spec.ts') != '' }}
         run: npx playwright install --with-deps chromium
       - name: Build SPA & run Playwright E2E suite
-        if: ${{ hashFiles('e2e/**/*.spec.ts') != '' }}
         run: |
           cp .dev.vars.local.example .dev.vars
           npm run build
           npm run db:migrate:local
           npm run test:e2e
       - name: Upload Playwright report on failure
-        if: failure() && hashFiles('e2e/**/*.spec.ts') != ''
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: playwright-report

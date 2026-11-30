@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Rezolv Contributors
+
+name: Formal Verification (Bend 2)
+
+on:
+  pull_request:
+    paths:
+      - "formal/**"
+      - "scripts/build-formal.mjs"
+      - "src/core/**"
+      - "tests/formal-differential/**"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/formal-verify.yml"
+  push:
+    branches: [main]
+    paths:
+      - "formal/**"
+      - "scripts/build-formal.mjs"
+      - "src/core/**"
+      - "tests/formal-differential/**"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/formal-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-bend:
+    name: Bend 2 Proofs, Tier 1 Extraction & Differential Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v30
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Verify Bend 2 proofs via Lean BendTT kernel (--verdict)
+        run: nix develop --command bend formal/PROOF.bend --verdict
+      - name: Verify Tier 1 ESM kernels & Tier 2 oracle have zero drift
+        run: |
+          nix develop --command node scripts/build-formal.mjs --check --tier2-oracle
+          git diff --exit-code src/core/generated/
+      - name: Run Bend <-> TypeScript differential test suite
+        run: npm run test:formal-diff
