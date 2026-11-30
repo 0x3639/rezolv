@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: MIT */
+/* SPDX-FileCopyrightText: 2026 Rezolv Contributors */
+
+@layer tokens {
+  :root,
+  [data-theme="light"] {
+    color-scheme: light;
+
+    /* Typography */
+    --font-sans: "Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+    --weight-regular: 400;
+    --weight-bold: 700;
+    --weight-black: 900;
+
+    --text-display: 2rem;
+    --text-page-title: 1.75rem;
+    --text-kpi: 1.5rem;
+    --text-panel-title: 1.25rem;
+    --text-section-title: 1rem;
+    --text-body-lg: 0.9375rem;
+    --text-prose: 0.9375rem;
+    --text-thread-prose: 0.875rem;
+    --text-row-title: 0.875rem;
+    --text-ui: 0.8125rem;
+    --text-meta: 0.75rem;
+    --text-mono: 0.75rem;
+
+    /* Spacing scale (4px..40px) */
+    --space-1: 4px;
+    --space-1-5: 6px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-7: 28px;
+    --space-10: 40px;
+
+    /* Control heights */
+    --control-md: 36px;
+    --control-sm: 28px;
+    --control-icon: 32px;
+    --control-context: 32px;
+    --touch-min: 44px;
+
+    /* Border radii */
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
+    --radius-xl: 12px;
+    --radius-pill: 9999px;
+
+    /* Unified Z-Index scale (10..80, zero collisions) */
+    --z-sticky: 10;
+    --z-mobile-panel: 20;
+    --z-mobile-nav: 30;
+    --z-popover: 40;
+    --z-drawer-backdrop: 50;
+    --z-drawer: 51;
+    --z-sheet: 52;
+    --z-modal: 60;
+    --z-modal-critical: 70;
+    --z-toast: 80;
+
+    /* Surfaces */
+    --bg-canvas: #ffffff;
+    --bg-surface: #f8f8f8;
+    --bg-surface-sunken: #f4f4f4;
+    --bg-surface-hover: #efefef;
+    --bg-surface-elevated: #ffffff;
+    --scrim-bg: rgb(15 17 21 / 52%);
+
+    /* Foreground inks */
+    --fg-primary: #1d1c1d;
+    --fg-secondary: rgb(29 28 29 / 70%);
+    --fg-muted: #696569;
+
+    /* Borders (WCAG 1.4.11 >= 3:1 for interactive controls) */
+    --border-subtle: #dddddd;
+    --border-control: #8c8a8c;
+
+    /* Navigation rail */
+    --rail-bg: #3f0e40;
+    --rail-bg-raised: #4a154b;
+    --rail-fg: rgb(255 255 255 / 90%);
+    --rail-fg-muted: rgb(255 255 255 / 68%);
+    --rail-hover: rgb(255 255 255 / 10%);
+    --rail-active: rgb(255 255 255 / 16%);
+    --rail-border: rgb(255 255 255 / 14%);
+
+    /* Primary & semantic accents */
+    --action-bg: #007a5a;
+    --action-hover: #006a50;
+    --action-fg: #ffffff;
+    --danger-bg: #e01e5a;
+    --danger-hover: #c21e50;
+    --danger-fg: #ffffff;
+    --link-fg: #1264a3;
+    --focus-ring: rgb(18 100 163 / 35%);
+
+    --accent-info: #1264a3;
+    --accent-success: #007a5a;
+    --accent-warning: #c88a1b;
+    --accent-danger: #e01e5a;
+    --accent-violet: #7d2c8a;
+
+    /* Avatars (>= 5.3:1 white text) */
+    --avatar-agent-bg: #1264a3;
+    --avatar-account-bg: #007a5a;
+
+    /* Six semantic badge & banner ink/bg pairs (all >= 4.5:1 AA) */
+    --badge-neutral-ink: #454245;
+    --badge-neutral-bg: #eeeeee;
+    --badge-green-ink: #006a50;
+    --badge-green-bg: #e8f5f0;
+    --badge-amber-ink: #8a6116;
+    --badge-amber-bg: #fcf2db;
+    --badge-red-ink: #c21e50;
+    --badge-red-bg: #fdeaf0;
+    --badge-blue-ink: #1264a3;
+    --badge-blue-bg: #e7f1fa;
+    --badge-violet-ink: #7d2c8a;
+    --badge-violet-bg: #f4eaf5;
+
+    /* Five ticket status dots (paired with sr-only labels) */
+    --status-open: #2bac76;
+    --status-pending: #ecb22e;
+    --status-waiting: #36c5f0;
+    --status-resolved: #616061;
+    --status-closed: #9e9a9f;
+
+    /* Shadows */
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 6%);
+    --shadow-md: 0 6px 18px rgb(0 0 0 / 12%);
+    --shadow-lg: 0 12px 32px rgb(0 0 0 / 20%);
+  }
+
+  [data-theme="dark"] {
+    color-scheme: dark;
+
+    /* Surfaces */
+    --bg-canvas: #1a1d21;
+    --bg-surface: #222529;
+    --bg-surface-sunken: #19171d;
+    --bg-surface-hover: #2b2f36;
+    --bg-surface-elevated: #2a2e34;
+    --scrim-bg: rgb(0 0 0 / 68%);
+
+    /* Foreground inks */
+    --fg-primary: #d1d2d3;
+    --fg-secondary: #ababad;
+    --fg-muted: #9a9da3;
+
+    /* Borders (WCAG 1.4.11 >= 3:1 for interactive controls) */
+    --border-subtle: #3f4147;
+    --border-control: #707378;
+
+    /* Navigation rail */
+    --rail-bg: #19171d;
+    --rail-bg-raised: #222529;
+    --rail-fg: rgb(255 255 255 / 92%);
+    --rail-fg-muted: rgb(255 255 255 / 65%);
+    --rail-hover: rgb(255 255 255 / 8%);
+    --rail-active: rgb(255 255 255 / 14%);
+    --rail-border: rgb(255 255 255 / 12%);
+
+    /* Primary & semantic accents */
+    --action-bg: #007a5a;
+    --action-hover: #006a50;
+    --action-fg: #ffffff;
+    --danger-bg: #e01e5a;
+    --danger-hover: #c21e50;
+    --danger-fg: #ffffff;
+    --link-fg: #1d9bd1;
+    --focus-ring: rgb(29 155 209 / 40%);
+
+    --accent-info: #58b9e8;
+    --accent-success: #2bac76;
+    --accent-warning: #ecb22e;
+    --accent-danger: #f2789d;
+    --accent-violet: #cb9cd6;
+
+    /* Avatars (6.22:1 and 5.34:1 with white text in dark mode too) */
+    --avatar-agent-bg: #1264a3;
+    --avatar-account-bg: #007a5a;
+
+    /* Six semantic badge & banner ink/bg pairs (all >= 4.5:1 AA) */
+    --badge-neutral-ink: #c3c4c6;
+    --badge-neutral-bg: #31353a;
+    --badge-green-ink: #2bac76;
+    --badge-green-bg: #10322a;
+    --badge-amber-ink: #ecb22e;
+    --badge-amber-bg: #332a12;
+    --badge-red-ink: #f2789d;
+    --badge-red-bg: #3a1622;
+    --badge-blue-ink: #58b9e8;
+    --badge-blue-bg: #12293a;
+    --badge-violet-ink: #cb9cd6;
+    --badge-violet-bg: #2d1b33;
+
+    /* Shadows */
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 28%);
+    --shadow-md: 0 8px 22px rgb(0 0 0 / 40%);
+    --shadow-lg: 0 14px 38px rgb(0 0 0 / 56%);
+  }
+
+  @media (max-width: 640px) {
+    :root,
+    [data-theme="light"],
+    [data-theme="dark"] {
+      --text-display: 1.5625rem;
+    }
+  }
+}

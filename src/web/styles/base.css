@@ -1,0 +1,194 @@
+/* SPDX-License-Identifier: MIT */
+/* SPDX-FileCopyrightText: 2026 Rezolv Contributors */
+
+@layer base {
+  :root {
+    font-family: var(--font-sans);
+    font-size: 16px;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--fg-primary);
+    font-size: var(--text-body-lg);
+    font-weight: var(--weight-regular);
+    line-height: 1.46;
+  }
+
+  a {
+    color: var(--link-fg);
+    text-decoration: none;
+  }
+
+  a:hover {
+    text-decoration: underline;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--link-fg);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: var(--badge-blue-bg);
+    color: var(--fg-primary);
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+
+  kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface-sunken);
+    color: var(--fg-secondary);
+    font-size: var(--text-meta);
+    font-weight: var(--weight-bold);
+    line-height: 1;
+  }
+
+  /* Sanitized prose contract matching exact allowlist:
+     p, br, strong, b, em, i, u, ul, ol, li, code, pre, blockquote, a */
+  .thread-body,
+  .kb-prose {
+    max-width: 72ch;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    color: var(--fg-primary);
+  }
+
+  .thread-body {
+    font-size: var(--text-thread-prose);
+    line-height: 1.6;
+  }
+
+  .kb-prose {
+    font-size: var(--text-prose);
+    line-height: 1.65;
+  }
+
+  .thread-body--plain,
+  .kb-prose--plain {
+    white-space: pre-wrap;
+  }
+
+  .thread-body > * + *,
+  .kb-prose > * + * {
+    margin-top: 12px;
+  }
+
+  .kb-prose > * + * {
+    margin-top: 14px;
+  }
+
+  .thread-body p,
+  .kb-prose p {
+    margin: 0;
+  }
+
+  .thread-body strong,
+  .thread-body b,
+  .kb-prose strong,
+  .kb-prose b {
+    font-weight: var(--weight-bold);
+  }
+
+  .thread-body em,
+  .thread-body i,
+  .kb-prose em,
+  .kb-prose i {
+    font-style: italic;
+  }
+
+  .thread-body u,
+  .kb-prose u {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .thread-body ul,
+  .thread-body ol,
+  .kb-prose ul,
+  .kb-prose ol {
+    margin: 0;
+    padding-left: 22px;
+  }
+
+  .thread-body li + li,
+  .kb-prose li + li {
+    margin-top: 4px;
+  }
+
+  .thread-body code,
+  .kb-prose code {
+    font-size: 0.875em;
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-surface-sunken);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .thread-body pre,
+  .kb-prose pre {
+    margin: 0;
+    padding: var(--space-3);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface-sunken);
+    border: 1px solid var(--border-subtle);
+    overflow-x: auto;
+    font-size: var(--text-mono);
+    line-height: 1.5;
+  }
+
+  .thread-body pre code,
+  .kb-prose pre code {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-size: inherit;
+  }
+
+  .thread-body blockquote,
+  .kb-prose blockquote {
+    margin: 0;
+    padding: 2px 0 2px var(--space-3);
+    border-left: 3px solid var(--border-control);
+    color: var(--fg-secondary);
+  }
+
+  .thread-body a,
+  .kb-prose a {
+    color: var(--link-fg);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  @keyframes rezolv-skeleton-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.48;
+    }
+  }
+
+  @keyframes rezolv-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}

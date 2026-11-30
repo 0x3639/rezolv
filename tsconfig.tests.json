@@ -30,6 +30,7 @@
     "tests/**/*.tsx",
     "src/web/**/*.test.ts",
     "src/web/**/*.test.tsx",
+    "src/web/test/**/*.ts",
     "e2e/**/*.ts",
     "drizzle.config.ts",
     "vite.config.ts",
