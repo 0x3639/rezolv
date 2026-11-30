@@ -1,7 +1,7 @@
 version = 1
 SPDX-PackageName = "rezolv"
 SPDX-PackageSupplier = "Rezolv Contributors"
-SPDX-PackageDownloadLocation = "https://github.com/rezolv-help/rezolv"
+SPDX-PackageDownloadLocation = "https://github.com/0x3639/rezolv"
 
 [[annotations]]
 path = [
@@ -29,10 +29,22 @@ path = [
   ".github/**",
   "public/_headers",
   "drizzle/**",
+  "formal/**",
+  "src/core/generated/manifest.json",
+  "src/core/generated/*.d.ts",
+  "src/core/generated/*.d.mts",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Rezolv Contributors"
 SPDX-License-Identifier = "MIT"
+
+# Bend 2 generated Tier 1 .mjs kernels contain MIT-licensed Rezolv domain logic
+# compiled alongside Bend 2's Apache-2.0 JavaScript runtime shim.
+[[annotations]]
+path = ["src/core/generated/*.mjs"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 Rezolv Contributors", "Bend 2 Contributors"]
+SPDX-License-Identifier = "MIT AND Apache-2.0"
 
 # Override docs/** so inline SPDX license examples in architectural specifications
 # are not parsed as per-file license expressions by `reuse lint`.

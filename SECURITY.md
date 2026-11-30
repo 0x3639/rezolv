@@ -17,8 +17,8 @@ Security fixes are released for the current minor release line and `main`:
 
 Use one of the following private channels:
 
-1. **GitHub Private Vulnerability Reporting (Preferred):** Open a private Security Advisory (GHSA) at <https://github.com/rezolv-help/rezolv/security/advisories/new>.
-2. **Security Email (Fallback):** Send an email to **[security@rezolv.help](mailto:security@rezolv.help)**.
+1. **Security Email (Primary):** Send an email to **[security@rezolv.help](mailto:security@rezolv.help)**.
+2. **GitHub Private Vulnerability Reporting (Secondary, once enabled on `0x3639/rezolv`):** Open a private Security Advisory (GHSA) at <https://github.com/0x3639/rezolv/security/advisories/new>.
 
 Please include:
 
@@ -31,7 +31,7 @@ Please include:
 
 - **Acknowledgement:** Within **72 hours** of receiving your report.
 - **Triage & Assessment:** Within **7 days**, including confirmation, severity assessment (CVSS v3.1), and an initial remediation timeline.
-- **Coordinated Disclosure & CVE Assignment:** For confirmed vulnerabilities, `@rezolv-help/security` coordinates a patched release and requests a CVE identifier through the **GitHub CVE Numbering Authority (CNA)** via GitHub Security Advisories before public disclosure.
+- **Coordinated Disclosure & CVE Assignment:** For confirmed vulnerabilities, `@0x3639` coordinates a patched release and requests a CVE identifier through the **GitHub CVE Numbering Authority (CNA)** via GitHub Security Advisories before public disclosure.
 
 ## Scope & Shared Responsibility
 

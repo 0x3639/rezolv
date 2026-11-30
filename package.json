@@ -8,7 +8,10 @@
   "homepage": "https://rezolv.help",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/rezolv-help/rezolv.git"
+    "url": "git+https://github.com/0x3639/rezolv.git"
+  },
+  "bugs": {
+    "url": "https://github.com/0x3639/rezolv/issues"
   },
   "engines": {
     "node": ">=22.13.0"
@@ -30,10 +33,11 @@
     "test": "vitest run",
     "test:worker": "vitest run",
     "test:web": "vitest run --config vitest.web.config.ts",
-    "test:formal-diff": "vitest run tests/formal-differential",
-    "test:differential": "vitest run tests/formal-differential",
+    "test:formal-diff": "vitest run --config vitest.formal.config.ts",
+    "test:differential": "vitest run --config vitest.formal.config.ts",
     "test:e2e": "playwright test",
     "formal:verify": "node scripts/build-formal.mjs --check",
+    "formal:build": "node scripts/build-formal.mjs --verify --tier1 --tier2-oracle",
     "deploy:dry-run": "wrangler deploy --dry-run"
   },
   "dependencies": {

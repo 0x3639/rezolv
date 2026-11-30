@@ -53,7 +53,7 @@ Every authored source file, formal proof, static script, and helper script must 
 
 Rezolv enforces security and domain invariants across 7 Bend 2 modules (`authz`, `ticket_sla`, `mail_delivery`, `mail_inbound`, `net_html`, `privacy_graph`, `crypto_fle`):
 
-- **Human-Owned Specification Boundary:** `formal/LAWS.bend`, `formal/**/LAWS.bend`, and `src/core/adapters/**` are protected in `.github/CODEOWNERS` by `@rezolv-help/formal-methods` and `@rezolv-help/maintainers`.
+- **Human-Owned Specification Boundary:** `formal/LAWS.bend`, `formal/**/LAWS.bend`, and `src/core/adapters/**` are protected in `.github/CODEOWNERS` by `@0x3639`.
 - **Never Weaken Laws to Pass CI:** Do not relax a `law` statement, add `@unsafe` escapes, or bypass an adapter to work around a failing proof. If a specification invariant legitimately changes, open an RFC issue first per [GOVERNANCE.md](./GOVERNANCE.md).
 - **Reproducible Verification & Zero Extraction Drift:** Whenever modifying `formal/**` or `src/core/**`, run the pinned Nix devShell verification flow and commit regenerated Tier 1 outputs:
   ```bash

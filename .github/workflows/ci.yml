@@ -49,8 +49,7 @@ jobs:
       - name: Verify extracted Tier 1 ESM kernels & Tier 2 oracle have zero drift
         if: ${{ hashFiles('scripts/build-formal.mjs') != '' }}
         run: |
-          nix develop --command node scripts/build-formal.mjs --tier1
-          nix develop --command node scripts/build-formal.mjs --tier2-oracle
+          nix develop --command node scripts/build-formal.mjs --check --tier2-oracle
           git diff --exit-code src/core/generated/
       - name: Run Bend <-> TypeScript differential tests
         if: ${{ hashFiles('tests/formal-differential/*.test.ts') != '' }}

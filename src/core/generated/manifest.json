@@ -1,0 +1,76 @@
+{
+  "bendVersion": "2.0.40",
+  "rootProof": "formal/PROOF.bend",
+  "sources": {
+    "formal/LAWS.bend": "2334d2e608e00e386cc530ae3249ead89d4f3f468fcd31d04e376b4eaeedec14",
+    "formal/PROOF.bend": "94efa07b2984f4210bce3b95011f189285c77678e483f8fbcd3acbfc9a9d34cc",
+    "formal/Prelude.bend": "1f710ac49bb4e0ab714b1dbcc6d35bfb36319132d1bc586636814b22ad61e7f4",
+    "formal/ProofLemmas.bend": "fce87431808e9458d2a3478339ddb030cd3f1723c7f71cc44bc6e91e05d019fc",
+    "formal/authz/Authz.bend": "5297ab3fb6e564488bf47e79c817a5eb659f443f23423ab03881d8c9710e126e",
+    "formal/authz/LAWS.bend": "65fc26cd95dbc63afe48ec298a038b91ab2e2ee0ae059a464309750d3bbe37b7",
+    "formal/authz/PROOF.bend": "753d7425fa39db15efc0371760c66c7daad595fae1904d28d592df3e54a42110",
+    "formal/crypto_fle/CryptoFle.bend": "7a9878d633e357a7fbfe4e3e0eaf48add8517b6d65fac876be318538560c8dec",
+    "formal/crypto_fle/LAWS.bend": "2344f14ee4e8979f32cf6f164783cb98e8ca593b3f22e2708aded43efa7e385d",
+    "formal/crypto_fle/PROOF.bend": "fb30b09673b740faa23956d1ba4e37f17331dbd3be34479671ec5183b4e1e578",
+    "formal/mail_delivery/LAWS.bend": "300d5ef842b74b336634600aa33c929af302966293ea6dde464f3eda282275de",
+    "formal/mail_delivery/MailDelivery.bend": "ad0ca6c0a8c2b99093ca45d3b8a8d4fe397f9034a9047ab43f0809e5499719f2",
+    "formal/mail_delivery/PROOF.bend": "e8c3f35baaa5b5b0998bc5f8727b56de5a874726f619a3276c3173473d2c4530",
+    "formal/mail_inbound/LAWS.bend": "64dce7d3823db1210ada8118db2072ae278af2aa794b674e447bbbee16406b31",
+    "formal/mail_inbound/MailInbound.bend": "531c1bb0ca616a2300a7322a9bba2bcbee2988aaa7cc3cea29d730a9f9142df0",
+    "formal/mail_inbound/PROOF.bend": "81797d7cab89496f8ea9869c333d6e44dd0ea0744195d3ccf6c97190eff305cf",
+    "formal/net_html/LAWS.bend": "205d5ab537584de5755f551e1069387c01509bafc65811f3ea52f7ee94dd9c4e",
+    "formal/net_html/PROOF.bend": "27dbd8599cbd9a481e8608e496287b205fafd568698905d57ff7211ed3494409",
+    "formal/net_html/Sanitizer.bend": "3a12380724a2c0d6a301aeaa3ec4d87058d2633659034dbbba04fe1f6f874fba",
+    "formal/net_html/Ssrf.bend": "94ea4111e4f6f0348a606a148eef2b76971d93a341b4f242b13a1ad3a8bc9061",
+    "formal/privacy_graph/LAWS.bend": "fcf06f6823800e538b5236bd56048133100e8e48381fc41f3df2a4d4c9dcb8f0",
+    "formal/privacy_graph/PROOF.bend": "7688193d91742bb371d191fddec92823d64c7b76a5d56eba26d29aa62dc71c40",
+    "formal/privacy_graph/PrivacyGraph.bend": "972ee6b7f6d1aac009b1de93a448268324dfbd37361386309236c9c0620c2158",
+    "formal/ticket_sla/LAWS.bend": "58808566f5ecce847f484f6679631bf7d84dde854681a9004300d61248674215",
+    "formal/ticket_sla/PROOF.bend": "8421ecfa3b2ca5fd945fa84c3155d0ac9aaa125f43be69ea4a4e6c3d2c406c5f",
+    "formal/ticket_sla/TicketSla.bend": "35b1a69b937e4ecdc32ef7e17958b0cbd225f7c5712c4eaa0d98b4bfc516b86f"
+  },
+  "tier1": {
+    "src/core/generated/authz.mjs": {
+      "name": "authz",
+      "source": "formal/authz/Authz.bend",
+      "sha256": "39259b4c11700fe2c27367e85a53a579d56403e42d46221b29360dca1460419a",
+      "bytes": 17960
+    },
+    "src/core/generated/ticket_sla.mjs": {
+      "name": "ticket_sla",
+      "source": "formal/ticket_sla/TicketSla.bend",
+      "sha256": "9de515b37d178e2e9064847b6ddbec6603e96cb8937f3116a76b9ceb07c7b707",
+      "bytes": 23869
+    },
+    "src/core/generated/mail_delivery.mjs": {
+      "name": "mail_delivery",
+      "source": "formal/mail_delivery/MailDelivery.bend",
+      "sha256": "2bfa94684de1db619ab08a727fcce6d2d70e27c4f2d1f501665cfe1b18664c72",
+      "bytes": 16164
+    },
+    "src/core/generated/mail_inbound.mjs": {
+      "name": "mail_inbound",
+      "source": "formal/mail_inbound/MailInbound.bend",
+      "sha256": "80cd2701910861260db3e523607a56e1af6b9efe6b46c50a5052528cad38ea71",
+      "bytes": 13591
+    },
+    "src/core/generated/ssrf.mjs": {
+      "name": "ssrf",
+      "source": "formal/net_html/Ssrf.bend",
+      "sha256": "bffbce0e89390181f5bbf416752d0e4cddc0a3a74bf788782869a22f670d8ec4",
+      "bytes": 22050
+    },
+    "src/core/generated/privacy_graph.mjs": {
+      "name": "privacy_graph",
+      "source": "formal/privacy_graph/PrivacyGraph.bend",
+      "sha256": "69dec5e9b73657c1d58439d5622dd1093bb505ff90dd42694d9a5825b760bfa5",
+      "bytes": 32084
+    },
+    "src/core/generated/crypto_fle.mjs": {
+      "name": "crypto_fle",
+      "source": "formal/crypto_fle/CryptoFle.bend",
+      "sha256": "4c0a23772c16efbeb61150b6423de18a96474e1c4ff648f961fcf462ba4f282b",
+      "bytes": 15146
+    }
+  }
+}

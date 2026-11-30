@@ -10,20 +10,20 @@ Anyone who participates in the project by opening issues, reporting bugs, review
 
 ### Triager
 
-Trusted community members granted issue-triage permissions (labeling, closing duplicates, requesting reproduction steps, moderating Discussions) by `@rezolv-help/maintainers`.
+Trusted community members granted issue-triage permissions (labeling, closing duplicates, requesting reproduction steps, moderating Discussions) by project maintainers (`@0x3639`).
 
 ### Committer
 
 Sustained contributors with a demonstrated track record of high-quality reviews and contributions across one or more areas (backend/D1, security/FLE, frontend/a11y, email/ops, or Bend 2 formal verification). Committers may review PRs and merge non-RFC changes once all required checks and CODEOWNERS reviews pass.
 
-### Maintainer (`@rezolv-help/maintainers`)
+### Maintainer (`@0x3639`)
 
 Project stewards responsible for overall architecture, security disclosures, releases, repository administration, and enforcing the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
 - **Minimum Maintainer Continuity (Bus-Factor Floor):** Rezolv requires **at least 2 active maintainers** with repository administration, release-signing, and security-advisory access so no single individual is a single point of failure. If active maintainer count ever drops below 2, recruiting and onboarding an additional maintainer becomes the highest governance priority.
-- **Specialist Review Teams:**
-  - `@rezolv-help/security` — owns cryptographic/FLE code, authentication/CSRF, SSRF/sanitization, and `SECURITY.md` vulnerability response.
-  - `@rezolv-help/formal-methods` — owns `formal/LAWS.bend`, `formal/**/LAWS.bend`, Bend 2 proof suites, and `src/core/adapters/**`.
+- **Specialist Review Areas:**
+  - **Security (`@0x3639`)** — owns cryptographic/FLE code, authentication/CSRF, SSRF/sanitization, and `SECURITY.md` vulnerability response.
+  - **Formal Methods (`@0x3639`)** — owns `formal/LAWS.bend`, `formal/**/LAWS.bend`, Bend 2 proof suites, and `src/core/adapters/**`.
 - **Emeritus Status:** Maintainers stepping back for an extended period (or inactive for 6+ months after check-in) may transition to Emeritus Maintainer status and step down from administrative privileges cleanly without stigma.
 
 ## 2. Decision-Making Process

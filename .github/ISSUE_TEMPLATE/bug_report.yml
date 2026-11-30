@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         Thank you for reporting a bug!
-        **Security vulnerabilities:** Please do **not** open a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/rezolv-help/rezolv/security/advisories/new) or email `security@rezolv.help` per `SECURITY.md`.
+        **Security vulnerabilities:** Please do **not** open a public issue. Use [GitHub Private Vulnerability Reporting](https://github.com/0x3639/rezolv/security/advisories/new) or email `security@rezolv.help` per `SECURITY.md`.
 
   - type: input
     id: version
