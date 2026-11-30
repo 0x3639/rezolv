@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { z } from "zod";
+import * as z from "zod";
 import type { ApiScope, InboxLattice, Principal } from "../../shared/types";
 import authzKernel from "../generated/authz.mjs";
 import type {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assertSafeWebhookDestination,
   assertValidSlackWebhookUrl,
@@ -288,11 +288,75 @@ describe("Security Utilities on workerd — SSRF Classifier & DoH Webhook Guard"
       }),
     });
     expect(ok.resolvedIps).toEqual(["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]);
-    // G2-M11: verify DoH fetch strictly receives AbortSignal timeout and redirect: "error"
+    // G2-M11 / N2: verify DoH fetch strictly receives AbortSignal timeout and workerd-safe redirect: "manual"
     expect(seenInits).toHaveLength(2);
     for (const init of seenInits) {
       expect(init?.signal).toBeInstanceOf(AbortSignal);
-      expect(init?.redirect).toBe("error");
+      expect(init?.redirect).toBe("manual");
+    }
+
+    // N2: DoH 3xx redirect MUST be rejected without following redirects
+    await expect(
+      assertSafeWebhookDestination("https://redirect-doh.partner.org/events", {
+        appUrl: "https://rezolv.help",
+        fetchFn: mockDohFetch(
+          () =>
+            new Response(null, {
+              status: 302,
+              headers: { Location: "https://evil.partner.org/dns" },
+            }),
+        ),
+      }),
+    ).rejects.toMatchObject({ name: "SsrfBlockedError", reason: "dns_resolution_failed" });
+
+    // N1/N2: Real workerd default-fetch path (NO injected fetchFn).
+    // Sanity-check that real workerd Request rejects redirect: "error" with TypeError, then spy on
+    // globalThis.fetch and run EVERY call through real native workerd `fetch` (pre-aborted so zero
+    // network I/O occurs) so any N1 (`Illegal invocation`) or N2 (`redirect: "error"`) regression
+    // throws directly from workerd's native fetch binding.
+    expect(
+      () => new Request("https://cloudflare-dns.com/dns-query", { redirect: "error" }),
+    ).toThrow(TypeError);
+
+    const nativeFetch = globalThis.fetch;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) {
+      try {
+        await Reflect.apply(nativeFetch, this, [
+          input,
+          { ...init, signal: AbortSignal.abort(new DOMException("test-probe", "AbortError")) },
+        ]);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          throw err;
+        }
+      }
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      if (url.origin === "https://cloudflare-dns.com" && url.pathname === "/dns-query") {
+        const qName = url.searchParams.get("name");
+        const qType = url.searchParams.get("type");
+        if (qName === "real-default-fetch.partner.org" && qType === "A") {
+          return dnsJson({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] });
+        }
+        if (qName === "real-default-fetch.partner.org" && qType === "AAAA") {
+          return dnsJson({ Status: 0, Answer: [] });
+        }
+      }
+      return new Response("unexpected outbound fetch", { status: 500 });
+    });
+    try {
+      const realDefaultOk = await assertSafeWebhookDestination(
+        "https://real-default-fetch.partner.org/hook",
+        { appUrl: "https://rezolv.help" },
+      );
+      expect(realDefaultOk.resolvedIps).toEqual(["93.184.216.34"]);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      fetchSpy.mockRestore();
     }
 
     await expect(

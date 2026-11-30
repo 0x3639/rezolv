@@ -2,69 +2,163 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import type { Env } from "../env";
-import { AppError, ERROR_CODES } from "../shared/errors";
-import { applySecurityHeaders } from "../shared/security-headers";
+import { ZodError } from "zod";
+import { sendSystemMail as dispatchSystemMail } from "../mail";
+import {
+  requireDualAuth,
+  requireSessionAuth,
+  secretsMiddleware,
+  securityHeadersMiddleware,
+  type AppEnv,
+  type AppVariables,
+  type RequestWaitUntil,
+  type SessionRecord,
+} from "../middleware";
+import { createAttachmentsRoutes } from "../routes/attachments";
+import { createAuthRoutes, type SystemMailSender } from "../routes/auth";
+import { createCustomersRoutes } from "../routes/customers";
+import { createMailRecoveryRoutes, createReadinessAndDevMailRoutes } from "../routes/mail-recovery";
+import { createOperationsRoutes } from "../routes/operations";
+import { createOrganizationRoutes } from "../routes/organization";
+import { createSavedRepliesRoutes } from "../routes/saved-replies";
+import { createSearchRoutes } from "../routes/search";
+import { createTagsRoutes } from "../routes/tags";
+import { createTicketsRoutes } from "../routes/tickets";
+import { createInboundWebhooksRoutes } from "../routes/webhooks-inbound";
+import { sanitizeLogPayload } from "../security";
+import { AppError, ERROR_CODES, RateLimitedError } from "../shared/errors";
 
-export interface AppVariables {
-  requestId: string;
-}
-
-export interface AppEnv {
-  Bindings: Env;
-  Variables: AppVariables;
-}
+export type { AppEnv, AppVariables, RequestWaitUntil, SessionRecord };
 
 export type RouteRegistrar = (app: Hono<AppEnv>) => void;
 
+export interface CreateAppOptions {
+  readonly registrars?: readonly RouteRegistrar[];
+  readonly includeGlobalRegistrars?: boolean;
+  readonly includeDefaultRoutes?: boolean;
+  readonly sendSystemMail?: SystemMailSender;
+}
+
 const registeredRoutes: RouteRegistrar[] = [];
+const namedRouteRegistrars = new Map<string, RouteRegistrar>();
+
+/**
+ * Default bridge connecting Auth & Organization routes to `src/mail/system-mail.ts`.
+ */
+export const defaultSystemMailSender: SystemMailSender = (env, d1, message) =>
+  dispatchSystemMail(env, d1, message);
 
 /**
  * Registers a route module to be mounted onto the canonical Worker Hono app.
- * Phase 3/4 modules call this or pass registrars directly into createApp().
+ * Phase 4 route modules call this or `registerNamedRoutes` (or pass registrars into `createApp`).
  */
 export function registerRoutes(registrar: RouteRegistrar): void {
   registeredRoutes.push(registrar);
 }
 
-export function createApp(extraRegistrars: readonly RouteRegistrar[] = []): Hono<AppEnv> {
+/**
+ * Registers a named route group idempotently so repeated module evaluation never mounts duplicates.
+ */
+export function registerNamedRoutes(name: string, registrar: RouteRegistrar): void {
+  namedRouteRegistrars.set(name, registrar);
+}
+
+/**
+ * Clears globally registered route modules (for isolated tests).
+ */
+export function clearRegisteredRoutes(): void {
+  registeredRoutes.length = 0;
+  namedRouteRegistrars.clear();
+}
+
+function mountPhase3Routes(app: Hono<AppEnv>, systemMailSender: SystemMailSender): void {
+  // Browser SPA session-only surface `/api/*`
+  app.route("/api/auth", createAuthRoutes({ sendSystemMail: systemMailSender }));
+  app.route("/api/organization", createOrganizationRoutes({ sendSystemMail: systemMailSender }));
+  app.route("/api/tickets", createTicketsRoutes(requireSessionAuth));
+  app.route("/api/customers", createCustomersRoutes(requireSessionAuth));
+
+  // Mount readiness & dev-mail routes BEFORE operations wildcard middleware so every
+  // `/api/operations/*` endpoint executes `requireSessionAuth` once with zero shadowing.
+  app.route("/api/operations", createReadinessAndDevMailRoutes());
+  app.route("/api/operations", createOperationsRoutes());
+
+  app.route("/api/tags", createTagsRoutes(requireSessionAuth));
+  app.route("/api/saved-replies", createSavedRepliesRoutes(requireSessionAuth));
+  app.route("/api/search", createSearchRoutes(requireSessionAuth));
+
+  // M8: Attachments are strictly session-only — NEVER mounted on `/api/v1/*`.
+  app.route("/api/attachments", createAttachmentsRoutes());
+
+  app.route("/api/mail-recovery", createMailRecoveryRoutes());
+  app.route("/api/webhooks", createInboundWebhooksRoutes());
+
+  // Dual-auth programmatic surface `/api/v1/*` (Bearer API key XOR browser session)
+  app.route("/api/v1/tickets", createTicketsRoutes(requireDualAuth));
+  app.route("/api/v1/customers", createCustomersRoutes(requireDualAuth));
+  app.route("/api/v1/tags", createTagsRoutes(requireDualAuth));
+  app.route("/api/v1/saved-replies", createSavedRepliesRoutes(requireDualAuth));
+  app.route("/api/v1/search", createSearchRoutes(requireDualAuth));
+}
+
+export function createApp(
+  registrarsOrOptions: readonly RouteRegistrar[] | CreateAppOptions = [],
+): Hono<AppEnv> {
+  const options: CreateAppOptions = Array.isArray(registrarsOrOptions)
+    ? { registrars: registrarsOrOptions, includeGlobalRegistrars: true }
+    : (registrarsOrOptions as CreateAppOptions);
+
+  const includeGlobal = options.includeGlobalRegistrars !== false;
+  const includeDefaultRoutes = options.includeDefaultRoutes ?? includeGlobal;
+  const extraRegistrars = options.registrars ?? [];
+  const systemMailSender = options.sendSystemMail ?? defaultSystemMailSender;
+
   const app = new Hono<AppEnv>();
 
-  // Post-next() mutable response wrapping guarantees headers are never lost on raw Response returns.
-  app.use("*", async (c, next) => {
-    const requestId = c.req.header("cf-ray") ?? crypto.randomUUID();
-    c.set("requestId", requestId);
-    await next();
+  // 1. Outermost: Request ID assignment + post-next() mutable security header / Cache-Control wrapper.
+  app.use("*", securityHeadersMiddleware);
 
-    if (c.res.status === 101) {
-      return;
-    }
-
-    const res = new Response(c.res.body, c.res);
-    applySecurityHeaders(res.headers);
-    res.headers.set("X-Request-Id", requestId);
-
-    if (c.req.path.startsWith("/api/") && !res.headers.has("Cache-Control")) {
-      res.headers.set("Cache-Control", "private, no-store");
-    }
-
-    c.res = res;
-  });
+  // 2. Fail-closed master secret validation, HKDF keyring initialization, selfHosts & waitUntil capture.
+  app.use("*", secretsMiddleware);
 
   app.onError((err, c) => {
     const requestId = c.get("requestId") ?? crypto.randomUUID();
+
     if (err instanceof AppError) {
       const headers: Record<string, string> = {};
-      if ("retryAfterSeconds" in err && typeof err.retryAfterSeconds === "number") {
+      if (err instanceof RateLimitedError && typeof err.retryAfterSeconds === "number") {
         headers["Retry-After"] = String(Math.max(1, Math.ceil(err.retryAfterSeconds)));
       }
       return c.json(err.toEnvelope(requestId), err.status as ContentfulStatusCode, headers);
     }
-    console.error({
-      event: "unhandled_worker_error",
-      requestId,
-      message: err instanceof Error ? err.message : "unknown_error",
-    });
+
+    if (err instanceof ZodError) {
+      return c.json(
+        {
+          error: {
+            code: ERROR_CODES.VALIDATION_ERROR,
+            message: "Request validation failed.",
+            details: {
+              issues: err.issues.map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message,
+              })),
+            },
+            requestId,
+          },
+        },
+        400,
+      );
+    }
+
+    console.error(
+      sanitizeLogPayload({
+        event: "unhandled_worker_error",
+        requestId,
+        error: err,
+      }),
+    );
+
     return c.json(
       {
         error: {
@@ -81,11 +175,20 @@ export function createApp(extraRegistrars: readonly RouteRegistrar[] = []): Hono
     return c.json({ ok: true, service: "rezolv" }, 200);
   });
 
-  for (const registrar of registeredRoutes) {
-    registrar(app);
-  }
+  // Mount caller-supplied registrars first so test overrides take precedence cleanly.
   for (const registrar of extraRegistrars) {
     registrar(app);
+  }
+  if (includeGlobal) {
+    for (const registrar of namedRouteRegistrars.values()) {
+      registrar(app);
+    }
+    for (const registrar of registeredRoutes) {
+      registrar(app);
+    }
+  }
+  if (includeDefaultRoutes) {
+    mountPhase3Routes(app, systemMailSender);
   }
 
   app.notFound((c) => {

@@ -737,6 +737,8 @@ interface DohResponse {
   readonly Answer?: readonly DohAnswer[];
 }
 
+const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
+
 async function queryDohRecord(
   hostname: string,
   recordType: "A" | "AAAA",
@@ -748,10 +750,18 @@ async function queryDohRecord(
   const response = await fetchFn(queryUrl, {
     method: "GET",
     headers: { Accept: "application/dns-json" },
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new SsrfBlockedError(
+      "dns_resolution_failed",
+      `DoH ${recordType} lookup returned redirect HTTP ${response.status}.`,
+    );
+  }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new SsrfBlockedError(
       "dns_resolution_failed",
       `DoH ${recordType} lookup returned HTTP ${response.status}.`,
@@ -794,7 +804,7 @@ export async function assertSafeWebhookDestination(
     };
   }
 
-  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const fetchFn = options.fetchFn ?? defaultFetch;
   const dohUrl = options.dohUrl ?? DEFAULT_DOH_URL;
   const timeoutMs = options.dnsTimeoutMs ?? DEFAULT_DOH_TIMEOUT_MS;
   const selfHosts = buildSelfHosts(options);

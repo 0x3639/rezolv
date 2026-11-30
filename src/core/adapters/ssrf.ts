@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { z } from "zod";
+import * as z from "zod";
 import ssrfKernel from "../generated/ssrf.mjs";
 import type {
   SsrfHost as BendSsrfHost,

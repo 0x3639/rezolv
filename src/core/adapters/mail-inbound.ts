@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { z } from "zod";
+import * as z from "zod";
 import mailInboundKernel from "../generated/mail_inbound.mjs";
 import type {
   AutoSubmitted as BendAutoSubmitted,

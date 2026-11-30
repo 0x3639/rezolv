@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { z } from "zod";
+import * as z from "zod";
 import mailDeliveryKernel from "../generated/mail_delivery.mjs";
 import type {
   DeliveryEvent as BendDeliveryEvent,

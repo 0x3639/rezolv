@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { z } from "zod";
+import * as z from "zod";
 import { WEBHOOK_KINDS, type WebhookKind } from "../../shared/types";
 import cryptoFleKernel from "../generated/crypto_fle.mjs";
 import type {
