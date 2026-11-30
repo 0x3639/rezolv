@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/rezolv-help/rezolv/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories (or email security@rezolv.help).
+  - name: Questions, Setup Help & Community Discussions
+    url: https://github.com/rezolv-help/rezolv/discussions
+    about: Ask self-hosting, Cloudflare DNS, or architecture questions in GitHub Discussions.

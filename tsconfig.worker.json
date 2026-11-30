@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2024",
+    "lib": ["ES2024"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "emitDeclarationOnly": true,
+    "declarationDir": "./node_modules/.cache/tsc/worker",
+    "tsBuildInfoFile": "./node_modules/.cache/tsc/worker.tsbuildinfo",
+    "types": ["@cloudflare/workers-types"]
+  },
+  "include": [
+    "worker.ts",
+    "src/env.ts",
+    "src/shared/**/*.ts",
+    "src/db/**/*.ts",
+    "src/worker/**/*.ts",
+    "src/crypto/**/*.ts",
+    "src/core/**/*.ts",
+    "src/security/**/*.ts",
+    "src/middleware/**/*.ts",
+    "src/routes/**/*.ts",
+    "src/repos/**/*.ts",
+    "src/services/**/*.ts",
+    "src/mail/**/*.ts",
+    "src/cron/**/*.ts",
+    "src/queues/**/*.ts"
+  ],
+  "exclude": ["src/web/**", "**/*.test.ts", "**/*.test.tsx"]
+}

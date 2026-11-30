@@ -1,0 +1,59 @@
+# Production-safe environment template for Rezolv (rezolv.help).
+# Upload secrets in production via `npx wrangler secret put <NAME>`.
+# For offline local development, copy `.dev.vars.local.example` -> `.dev.vars` instead.
+
+# --- Required Cryptographic Secrets (fail-closed if missing or weak) ---
+# Minimum 32 bytes (256 bits) of decoded entropy (>= 43 base64url chars or >= 64 hex chars).
+# Generate: node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))'
+AUTH_SECRET=<replace-with-32B-base64url-secret>
+
+# JSON keyring of exact 32-byte base64url AES-256 keys for FLE, blind indexes, and R2 SSE-C.
+# Generate: node -e 'const k=require("node:crypto").randomBytes(32).toString("base64url");console.log(JSON.stringify({active:"k1",keys:{k1:k}}))'
+ENCRYPTION_KEYS={"active":"k1","keys":{"k1":"<replace-with-32B-base64url-key>"}}
+
+# --- Core Deployment & Security Defaults ---
+APP_URL=https://rezolv.help
+DEPLOYMENT_MODE=single_tenant
+ALLOWED_INBOX_DOMAINS=rezolv.help
+SEARCH_ENCRYPTION_MODE=blind_tokens
+R2_SSEC_ENABLED=true
+
+# --- Email Delivery & Telemetry ---
+# Verified sender address for password resets, invites, and alerts (NEVER *.workers.dev).
+SYSTEM_MAIL_FROM=no-reply@rezolv.help
+EMAIL_EVENTS_QUEUE_NAME=rezolv-email-events
+DEV_MAIL_MODE=disabled
+
+# Optional explicit mail transport override:
+# cloudflare | http-resend | http-postmark | http-custom | capture
+# MAIL_PROVIDER=cloudflare
+
+# Optional signed Reply-To token routing (requires Cloudflare Email Routing Catch-All rule):
+# OUTBOUND_REPLY_TOKEN=enabled
+
+# --- Optional Pluggable HTTP Mail Transports (for Workers Free or non-Cloudflare DNS) ---
+# Resend (MAIL_PROVIDER=http-resend)
+# RESEND_API_KEY=re_...
+# RESEND_WEBHOOK_SECRET=whsec_...
+
+# Postmark (MAIL_PROVIDER=http-postmark)
+# POSTMARK_SERVER_TOKEN=...
+# POSTMARK_WEBHOOK_TOKEN=...
+
+# Custom HTTP/Webhook Mail Bridge (MAIL_PROVIDER=http-custom)
+# MAIL_HTTP_ENDPOINT=https://mail-bridge.example.com/send
+# MAIL_HTTP_API_KEY=...
+# MAIL_HTTP_WEBHOOK_SECRET=...
+
+# --- Optional Cloudflare Turnstile Bot Protection (mandatory if DEPLOYMENT_MODE=multi_tenant) ---
+# Both keys must be configured together; setting only one fails closed.
+# TURNSTILE_SITE_KEY=
+# TURNSTILE_SECRET_KEY=
+
+# --- Optional External LLM Provider (used only when workspace AI consent is explicitly enabled) ---
+# OPENAI_API_KEY=
+
+# --- Optional SSRF & Local Overrides ---
+# ADDITIONAL_SELF_HOSTS=
+# APP_ENV=production
+# ALLOW_LOCAL_WEBHOOKS=false

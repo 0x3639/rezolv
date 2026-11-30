@@ -1,0 +1,36 @@
+# Local architecture specifications & internal audit docs (keep local, do not commit)
+docs/*
+!docs/deployment.md
+
+# Local secrets & environment variables (track *.example templates only)
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+!.dev.vars.local.example
+.env
+.env.*
+!.env.example
+
+# Cloudflare Wrangler & Miniflare local state
+.wrangler/
+
+# Bend 2 Tier-2 differential oracle outputs
+.bend-oracle/
+
+# Dependencies & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Test, coverage & Playwright artifacts
+e2e/.auth/
+playwright-report/
+test-results/
+coverage/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/

@@ -1,0 +1,25 @@
+# Local offline development & Playwright E2E configuration for Rezolv.
+# Copy to `.dev.vars` (`cp .dev.vars.local.example .dev.vars`) before running `npm run dev`.
+#
+# WARNING: These deterministic 32-byte keys are for LOCAL DEVELOPMENT ONLY.
+# NEVER reuse these keys in staging or production deployments.
+
+# Deterministic 32-byte (43-char base64url) development AUTH_SECRET
+AUTH_SECRET=cmV6b2x2LWxvY2FsLWRldi1hdXRoLXNlY3JldC0wMDE
+
+# Deterministic 32-byte (43-char base64url) development AES-256 FLE keyring
+ENCRYPTION_KEYS={"active":"k1","keys":{"k1":"cmV6b2x2LWxvY2FsLWRldi1mbGUta2V5LXYxLTAwMDE"}}
+
+# Local origin & Single Mode defaults
+APP_URL=http://localhost:5173
+APP_ENV=development
+DEPLOYMENT_MODE=single_tenant
+ALLOWED_INBOX_DOMAINS=rezolv.help
+SEARCH_ENCRYPTION_MODE=blind_tokens
+R2_SSEC_ENABLED=true
+
+# Capture all outbound & system emails in local D1 (`mail_captures`) even when
+# `send_email` is declared in `wrangler.jsonc` — zero Cloudflare credentials needed.
+DEV_MAIL_MODE=capture
+SYSTEM_MAIL_FROM=no-reply@rezolv.help
+EMAIL_EVENTS_QUEUE_NAME=rezolv-email-events

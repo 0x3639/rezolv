@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+name: Feature request / RFC
+description: Propose a new capability, enhancement, or architectural RFC for Rezolv
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for enhancements or formal RFCs (schema changes, FLE/cryptographic updates, breaking API changes, or Bend 2 `LAWS.bend` changes). See `GOVERNANCE.md` for the RFC review timeline.
+
+  - type: checkboxes
+    id: rfc_scope
+    attributes:
+      label: Scope & RFC indicators
+      description: Check any areas affected by this proposal.
+      options:
+        - label: Modifies D1 relational schema or SQL migrations (requires RFC)
+        - label: Modifies Field-Level Encryption (FLE), blind indexes, or auth/session contracts (requires RFC)
+        - label: Introduces breaking REST (`/api/v1/*`) or MCP (`/api/mcp`) changes (requires RFC)
+        - label: Adds or modifies formal invariants in `formal/**/LAWS.bend` (requires RFC)
+        - label: Affects Cloudflare Email Service or pluggable `OutgoingMailTransport`
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What workflow gap, operational pain point, or security requirement does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired UX, API contract, or operational behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives & trade-offs considered
+      description: Note Workers Free/Paid limits, FLE privacy trade-offs, or alternative approaches evaluated.
+    validations:
+      required: false

@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT
+# Team-based ownership prevents single-maintainer bus factor.
+# See GOVERNANCE.md for team responsibilities and RFC requirements.
+
+# Default repository stewardship
+*                                   @rezolv-help/maintainers
+
+# Governance, licensing, CI/CD, and release workflows
+/LICENSE                            @rezolv-help/maintainers
+/THIRD_PARTY_NOTICES.md             @rezolv-help/maintainers
+/GOVERNANCE.md                      @rezolv-help/maintainers
+/CONTRIBUTING.md                    @rezolv-help/maintainers
+/CODE_OF_CONDUCT.md                 @rezolv-help/maintainers
+/.github/                           @rezolv-help/maintainers
+/wrangler.jsonc                     @rezolv-help/maintainers
+/flake.nix                          @rezolv-help/maintainers @rezolv-help/formal-methods
+
+# Formal verification specifications (human-owned LAWS), proofs & boundary adapters
+/formal/LAWS.bend                   @rezolv-help/formal-methods @rezolv-help/maintainers
+/formal/**/LAWS.bend                @rezolv-help/formal-methods @rezolv-help/maintainers
+/formal/                            @rezolv-help/formal-methods
+/src/core/adapters/                 @rezolv-help/formal-methods @rezolv-help/security
+/src/core/generated/                @rezolv-help/formal-methods
+/src/core/html-sanitizer.ts         @rezolv-help/formal-methods @rezolv-help/security
+/scripts/build-formal.mjs           @rezolv-help/formal-methods @rezolv-help/maintainers
+
+# Security policy, cryptography, FLE, auth, CSP & SSRF boundaries
+/SECURITY.md                        @rezolv-help/security @rezolv-help/maintainers
+/src/crypto/                        @rezolv-help/security
+/src/security/                      @rezolv-help/security
+/src/middleware/                    @rezolv-help/security
+/src/shared/security-headers.ts     @rezolv-help/security
+/public/_headers                    @rezolv-help/security
+/public/theme-init.js               @rezolv-help/security
+
+# Relational D1 schema & SQL migrations
+/src/db/                            @rezolv-help/maintainers
+/drizzle/                           @rezolv-help/maintainers

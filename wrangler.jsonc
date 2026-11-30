@@ -1,0 +1,135 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rezolv",
+  "main": "worker.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
+  },
+  "upload_source_maps": true,
+  "keep_vars": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rezolv",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "drizzle/migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ATTACHMENTS",
+      "bucket_name": "rezolv-attachments"
+    }
+  ],
+  // First-class Cloudflare Email Sending binding (Workers Paid; enable via `wrangler email sending enable rezolv.help`)
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "INBOUND_MAIL_QUEUE", "queue": "rezolv-mail-inbound" },
+      { "binding": "OUTBOUND_MAIL_QUEUE", "queue": "rezolv-mail-outbound" },
+      { "binding": "INBOUND_MAIL_DLQ", "queue": "rezolv-mail-inbound-dlq" },
+      { "binding": "OUTBOUND_MAIL_DLQ", "queue": "rezolv-mail-outbound-dlq" },
+      { "binding": "MAINTENANCE_QUEUE", "queue": "rezolv-maintenance" },
+      { "binding": "MAINTENANCE_DLQ", "queue": "rezolv-maintenance-dlq" }
+    ],
+    "consumers": [
+      {
+        "queue": "rezolv-mail-inbound",
+        "max_batch_size": 1,
+        "max_retries": 5,
+        "dead_letter_queue": "rezolv-mail-inbound-dlq"
+      },
+      {
+        "queue": "rezolv-mail-outbound",
+        "max_batch_size": 1,
+        "max_retries": 5,
+        "dead_letter_queue": "rezolv-mail-outbound-dlq"
+      },
+      {
+        "queue": "rezolv-maintenance",
+        "max_batch_size": 1,
+        "max_retries": 5,
+        "dead_letter_queue": "rezolv-maintenance-dlq"
+      },
+      {
+        "queue": "rezolv-mail-inbound-dlq",
+        "max_batch_size": 10,
+        "max_retries": 0
+      },
+      {
+        "queue": "rezolv-mail-outbound-dlq",
+        "max_batch_size": 10,
+        "max_retries": 0
+      },
+      {
+        "queue": "rezolv-maintenance-dlq",
+        "max_batch_size": 10,
+        "max_retries": 0
+      },
+      {
+        "queue": "rezolv-email-events",
+        "max_batch_size": 10,
+        "max_retries": 3,
+        "dead_letter_queue": "rezolv-email-events-dlq"
+      },
+      {
+        "queue": "rezolv-email-events-dlq",
+        "max_batch_size": 10,
+        "max_retries": 0
+      }
+    ]
+  },
+  "ratelimits": [
+    {
+      "name": "AUTH_RATE_LIMIT",
+      "namespace_id": "1001",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "AUTH_STRICT_RATE_LIMIT",
+      "namespace_id": "1004",
+      "simple": { "limit": 5, "period": 60 }
+    },
+    {
+      "name": "WRITE_RATE_LIMIT",
+      "namespace_id": "1002",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "PUBLIC_RATE_LIMIT",
+      "namespace_id": "1003",
+      "simple": { "limit": 60, "period": 60 }
+    }
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    "APP_URL": "https://rezolv.help",
+    "DEPLOYMENT_MODE": "single_tenant",
+    "ALLOWED_INBOX_DOMAINS": "rezolv.help",
+    "SEARCH_ENCRYPTION_MODE": "blind_tokens",
+    "R2_SSEC_ENABLED": "true",
+    "EMAIL_EVENTS_QUEUE_NAME": "rezolv-email-events",
+    "DEV_MAIL_MODE": "disabled"
+  },
+  "secrets": {
+    "required": ["AUTH_SECRET", "ENCRYPTION_KEYS"]
+  }
+}
