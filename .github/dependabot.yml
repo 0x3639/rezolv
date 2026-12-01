@@ -13,6 +13,18 @@ updates:
     labels:
       - "dependencies"
       - "npm"
+    ignore:
+      # Keep @types/node aligned with the Node 22 LTS runtime (CI, flake.nix, engines.node).
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # typescript-eslint@8.x currently requires peer typescript ">=4.8.4 <6.1.0".
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      # Blocked on eslint-plugin-jsx-a11y@6.10.2 (peer eslint <=9); upgrade eslint + @eslint/js together once unblocked.
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@eslint/js"
+        update-types: ["version-update:semver-major"]
     groups:
       cloudflare-and-build:
         patterns:
