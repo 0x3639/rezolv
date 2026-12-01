@@ -46,7 +46,7 @@ nodebox npm run formal:verify     # Bend 2 --verdict, Tier 1/2 extraction check,
 nodebox npm run db:check          # D1 migration replay, FK check, and Drizzle snapshot parity
 nodebox npm run cloudflare:check  # wrangler.jsonc bindings, DLQs, FLE secrets, Single Mode, docs parity
 nodebox npm run security:check    # Synchronized CSP & security-header parity check
-nodebox npm run test:worker       # Worker integration tests (@cloudflare/vitest-pool-workers)
+nodebox npm run test:worker       # Worker integration tests (@cloudflare/vitest-plugin)
 nodebox npm run test:web          # Frontend unit, hook, and vitest-axe accessibility tests
 nodebox npm run test:e2e          # Playwright Chromium E2E suite (desktop + mobile)
 nodebox npm run build             # Production Vite client bundle build
