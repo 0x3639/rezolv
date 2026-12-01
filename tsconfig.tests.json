@@ -17,12 +17,7 @@
     "emitDeclarationOnly": true,
     "declarationDir": "./node_modules/.cache/tsc/tests",
     "tsBuildInfoFile": "./node_modules/.cache/tsc/tests.tsbuildinfo",
-    "types": [
-      "@cloudflare/workers-types",
-      "@cloudflare/vitest-pool-workers/types",
-      "vite/client",
-      "node"
-    ]
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "vite/client", "node"]
   },
   "references": [{ "path": "./tsconfig.worker.json" }, { "path": "./tsconfig.web.json" }],
   "include": [
