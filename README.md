@@ -2,6 +2,12 @@
 
 **Rezolv** is an MIT-licensed, open-source customer support helpdesk engineered natively for **Cloudflare Workers**, combining **Single Mode** simplicity, mandatory **application-layer Field-Level Encryption (FLE)**, **first-class Cloudflare Email Service** integration, and **Bend 2 formal verification**.
 
+## Origin & Clean-Room Implementation
+
+Rezolv was inspired by **[ResolveHQ](https://getresolvehq.com)** ([github.com/mirza-rizvi/ResolveHQ](https://github.com/mirza-rizvi/ResolveHQ)), a Cloudflare-native helpdesk distributed under a closed, source-available license (not an OSI-approved open-source license — it restricts commercial/SaaS use and forbids redistribution).
+
+Because ResolveHQ's license does not allow open-source reuse or redistribution, Rezolv was built independently from scratch as a clean-room implementation: we reverse-engineered the product's workflows, UX surface, and domain behavior into a standalone technical specification derived from the application, and implemented Rezolv from the ground up under the **MIT License** without copying any source code from ResolveHQ. Rezolv is not affiliated with or endorsed by ResolveHQ, and diverges significantly in architecture (adding Single Mode bootstrap locking, application-layer Field-Level Encryption with blind indexes, Bend 2 formal verification, and native Cloudflare Email Service + pluggable mail transports).
+
 ## Architecture Highlights
 
 - **Single Mode by Default (`DEPLOYMENT_MODE=single_tenant`):** First-run owner bootstrap at `/signup` atomically locks public registration via singleton `system_state`, while retaining `organization_id` across every tenant-owned table for strict isolation, cryptographic AAD binding, and optional multi-tenant opt-in.
