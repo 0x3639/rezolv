@@ -30,7 +30,7 @@ permissions:
 
 concurrency:
   group: formal-verify-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify-bend:
@@ -46,10 +46,10 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Verify Bend 2 proofs via Lean BendTT kernel (--verdict)
-        run: nix develop --command bend formal/PROOF.bend --verdict
+        run: nix develop --no-write-lock-file --command bend formal/PROOF.bend --verdict
       - name: Verify Tier 1 ESM kernels & Tier 2 oracle have zero drift
         run: |
-          nix develop --command node scripts/build-formal.mjs --check --tier2-oracle
+          nix develop --no-write-lock-file --command node scripts/build-formal.mjs --check --tier2-oracle
           git diff --exit-code src/core/generated/
       - name: Run Bend <-> TypeScript differential test suite
         run: npm run test:formal-diff

@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   typecheck-lint-format:
@@ -47,10 +47,10 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Verify Bend 2 proofs via Lean BendTT kernel (--verdict)
-        run: nix develop --command bend formal/PROOF.bend --verdict
+        run: nix develop --no-write-lock-file --command bend formal/PROOF.bend --verdict
       - name: Verify extracted Tier 1 ESM kernels & Tier 2 oracle have zero drift
         run: |
-          nix develop --command node scripts/build-formal.mjs --check --tier2-oracle
+          nix develop --no-write-lock-file --command node scripts/build-formal.mjs --check --tier2-oracle
           git diff --exit-code src/core/generated/
       - name: Run Bend <-> TypeScript differential tests
         run: npm run test:formal-diff
@@ -117,8 +117,25 @@ jobs:
       - name: Production dependency vulnerability audit (blocking High/Critical)
         run: npm audit --omit=dev --audit-level=high
       - name: Dev dependency audit summary (non-blocking)
-        continue-on-error: true
-        run: npm audit --audit-level=moderate
+        run: |
+          set +e
+          audit_output="$(npm audit --audit-level=moderate 2>&1)"
+          audit_status=$?
+          set -e
+          printf '%s\n' "$audit_output"
+          {
+            echo "## Dev Dependency Audit Summary (Non-Blocking)"
+            echo ""
+            if [ "$audit_status" -eq 0 ]; then
+              echo "No moderate or higher vulnerabilities found across dev dependencies."
+            else
+              echo "Non-blocking dev-dependency advisories detected (production runtime audit passed with 0 High/Critical vulnerabilities):"
+              echo ""
+              echo '```text'
+              printf '%s\n' "$audit_output"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify DCO Signed-off-by trailers on PR commits
         if: github.event_name == 'pull_request'
         run: |

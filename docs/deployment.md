@@ -136,6 +136,14 @@ npm run smoke -- https://rezolv.help
 2. Submitting the bootstrap form atomically writes `system_state (id = 1)` and locks public registration permanently in default `DEPLOYMENT_MODE=single_tenant`.
 3. Open **Settings -> Setup & health** (or `/setup`) and run **Re-check** to verify D1 migrations, `ENCRYPTION_KEYS`, `SEARCH_ENCRYPTION_MODE`, `SYSTEM_MAIL_FROM`, and `cf-bounce.<domain>` SPF/MX/DKIM records.
 
+### Automated CI/CD Deployments (GitHub Actions)
+
+`.github/workflows/deploy.yml` supports CI-gated deployments (`workflow_run` after green `CI` pushes to `main`) and manual `workflow_dispatch` runs for `staging` and `production`. Automatic deploys on `main` are **opt-in** so unprovisioned forks and repositories stay green by default:
+
+1. Provision Cloudflare D1/R2/Queues above and replace the placeholder `database_id` (`00000000-0000-0000-0000-000000000000`) in `wrangler.jsonc`.
+2. Create GitHub Environments named `staging` and `production` (configure required reviewers on `production`) with environment secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and optionally `READY_PROBE_TOKEN`, plus environment variables `STAGING_URL` / `PRODUCTION_URL`.
+3. Set the repository Actions variable `CLOUDFLARE_DEPLOY_ENABLED=true` (*Settings -> Secrets and variables -> Actions -> Variables*) to enable automatic staging-to-production deployments after green `CI` runs on `main`, or trigger deployments on demand via **Actions -> Deploy -> Run workflow**.
+
 ---
 
 ## 5. Runtime Security & Encryption Settings
