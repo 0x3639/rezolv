@@ -129,7 +129,7 @@ jobs:
             if [ "$audit_status" -eq 0 ]; then
               echo "No moderate or higher vulnerabilities found across dev dependencies."
             else
-              echo "Non-blocking dev-dependency advisories detected (production runtime audit passed with 0 High/Critical vulnerabilities):"
+              printf '`npm audit --audit-level=moderate` exited with status %s (non-blocking; production runtime audit passed with 0 High/Critical vulnerabilities):\n' "$audit_status"
               echo ""
               echo '```text'
               printf '%s\n' "$audit_output"
