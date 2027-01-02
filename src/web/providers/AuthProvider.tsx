@@ -95,8 +95,11 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
     probeIdRef.current += 1;
     await purgeAllClientState(queryClient);
     setSession(null);
-    // Requests cut off by the sign-out report an expired session before it has finished.
-    setStatus(isSigningOutRef.current ? "signed_out" : "unauthenticated");
+    // Requests cut off by a sign-out report an expired session, during it or shortly after.
+    const isSigningOut = isSigningOutRef.current;
+    setStatus((current) =>
+      isSigningOut || current === "signed_out" ? "signed_out" : "unauthenticated",
+    );
     setError(null);
   }, [queryClient]);
 

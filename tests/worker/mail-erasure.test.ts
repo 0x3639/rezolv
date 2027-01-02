@@ -112,11 +112,17 @@ async function seedEvent(
   org: Org,
   raw: string,
   envelopeFrom: string,
-  opts: { readonly status?: string; readonly terminal?: string; readonly leaseUntil?: number } = {},
+  opts: {
+    readonly status?: string;
+    readonly terminal?: string;
+    readonly leaseUntil?: number;
+    readonly id?: string;
+    readonly createdAt?: number;
+  } = {},
 ): Promise<{ readonly id: string; readonly key: string }> {
-  const id = generateId(ID_PREFIXES.inboundMailEvent);
+  const id = opts.id ?? generateId(ID_PREFIXES.inboundMailEvent);
   const key = `_mail-staging/${id}.eml`;
-  const now = Date.now();
+  const createdAt = opts.createdAt ?? Date.now();
   await env.ATTACHMENTS.put(key, raw);
   await env.DB.prepare(
     `INSERT INTO inbound_mail_events (id, inbox_id, organization_id, staging_object_key, envelope_from, envelope_to, status, terminal_reason, lease_until, next_attempt_at, created_at, updated_at)
@@ -132,8 +138,8 @@ async function seedEvent(
       opts.status ?? "staged",
       opts.terminal ?? null,
       opts.leaseUntil ?? 0,
-      now,
-      now,
+      createdAt,
+      createdAt,
     )
     .run();
   return { id, key };
@@ -355,28 +361,55 @@ describe("inbound mail, erasure and key rotation halfway through", () => {
       expect((await loadErasure(org))!.status).toBe("completed");
     });
 
-    it("a long list of undelivered mail is searched to its end, page by page", async () => {
+    it("the erasure waits for mail that is still on its way to R2", async () => {
+      const org = await seedOrg();
+      const customerId = await seedCustomer(k1, org, "new@example.com");
+      const now = Date.now();
+      const arriving = { status: "processing", leaseUntil: now + 30_000 };
+      const mail = await seedEvent(org, "", "bounce@example.net", arriving);
+      const neverStored = await seedEvent(org, "", "bounce@example.net", arriving);
+      await env.ATTACHMENTS.delete([mail.key, neverStored.key]);
+      expect((await erase(org, customerId, now)).status).toBe("scheduled");
+
+      await env.ATTACHMENTS.put(mail.key, mime(org, "new@example.com"));
+      const task = (await loadErasure(org))!;
+      const opts = { keyring: k1 };
+      await processErasureMaintenanceTask(env.DB, env.ATTACHMENTS, task, now + 60_000, opts);
+      expect(await isStored(mail)).toEqual(GONE);
+      expect((await loadErasure(org))!.status).toBe("completed");
+    });
+
+    it("a long list of undelivered mail is searched to its end while more arrives", async () => {
       const org = await seedOrg();
       const customerId = await seedCustomer(k1, org, "last@example.com");
-      const failed = { status: "failed", terminal: "max_retries_exhausted" };
+      const now = Date.now();
+      const seedFailed = (from: string, createdAt: number, id?: string) =>
+        seedEvent(org, mime(org, from), "bounce@example.net", {
+          status: "failed",
+          terminal: "max_retries_exhausted",
+          createdAt,
+          id,
+        });
       const mails = await Promise.all(
-        Array.from({ length: 205 }, () =>
-          seedEvent(org, mime(org, "other@example.com"), "bounce@example.net", failed),
+        Array.from({ length: 205 }, (_, i) =>
+          seedFailed("other@example.com", i < 150 ? now - 3_600_000 : now),
         ),
       );
-      const last = mails.reduce((a, b) => (a.id > b.id ? a : b));
+      const last = mails.slice(150).reduce((a, b) => (a.id > b.id ? a : b));
       await env.ATTACHMENTS.put(last.key, mime(org, "last@example.com"));
-
-      expect((await erase(org, customerId)).status).toBe("scheduled");
-      for (let slice = 0; slice < 2; slice++) {
+      const runSlice = async () => {
         const task = (await loadErasure(org))!;
         expect(task.status).toBe("pending");
-        await processErasureMaintenanceTask(env.DB, env.ATTACHMENTS, task, Date.now(), {
-          keyring: k1,
-        });
-      }
+        await processErasureMaintenanceTask(env.DB, env.ATTACHMENTS, task, now, { keyring: k1 });
+      };
+
+      expect((await erase(org, customerId, now)).status).toBe("scheduled");
+      await runSlice();
+      // Registered late: its id and its time sort before mail that has been searched already.
+      const late = await seedFailed("last@example.com", now - 5_000, `ime_0${org.orgId}`);
+      await runSlice();
       expect((await loadErasure(org))!.status).toBe("completed");
-      expect(await isStored(last)).toEqual(GONE);
+      expect([await isStored(last), await isStored(late)]).toEqual([GONE, GONE]);
       expect(await count("FROM inbound_mail_events WHERE organization_id = ?", org.orgId)).toBe(
         204,
       );

@@ -410,19 +410,19 @@ async function parseMime(raw: ArrayBuffer): Promise<ParsedPostalEmail> {
   }).parse(raw);
 }
 
-/** Addresses that the headers of a staged mail give as its author; none if it no longer exists. */
+/** Addresses that the headers of a staged mail give as its author, or `null` if there is no mail. */
 export async function readStagedMailAuthors(
   bucket: R2Bucket,
   keyring: Keyring,
   organizationId: string,
   objectKey: string,
-): Promise<string[]> {
+): Promise<string[] | null> {
   const raw = await readStagedMail(bucket, keyring, organizationId, objectKey, {
     offset: 0,
     length: INBOUND_MIME_MAX_HEADERS_SIZE,
   });
   if (!raw) {
-    return [];
+    return null;
   }
   const { from, replyTo } = await parseMime(raw);
   return toMailboxes([from, ...(replyTo ?? [])]).map(({ email }) => email.toLowerCase());

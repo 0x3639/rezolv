@@ -120,23 +120,18 @@ export async function indexSearchContent(
     return "";
   }
 
-  const seen = new Set<string>();
+  // Words in order of their first occurrence, each with its mark.
+  const marks = new Map<string, string>();
   for (const text of typeof texts === "string" ? [texts] : texts) {
     const isNote = typeof text !== "string";
     for (const word of extractSearchWords(isNote ? text.internalNote : text)) {
-      const publicWord = PUBLIC_WORD_MARK + word;
-      if (!isNote) {
-        seen.delete(word);
-        seen.add(publicWord);
-      } else if (!seen.has(publicWord)) {
-        seen.add(word);
-      }
+      marks.set(word, isNote ? (marks.get(word) ?? "") : PUBLIC_WORD_MARK);
     }
-    if (seen.size >= MAX_SEARCH_DOCUMENT_WORDS) {
+    if (marks.size >= MAX_SEARCH_DOCUMENT_WORDS) {
       break;
     }
   }
-  const words = [...seen].slice(0, MAX_SEARCH_DOCUMENT_WORDS);
+  const words = [...marks].slice(0, MAX_SEARCH_DOCUMENT_WORDS).map(([word, mark]) => mark + word);
   if (resolvedMode === "plaintext_fts") {
     return words.join(" ");
   }

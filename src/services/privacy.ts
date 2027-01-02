@@ -31,6 +31,7 @@ import { buildActivityLogStatement, type ActivityLogInput } from "./primitives";
 /** Tickets erased per request or maintenance slice. */
 export const ERASURE_TASK_BATCH_SIZE = 20;
 const ERASURE_ROW_LIMIT = 100;
+const MAIL_ARRIVAL_MARGIN_MS = 60_000;
 const DSAR_TICKET_CHUNK = 50;
 const R2_DELETE_CHUNK_SIZE = 500;
 
@@ -671,7 +672,7 @@ interface CustomerErasureScope {
   readonly maxTickets: number;
   readonly keyring?: Keyring;
   readonly remaining?: () => number;
-  /** Inbound mail up to this event id has been searched by an earlier slice. */
+  /** `[created_at, id]` of the last inbound mail whose headers an earlier slice has read. */
   readonly mailCursor: string | null;
 }
 
@@ -858,45 +859,64 @@ async function eraseUndeliveredMail(
     }
   }
 
+  // Mail from a known address is looked for anew each time. The rest, whose headers must be read, is
+  // searched once, in the order of its arrival.
+  const [afterTime = 0, afterId = ""] = mailCursor
+    ? (JSON.parse(mailCursor) as [number, string])
+    : [];
   const { results: events } = await d1
     .prepare(
-      `SELECT id, staging_object_key AS object_key,
-              status = 'suppressed'
-                OR lower(envelope_from) IN (SELECT value FROM json_each(?)) AS is_known,
-              status = 'processing' AND lease_until > ? AS is_leased
-       FROM inbound_mail_events
-       WHERE organization_id = ?
-         AND status IN ('staged', 'processing', 'failed', 'suppressed')
-         AND id > ?
-       ORDER BY id
+      `SELECT id, object_key, created_at, is_known, is_leased
+       FROM (
+         SELECT id, staging_object_key AS object_key, created_at,
+                status = 'suppressed' OR (
+                  envelope_from IS NOT NULL
+                  AND lower(envelope_from) IN (SELECT value FROM json_each(?))
+                ) AS is_known,
+                status = 'processing' AND lease_until > ? AS is_leased
+         FROM inbound_mail_events
+         WHERE organization_id = ?
+           AND status IN ('staged', 'processing', 'failed', 'suppressed')
+       )
+       WHERE is_known OR (created_at, id) > (?, ?)
+       ORDER BY is_known DESC, created_at, id
        LIMIT ?`,
     )
     .bind(
       JSON.stringify([...addresses]),
       nowMs,
       organizationId,
-      mailCursor ?? "",
+      afterTime,
+      afterId,
       ERASURE_ROW_LIMIT,
     )
-    .all<{ id: string; object_key: string; is_known: number | null; is_leased: number }>();
-  const isNamedInHeaders = async (objectKey: string): Promise<boolean> => {
-    try {
-      const authors = await readStagedMailAuthors(r2, keyring, organizationId, objectKey);
-      return authors.some((author) => addresses.has(author));
-    } catch (err: unknown) {
+    .all<{
+      id: string;
+      object_key: string;
+      created_at: number;
+      is_known: number;
+      is_leased: number;
+    }>();
+
+  const readAuthors = (objectKey: string) =>
+    readStagedMailAuthors(r2, keyring, organizationId, objectKey).catch((err: unknown) => {
       // Unreadable mail must not block the erasure either.
       console.error(
         sanitizeLogPayload({ event: "erasure_mail_unreadable", organizationId, error: err }),
       );
-      return false;
-    }
-  };
-  const matches = await Promise.all(
-    events.map((event) => Boolean(event.is_known) || isNamedInHeaders(event.object_key)),
+      return null;
+    });
+  const mails = await Promise.all(
+    events.map(async (event) => {
+      const authors = event.is_known ? null : await readAuthors(event.object_key);
+      const isTheirs = event.is_known === 1 || authors?.some((a) => addresses.has(a)) === true;
+      // Mail a worker is storing right now may still become a ticket, which the next slice erases.
+      // It may also be too new to have been written to R2, and so to tell whose it is.
+      const isWaiting = event.is_leased === 1 && (isTheirs || authors === null);
+      return { ...event, isTheirs, isWaiting };
+    }),
   );
-  const found = events.filter((_, i) => matches[i]);
-  // Mail a worker is storing right now may still become a ticket, which the next slice erases.
-  const erasable = found.filter((event) => event.is_leased === 0);
+  const erasable = mails.filter((mail) => mail.isTheirs && !mail.isWaiting);
   if (erasable.length > 0) {
     await deleteR2Keys(r2, objectKeysOf(erasable));
     await d1
@@ -904,14 +924,19 @@ async function eraseUndeliveredMail(
         `DELETE FROM inbound_mail_events
          WHERE +organization_id = ? AND id IN (SELECT value FROM json_each(?))`,
       )
-      .bind(organizationId, JSON.stringify(erasable.map((e) => e.id)))
+      .bind(organizationId, JSON.stringify(erasable.map((mail) => mail.id)))
       .run();
   }
-  const isLastPage = events.length < ERASURE_ROW_LIMIT;
-  const isWaiting = erasable.length < found.length;
+
+  // Stops short of the last minute, in which mail with an earlier time may still be registered.
+  const searched = mails.filter((mail) => mail.is_known === 0);
+  const end = searched.findIndex(
+    (mail) => mail.isWaiting || mail.created_at > nowMs - MAIL_ARRIVAL_MARGIN_MS,
+  );
+  const last = (end === -1 ? searched : searched.slice(0, end)).at(-1);
   return {
-    done: isLastPage && !isWaiting,
-    mailCursor: isLastPage || isWaiting ? mailCursor : events.at(-1)!.id,
+    done: events.length < ERASURE_ROW_LIMIT && !mails.some((mail) => mail.isWaiting),
+    mailCursor: last ? JSON.stringify([last.created_at, last.id]) : mailCursor,
   };
 }
 

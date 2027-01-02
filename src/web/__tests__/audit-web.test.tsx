@@ -1541,6 +1541,22 @@ describe("routes", () => {
     expect(visited).toEqual(["/team", "/login"]);
   });
 
+  it("stays signed out when a request cut off by the sign-out fails late", async () => {
+    mockFetch(() => undefined);
+    const { result } = renderHook(() => useAuth(), { wrapper: Providers });
+    await act(() => result.current.logout());
+    expect(result.current.status).toBe("signed_out");
+    const session = result.current.session;
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(UNAUTHENTICATED_EVENT));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect({ status: result.current.status, session }).toEqual({
+      status: "signed_out",
+      session: null,
+    });
+  });
+
   it("opens an agent's settings on a section the agent may read", async () => {
     const calls = mockFetch(() => undefined);
     render(

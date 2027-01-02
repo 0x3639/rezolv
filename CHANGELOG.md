@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 ### Changed
 
 - Ticket, customer, and mail writes run as single atomic D1 batches, which cuts their database round trips by half or more. Ticket lists, details, and email or number searches no longer read the whole workspace.
-- **New migrations `0002_ticket_list_index` and `0003_search_rebuild`.** Apply them before deploying this version; `/api/ready` reports not ready without the first. The second indexes all tickets again in the background, starting one hour after it is applied. Until a ticket has been indexed again, MCP search finds it only by number or customer email.
+- **New migrations `0002_ticket_list_index` and `0003_search_rebuild`.** Apply them before deploying this version; `/api/ready` reports not ready without the first. The second indexes all tickets again in the background, starting one hour after it is applied, so deploy within that hour (otherwise see [the deployment guide](docs/deployment.md#4-deploy-apply-migrations--verify-readiness)). Until a ticket has been indexed again, MCP search finds it only by number or customer email.
 - `/api/v1/sla` and `/api/v1/satisfaction` now require `tickets:read` or `tickets:write` on API keys.
 - List endpoints return `items`, `nextCursor`, and `hasMore`. Ticket details return the newest 200 messages; request older ones with `?before=`.
 - `POST /api/v1/customers` returns `403` for API keys restricted to specific inboxes.
