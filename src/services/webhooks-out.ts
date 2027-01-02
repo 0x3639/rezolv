@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
+import * as z from "zod";
 import {
   CryptoIntegrityError,
-  decryptField,
-  decryptNullableField,
+  decryptRow,
   encodeHex,
-  encryptField,
+  encryptColumns,
   isEncryptedEnvelope,
   signWebhookPayload,
   type Keyring,
 } from "../crypto";
+import { camelRow, type DbRow } from "../db/rows";
 import type { SessionRecord } from "../middleware";
-import {
-  clampPaginationLimit,
-  decodeKeysetCursor,
-  encodeKeysetCursor,
-  resolveActorLabel,
-  resolveActorType,
-} from "../repos";
+import { clampPaginationLimit, decodeKeysetCursor, resolveActorLabel } from "../repos";
 import {
   assertSafeWebhookDestination,
   assertValidSlackWebhookUrl,
   assertValidTelegramConfig,
+  deploymentSsrfOptions,
   redactSensitiveText,
   SsrfBlockedError,
+  type AssertSafeWebhookOptions,
+  type OutboundFetchOverrides,
 } from "../security";
 import { NotFoundError, ValidationError } from "../shared/errors";
 import { generateId, ID_PREFIXES } from "../shared/ids";
@@ -35,19 +33,24 @@ import {
   type WebhookKind,
 } from "../shared/types";
 import {
-  buildActivityLogStatement,
-  recordActivity,
-  WEBHOOK_DELIVERY_LEASE_MS,
+  assignColumns,
+  auditedWrite,
+  insertColumns,
+  parseStoredJson,
+  toKeysetPage,
+  type ServiceActor,
+} from "./config-helpers";
+import {
   WEBHOOK_HTTP_TIMEOUT_MS,
   type AttemptWebhookDeliveryResult,
   type WebhookEndpointRow,
   type WebhookEnv,
 } from "./primitives";
 
-export const MAX_WEBHOOK_ENDPOINTS_PER_ORG = 10;
-export const WEBHOOK_SECRET_BYTES = 32;
+const MAX_WEBHOOK_ENDPOINTS_PER_ORG = 10;
+const WEBHOOK_SECRET_BYTES = 32;
 
-export const WEBHOOK_EVENTS = [
+const WEBHOOK_EVENTS = [
   "ticket.created",
   "ticket.updated",
   "ticket.status_changed",
@@ -61,17 +64,41 @@ export const WEBHOOK_EVENTS = [
   "csat.submitted",
 ] as const;
 
-export type WebhookEventName = (typeof WEBHOOK_EVENTS)[number];
+const telegramFields = {
+  botToken: z.string().trim().min(10).max(120),
+  chatId: z.union([z.string().trim().min(1).max(64), z.number().int()]),
+};
 
-const VALID_WEBHOOK_EVENT_SET = new Set<string>(WEBHOOK_EVENTS);
-const VALID_WEBHOOK_KIND_SET = new Set<string>(WEBHOOK_KINDS);
+const endpointFields = z
+  .object({
+    url: z.string().trim().min(1).max(4_096),
+    secret: z.string().trim().min(16).max(256),
+    config: z.object(telegramFields).strict(),
+    ...telegramFields,
+    events: z
+      .array(z.enum(WEBHOOK_EVENTS))
+      .min(1)
+      .max(32)
+      .transform((events) => [...new Set(events)]),
+    enabled: z.boolean(),
+  })
+  .partial()
+  .strict();
 
-export interface TelegramEndpointConfigInput {
-  readonly botToken: string;
-  readonly chatId: string | number;
-}
+export const createWebhookSchema = endpointFields.required({ events: true }).extend({
+  kind: z.enum(WEBHOOK_KINDS).default("generic"),
+});
 
-export interface WebhookConfigPreview {
+export const updateWebhookSchema = endpointFields
+  .extend({ rotateSecret: z.boolean().optional() })
+  .refine((data) => Object.values(data).some((value) => value !== undefined), {
+    message: "At least one webhook field must be provided.",
+  });
+
+type CreateWebhookEndpointInput = z.infer<typeof createWebhookSchema>;
+type UpdateWebhookEndpointInput = z.infer<typeof updateWebhookSchema>;
+
+interface WebhookConfigPreview {
   readonly provider: "slack" | "telegram";
   readonly host?: string;
   readonly chatId?: string;
@@ -110,53 +137,10 @@ export interface WebhookDeliverySummary {
   readonly updatedAt: number;
 }
 
-export interface WebhookMutationContext {
-  readonly selfHosts: ReadonlySet<string> | readonly string[];
+export interface WebhookMutationContext extends OutboundFetchOverrides {
+  readonly selfHosts: ReadonlySet<string>;
   readonly session?: SessionRecord;
   readonly requestId?: string | null;
-  readonly fetchFn?: typeof fetch;
-  readonly dohFetchFn?: typeof fetch;
-  readonly allowTestDomains?: boolean;
-  readonly nowMs?: number;
-}
-
-export interface CreateWebhookEndpointInput {
-  readonly kind: WebhookKind;
-  readonly url?: string;
-  readonly secret?: string;
-  readonly config?: TelegramEndpointConfigInput;
-  readonly botToken?: string;
-  readonly chatId?: string | number;
-  readonly events: readonly string[];
-  readonly enabled?: boolean;
-}
-
-export interface CreateWebhookEndpointResult {
-  readonly webhook: WebhookEndpointSummary;
-  /** Returned ONCE on creation for `generic` endpoints; `null` for `slack`/`telegram`. */
-  readonly secret: string | null;
-}
-
-export interface UpdateWebhookEndpointInput {
-  readonly url?: string;
-  readonly secret?: string;
-  readonly rotateSecret?: boolean;
-  readonly config?: TelegramEndpointConfigInput;
-  readonly botToken?: string;
-  readonly chatId?: string | number;
-  readonly events?: readonly string[];
-  readonly enabled?: boolean;
-}
-
-export interface UpdateWebhookEndpointResult {
-  readonly webhook: WebhookEndpointSummary;
-  /** Returned ONCE only when rotating/updating a `generic` signing secret. */
-  readonly secret?: string;
-}
-
-export interface ListWebhookDeliveriesOptions {
-  readonly limit?: string | number;
-  readonly cursor?: string;
 }
 
 interface FullWebhookEndpointRow extends WebhookEndpointRow {
@@ -166,213 +150,104 @@ interface FullWebhookEndpointRow extends WebhookEndpointRow {
   readonly updated_at: number;
 }
 
-interface WebhookDeliveryListRow {
-  readonly id: string;
-  readonly endpoint_id: string;
-  readonly event: string;
-  readonly status: string;
-  readonly attempts: number;
-  readonly response_code: number | null;
-  readonly last_error: string | null;
-  readonly next_attempt_at: number;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
-
-const ENDPOINT_SELECT_COLS = `
+const ENDPOINT_COLUMNS = `
   id, organization_id, kind, url, secret, config, enc_key_version,
   events, enabled, failure_count, disabled_at, last_success_at,
   last_error, created_at, updated_at
 `;
 
-function normalizeSelfHostsList(selfHosts: ReadonlySet<string> | readonly string[]): string[] {
-  return selfHosts instanceof Set ? Array.from(selfHosts) : [...selfHosts];
-}
-
-function normalizeWebhookEvents(events: readonly string[]): string[] {
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of events) {
-    const trimmed = raw.trim();
-    if (!VALID_WEBHOOK_EVENT_SET.has(trimmed)) {
-      throw new ValidationError(`Unsupported webhook event: ${trimmed}`);
-    }
-    if (!seen.has(trimmed)) {
-      seen.add(trimmed);
-      unique.push(trimmed);
-    }
-  }
-  if (unique.length === 0) {
-    throw new ValidationError("At least one webhook event must be selected.");
-  }
-  return unique;
-}
-
-function parseStoredEvents(raw: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed.filter((item): item is string => typeof item === "string");
-  } catch {
-    return [];
-  }
-}
-
-function generateWebhookSecretHex(): string {
-  const bytes = new Uint8Array(WEBHOOK_SECRET_BYTES);
-  crypto.getRandomValues(bytes);
-  return encodeHex(bytes);
-}
-
-function maskSlackWebhookUrl(normalizedSlackUrl: string): {
-  readonly maskedUrl: string;
-  readonly host: string;
-} {
-  try {
-    const parsed = new URL(normalizedSlackUrl);
-    const segments = parsed.pathname.split("/").filter((seg) => seg.length > 0);
-    // Expected: ["services", "T...", "B...", "<secret>"]
-    const workspaceHint = segments[1] ? `${segments[1].slice(0, 3)}***` : "T***";
-    const appHint = segments[2] ? `${segments[2].slice(0, 3)}***` : "B***";
-    return {
-      host: parsed.hostname,
-      maskedUrl: `https://${parsed.hostname}/services/${workspaceHint}/${appHint}/••••••••`,
-    };
-  } catch {
-    return {
-      host: "hooks.slack.com",
-      maskedUrl: "https://hooks.slack.com/services/••••••••",
-    };
-  }
-}
-
-function maskTelegramBotToken(botToken: string): string {
-  const colonIdx = botToken.indexOf(":");
-  if (colonIdx <= 0) {
-    return "••••••••";
-  }
-  const botId = botToken.slice(0, colonIdx);
-  const visiblePrefix = botId.slice(0, Math.min(4, botId.length));
-  return `${visiblePrefix}***:••••••••`;
-}
-
-function buildMaskedTelegramUrl(): string {
-  return "https://api.telegram.org/bot••••••••/sendMessage";
-}
-
-function buildSsrfOptions(env: WebhookEnv, ctx: WebhookMutationContext) {
-  const dohFetchFn: typeof fetch =
-    ctx.dohFetchFn ?? ctx.fetchFn ?? ((url, init) => fetch(url, init));
+function toActor(
+  principal: Principal,
+  ctx: Pick<WebhookMutationContext, "session" | "requestId">,
+): ServiceActor {
   return {
-    selfHosts: normalizeSelfHostsList(ctx.selfHosts),
-    appUrl: env.APP_URL,
-    additionalSelfHosts: env.ADDITIONAL_SELF_HOSTS,
-    appEnv: env.APP_ENV,
-    allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === "true",
-    allowTestDomains: ctx.allowTestDomains === true,
-    fetchFn: dohFetchFn,
+    principal,
+    actorLabel: resolveActorLabel(principal, ctx.session),
+    requestId: ctx.requestId,
   };
 }
 
-function resolveTelegramInput(input: {
-  readonly config?: TelegramEndpointConfigInput;
-  readonly botToken?: string;
-  readonly chatId?: string | number;
-}): TelegramEndpointConfigInput {
-  if (input.config) {
-    return input.config;
+function generateWebhookSecretHex(): string {
+  return encodeHex(crypto.getRandomValues(new Uint8Array(WEBHOOK_SECRET_BYTES)));
+}
+
+/** Previews `/services/T.../B.../<secret>` without the secret. */
+function maskSlackWebhookUrl(slackUrl: string): { maskedUrl: string; host: string } {
+  const parsed = URL.parse(slackUrl);
+  const host = parsed?.hostname ?? "hooks.slack.com";
+  const [, , workspace = "T", app = "B"] = parsed?.pathname.split("/") ?? [];
+  const hint = (segment: string) => `${segment.slice(0, 3)}***`;
+  return { host, maskedUrl: `https://${host}/services/${hint(workspace)}/${hint(app)}/••••••••` };
+}
+
+function maskTelegramBotToken(botToken: string): string {
+  const botId = /^[^:]+(?=:)/.exec(botToken)?.[0];
+  return botId === undefined ? "••••••••" : `${botId.slice(0, 4)}***:••••••••`;
+}
+
+/** Decrypts an endpoint's credentials. `generic` endpoints store their URL in plain text. */
+async function decryptEndpoint(
+  keyring: Keyring,
+  row: FullWebhookEndpointRow,
+  columns: readonly ("url" | "secret" | "config")[],
+): Promise<FullWebhookEndpointRow> {
+  return decryptRow(
+    keyring,
+    "webhook_endpoints",
+    row,
+    columns.filter((column) => column !== "url" || isEncryptedEnvelope(row.url)),
+  );
+}
+
+const storedTelegramSchema = z.object({
+  botToken: z.string().catch(""),
+  chatId: z.union([z.string(), z.number()]).catch(""),
+});
+
+/** Validates an endpoint's target, including the full SSRF and DNS check. */
+async function verifyDestination(
+  kind: string,
+  target: { readonly url?: string; readonly telegram?: z.infer<typeof storedTelegramSchema> },
+  options: AssertSafeWebhookOptions,
+) {
+  if (kind === "telegram") {
+    if (!target.telegram) {
+      throw new ValidationError("Telegram webhooks require config with botToken and chatId.");
+    }
+    const { botToken, chatId, apiUrl } = assertValidTelegramConfig(target.telegram);
+    const { normalizedUrl } = await assertSafeWebhookDestination(apiUrl, options);
+    return { url: normalizedUrl, telegram: { botToken, chatId } };
   }
-  if (input.botToken !== undefined || input.chatId !== undefined) {
-    return {
-      botToken: input.botToken ?? "",
-      chatId: input.chatId ?? "",
-    };
+  if (!target.url) {
+    throw new ValidationError(
+      `A valid ${kind === "slack" ? "Slack" : "HTTPS"} webhook URL is required.`,
+    );
   }
-  throw new ValidationError("Telegram webhooks require config with botToken and chatId.");
+  const url = kind === "slack" ? assertValidSlackWebhookUrl(target.url) : target.url;
+  return { url: (await assertSafeWebhookDestination(url, options)).normalizedUrl };
 }
 
 async function formatEndpointSummary(
   keyring: Keyring,
   row: FullWebhookEndpointRow,
 ): Promise<WebhookEndpointSummary> {
-  const kind: WebhookKind = VALID_WEBHOOK_KIND_SET.has(row.kind)
-    ? (row.kind as WebhookKind)
-    : "generic";
+  const kind = WEBHOOK_KINDS.find((known) => known === row.kind) ?? "generic";
+  const plain = await decryptEndpoint(keyring, row, [kind === "telegram" ? "config" : "url"]);
 
-  let maskedUrl: string;
-  let hasSecret: boolean;
+  let maskedUrl = plain.url;
   let configPreview: WebhookConfigPreview | null = null;
-
   if (kind === "slack") {
-    const decryptedUrl = isEncryptedEnvelope(row.url)
-      ? await decryptField(
-          keyring,
-          {
-            organizationId: row.organization_id,
-            tableName: "webhook_endpoints",
-            rowId: row.id,
-            columnName: "url",
-          },
-          row.url,
-        )
-      : row.url;
-    const masked = maskSlackWebhookUrl(decryptedUrl);
+    const masked = maskSlackWebhookUrl(plain.url);
     maskedUrl = masked.maskedUrl;
-    hasSecret = true;
-    configPreview = {
-      provider: "slack",
-      host: masked.host,
-    };
+    configPreview = { provider: "slack", host: masked.host };
   } else if (kind === "telegram") {
-    const configJson = await decryptNullableField(
-      keyring,
-      {
-        organizationId: row.organization_id,
-        tableName: "webhook_endpoints",
-        rowId: row.id,
-        columnName: "config",
-      },
-      row.config,
-    );
-    let chatIdPreview: string | undefined;
-    let botTokenPreview: string | undefined;
-    if (configJson) {
-      try {
-        const parsed = JSON.parse(configJson) as { botToken?: unknown; chatId?: unknown };
-        if (typeof parsed.chatId === "string" || typeof parsed.chatId === "number") {
-          chatIdPreview = String(parsed.chatId);
-        }
-        if (typeof parsed.botToken === "string") {
-          botTokenPreview = maskTelegramBotToken(parsed.botToken);
-        }
-      } catch {
-        // Leave preview minimal on corrupt metadata.
-      }
-    }
-    maskedUrl = buildMaskedTelegramUrl();
-    hasSecret = true;
+    const telegram = parseStoredJson(plain.config, storedTelegramSchema);
+    maskedUrl = "https://api.telegram.org/bot••••••••/sendMessage";
     configPreview = {
       provider: "telegram",
-      ...(chatIdPreview !== undefined ? { chatId: chatIdPreview } : {}),
-      ...(botTokenPreview !== undefined ? { botTokenPreview } : {}),
+      chatId: telegram && String(telegram.chatId),
+      botTokenPreview: telegram && maskTelegramBotToken(telegram.botToken),
     };
-  } else {
-    const plainUrl = isEncryptedEnvelope(row.url)
-      ? await decryptField(
-          keyring,
-          {
-            organizationId: row.organization_id,
-            tableName: "webhook_endpoints",
-            rowId: row.id,
-            columnName: "url",
-          },
-          row.url,
-        )
-      : row.url;
-    maskedUrl = plainUrl;
-    hasSecret = row.secret !== null && row.secret.length > 0;
   }
 
   return {
@@ -381,14 +256,14 @@ async function formatEndpointSummary(
     kind,
     url: maskedUrl,
     maskedUrl,
-    hasSecret,
+    hasSecret: kind !== "generic" || Boolean(row.secret),
     configPreview,
-    events: parseStoredEvents(row.events),
+    events: parseStoredJson(row.events, z.array(z.string())) ?? [],
     enabled: row.enabled === 1 && row.disabled_at === null,
     failureCount: row.failure_count,
     disabledAt: row.disabled_at,
     lastSuccessAt: row.last_success_at,
-    lastError: row.last_error ? redactSensitiveText(row.last_error) : null,
+    lastError: row.last_error && redactSensitiveText(row.last_error),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -405,7 +280,7 @@ export async function listWebhookEndpoints(
 ): Promise<WebhookEndpointSummary[]> {
   const res = await d1
     .prepare(
-      `SELECT ${ENDPOINT_SELECT_COLS}
+      `SELECT ${ENDPOINT_COLUMNS}
        FROM webhook_endpoints
        WHERE organization_id = ?
        ORDER BY created_at DESC, id DESC
@@ -417,10 +292,27 @@ export async function listWebhookEndpoints(
   return Promise.all(res.results.map((row) => formatEndpointSummary(keyring, row)));
 }
 
+async function loadEndpoint(
+  d1: D1Database,
+  principal: Principal,
+  endpointId: string,
+): Promise<FullWebhookEndpointRow> {
+  const row = await d1
+    .prepare(
+      `SELECT ${ENDPOINT_COLUMNS} FROM webhook_endpoints WHERE id = ? AND organization_id = ?`,
+    )
+    .bind(endpointId, principal.organizationId)
+    .first<FullWebhookEndpointRow>();
+  if (!row) {
+    throw new NotFoundError("Webhook endpoint not found.");
+  }
+  return row;
+}
+
 /**
  * Creates a new outbound webhook endpoint (`generic` | `slack` | `telegram`),
  * runs SSRF / provider validators, FLE-encrypts secrets/config/credentialed URLs,
- * and returns the plaintext signing secret ONCE for `generic` endpoints.
+ * and returns the plaintext signing secret ONCE for `generic` endpoints (`null` otherwise).
  */
 export async function createWebhookEndpoint(
   d1: D1Database,
@@ -429,172 +321,112 @@ export async function createWebhookEndpoint(
   principal: Principal,
   input: CreateWebhookEndpointInput,
   ctx: WebhookMutationContext,
-): Promise<CreateWebhookEndpointResult> {
-  const nowMs = ctx.nowMs ?? Date.now();
-  const events = normalizeWebhookEvents(input.events);
+): Promise<{ readonly webhook: WebhookEndpointSummary; readonly secret: string | null }> {
+  const { organizationId } = principal;
+  const { kind, enabled = true } = input;
+  const id = generateId(ID_PREFIXES.webhookEndpoint);
+  const nowMs = Date.now();
 
-  const countRow = await d1
-    .prepare("SELECT COUNT(*) AS cnt FROM webhook_endpoints WHERE organization_id = ?")
-    .bind(principal.organizationId)
-    .first<{ cnt: number }>();
+  const { url, telegram } = await verifyDestination(
+    kind,
+    {
+      url: input.url,
+      telegram:
+        input.config ??
+        (input.botToken === undefined && input.chatId === undefined
+          ? undefined
+          : { botToken: input.botToken ?? "", chatId: input.chatId ?? "" }),
+    },
+    deploymentSsrfOptions(env, ctx),
+  );
+  const secret = kind === "generic" ? (input.secret ?? generateWebhookSecretHex()) : null;
+  const encrypted = await encryptColumns(
+    keyring,
+    { organizationId, tableName: "webhook_endpoints", rowId: id },
+    { url, secret, config: telegram && JSON.stringify(telegram) },
+  );
 
-  if ((countRow?.cnt ?? 0) >= MAX_WEBHOOK_ENDPOINTS_PER_ORG) {
+  const row = insertColumns({
+    id,
+    organization_id: organizationId,
+    kind,
+    url: kind === "generic" ? url : encrypted.url,
+    secret: encrypted.secret,
+    config: encrypted.config,
+    enc_key_version: keyring.activeKeyId,
+    events: JSON.stringify(input.events),
+    enabled: Number(enabled),
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  const insert = d1
+    .prepare(
+      `INSERT INTO webhook_endpoints ${row.sql}
+       WHERE (SELECT COUNT(*) FROM webhook_endpoints WHERE organization_id = ?) < ?
+       RETURNING ${ENDPOINT_COLUMNS}`,
+    )
+    .bind(...row.params, organizationId, MAX_WEBHOOK_ENDPOINTS_PER_ORG);
+  const [created] = await auditedWrite<FullWebhookEndpointRow>(
+    d1,
+    toActor(principal, ctx),
+    insert,
+    {
+      eventType: "webhook.created",
+      entityType: "webhook_endpoint",
+      entityId: id,
+      metadata: { kind, eventsCount: input.events.length, enabled },
+      createdAt: nowMs,
+    },
+  );
+  if (!created) {
     throw new ValidationError(
       `Maximum of ${MAX_WEBHOOK_ENDPOINTS_PER_ORG} webhook endpoints reached for this workspace.`,
     );
   }
+  return { webhook: await formatEndpointSummary(keyring, created), secret };
+}
 
-  const endpointId = generateId(ID_PREFIXES.webhookEndpoint);
-  const ssrfOpts = buildSsrfOptions(env, ctx);
-  const enabledFlag = input.enabled === false ? 0 : 1;
-
-  let storedUrl: string;
-  let storedSecret: string | null = null;
-  let storedConfig: string | null = null;
-  let revealedSecret: string | null = null;
-
-  if (input.kind === "generic") {
-    if (!input.url || input.url.trim().length === 0) {
-      throw new ValidationError("A valid HTTPS webhook URL is required.");
+/** Plaintext credential columns an update replaces; `undefined` ones stay as stored. */
+async function resolveCredentialChanges(
+  keyring: Keyring,
+  existing: FullWebhookEndpointRow,
+  input: UpdateWebhookEndpointInput,
+  options: AssertSafeWebhookOptions,
+): Promise<{ readonly url?: string; readonly secret?: string; readonly config?: string }> {
+  if (existing.kind === "telegram") {
+    const given = input.config ?? { botToken: input.botToken, chatId: input.chatId };
+    if (given.botToken === undefined && given.chatId === undefined) {
+      return {};
     }
-    const verified = await assertSafeWebhookDestination(input.url.trim(), ssrfOpts);
-    storedUrl = verified.normalizedUrl;
-
-    const rawSecret = input.secret !== undefined ? input.secret.trim() : generateWebhookSecretHex();
-    if (rawSecret.length < 16 || rawSecret.length > 256) {
-      throw new ValidationError("Webhook signing secret must be between 16 and 256 characters.");
-    }
-    revealedSecret = rawSecret;
-    storedSecret = await encryptField(
-      keyring,
+    const { config } = await decryptEndpoint(keyring, existing, ["config"]);
+    const current = parseStoredJson(config, storedTelegramSchema);
+    const { url, telegram } = await verifyDestination(
+      "telegram",
       {
-        organizationId: principal.organizationId,
-        tableName: "webhook_endpoints",
-        rowId: endpointId,
-        columnName: "secret",
-      },
-      rawSecret,
-    );
-  } else if (input.kind === "slack") {
-    if (!input.url || input.url.trim().length === 0) {
-      throw new ValidationError("A valid Slack webhook URL is required.");
-    }
-    const slackUrl = assertValidSlackWebhookUrl(input.url.trim());
-    const verified = await assertSafeWebhookDestination(slackUrl, ssrfOpts);
-    storedUrl = await encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "webhook_endpoints",
-        rowId: endpointId,
-        columnName: "url",
-      },
-      verified.normalizedUrl,
-    );
-  } else if (input.kind === "telegram") {
-    const tgInput = resolveTelegramInput(input);
-    const validTg = assertValidTelegramConfig(tgInput);
-    const verified = await assertSafeWebhookDestination(validTg.apiUrl, ssrfOpts);
-
-    const [encUrl, encConfig] = await Promise.all([
-      encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "webhook_endpoints",
-          rowId: endpointId,
-          columnName: "url",
+        telegram: {
+          botToken: given.botToken ?? current?.botToken ?? "",
+          chatId: given.chatId ?? current?.chatId ?? "",
         },
-        verified.normalizedUrl,
-      ),
-      encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "webhook_endpoints",
-          rowId: endpointId,
-          columnName: "config",
-        },
-        JSON.stringify({ botToken: validTg.botToken, chatId: validTg.chatId }),
-      ),
-    ]);
-    storedUrl = encUrl;
-    storedConfig = encConfig;
-  } else {
-    throw new ValidationError("Unsupported webhook kind.");
+      },
+      options,
+    );
+    return { url, config: JSON.stringify(telegram) };
   }
 
-  const eventsJson = JSON.stringify(events);
-  const { statement: auditStmt } = buildActivityLogStatement(d1, {
-    organizationId: principal.organizationId,
-    actorUserId: principal.userId,
-    actorType: resolveActorType(principal),
-    actorLabel: resolveActorLabel(principal, ctx.session),
-    eventType: "webhook.created",
-    entityType: "webhook_endpoint",
-    entityId: endpointId,
-    metadata: {
-      kind: input.kind,
-      eventsCount: events.length,
-      enabled: enabledFlag === 1,
-    },
-    requestId: ctx.requestId,
-    createdAt: nowMs,
-  });
-
-  await d1.batch([
-    d1
-      .prepare(
-        `INSERT INTO webhook_endpoints (
-           id, organization_id, kind, url, secret, config, enc_key_version,
-           events, enabled, failure_count, disabled_at, last_success_at,
-           last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?)`,
-      )
-      .bind(
-        endpointId,
-        principal.organizationId,
-        input.kind,
-        storedUrl,
-        storedSecret,
-        storedConfig,
-        keyring.activeKeyId,
-        eventsJson,
-        enabledFlag,
-        nowMs,
-        nowMs,
-      ),
-    auditStmt,
-  ]);
-
-  const createdRow: FullWebhookEndpointRow = {
-    id: endpointId,
-    organization_id: principal.organizationId,
-    kind: input.kind,
-    url: storedUrl,
-    secret: storedSecret,
-    config: storedConfig,
-    enc_key_version: keyring.activeKeyId,
-    events: eventsJson,
-    enabled: enabledFlag,
-    failure_count: 0,
-    disabled_at: null,
-    last_success_at: null,
-    last_error: null,
-    created_at: nowMs,
-    updated_at: nowMs,
-  };
-
-  return {
-    webhook: await formatEndpointSummary(keyring, createdRow),
-    secret: revealedSecret,
-  };
+  const url =
+    input.url === undefined
+      ? undefined
+      : (await verifyDestination(existing.kind, { url: input.url }, options)).url;
+  const secret = input.secret ?? (input.rotateSecret ? generateWebhookSecretHex() : undefined);
+  return { url, secret: existing.kind === "generic" ? secret : undefined };
 }
 
 /**
  * Updates an outbound webhook endpoint (`url`, `events`, `enabled`, `config`, or secret rotation).
- * Re-validates SSRF/Slack/Telegram rules, re-encrypts FLE columns consistently under
- * `keyring.activeKeyId`, and resets `failure_count = 0, disabled_at = NULL` when re-enabling.
+ * Re-validates SSRF/Slack/Telegram rules, re-encrypts FLE columns under `keyring.activeKeyId`, and
+ * resets `failure_count = 0, disabled_at = NULL` when re-enabling. Only requested columns are
+ * written, so a failing delivery that disables the endpoint meanwhile is not undone. A new
+ * `generic` signing secret is returned ONCE.
  */
 export async function updateWebhookEndpoint(
   d1: D1Database,
@@ -604,217 +436,62 @@ export async function updateWebhookEndpoint(
   endpointId: string,
   input: UpdateWebhookEndpointInput,
   ctx: WebhookMutationContext,
-): Promise<UpdateWebhookEndpointResult> {
-  const existing = await d1
-    .prepare(
-      `SELECT ${ENDPOINT_SELECT_COLS}
-       FROM webhook_endpoints
-       WHERE id = ? AND organization_id = ?
-       LIMIT 1`,
-    )
-    .bind(endpointId, principal.organizationId)
-    .first<FullWebhookEndpointRow>();
+): Promise<{ readonly webhook: WebhookEndpointSummary; readonly secret?: string }> {
+  const existing = await loadEndpoint(d1, principal, endpointId);
+  const { organizationId } = principal;
+  const nowMs = Date.now();
 
-  if (!existing) {
+  const changes = await resolveCredentialChanges(
+    keyring,
+    existing,
+    input,
+    deploymentSsrfOptions(env, ctx),
+  );
+  const encrypted = await encryptColumns(
+    keyring,
+    { organizationId, tableName: "webhook_endpoints", rowId: endpointId },
+    changes,
+  );
+  const plainUrl = existing.kind === "generic";
+  const reencrypted = changes.secret !== undefined || (changes.url !== undefined && !plainUrl);
+
+  const set = assignColumns({
+    url: plainUrl ? changes.url : (encrypted.url ?? undefined),
+    secret: encrypted.secret ?? undefined,
+    config: encrypted.config ?? undefined,
+    enc_key_version: reencrypted ? keyring.activeKeyId : undefined,
+    events: input.events && JSON.stringify(input.events),
+    enabled: input.enabled === undefined ? undefined : Number(input.enabled),
+    ...(input.enabled && { failure_count: 0, disabled_at: null, last_error: null }),
+    updated_at: nowMs,
+  });
+  const update = d1
+    .prepare(
+      `UPDATE webhook_endpoints SET ${set.sql}
+       WHERE id = ? AND organization_id = ?
+       RETURNING ${ENDPOINT_COLUMNS}`,
+    )
+    .bind(...set.params, endpointId, organizationId);
+  const [updated] = await auditedWrite<FullWebhookEndpointRow>(
+    d1,
+    toActor(principal, ctx),
+    update,
+    {
+      eventType: "webhook.updated",
+      entityType: "webhook_endpoint",
+      entityId: endpointId,
+      metadata: {
+        kind: existing.kind,
+        enabled: input.enabled ?? existing.enabled === 1,
+        reencrypted,
+      },
+      createdAt: nowMs,
+    },
+  );
+  if (!updated) {
     throw new NotFoundError("Webhook endpoint not found.");
   }
-
-  const nowMs = ctx.nowMs ?? Date.now();
-  const kind = existing.kind as WebhookKind;
-  const ssrfOpts = buildSsrfOptions(env, ctx);
-
-  let nextUrl = existing.url;
-  let nextSecret = existing.secret;
-  let nextConfig = existing.config;
-  let nextEncKeyVersion = existing.enc_key_version;
-  let revealedSecret: string | undefined;
-
-  const nextEventsJson =
-    input.events !== undefined
-      ? JSON.stringify(normalizeWebhookEvents(input.events))
-      : existing.events;
-
-  let nextEnabled = existing.enabled;
-  let nextFailureCount = existing.failure_count;
-  let nextDisabledAt = existing.disabled_at;
-  let nextLastError = existing.last_error;
-
-  if (input.enabled === true) {
-    nextEnabled = 1;
-    nextFailureCount = 0;
-    nextDisabledAt = null;
-    nextLastError = null;
-  } else if (input.enabled === false) {
-    nextEnabled = 0;
-  }
-
-  let reencryptTouched = false;
-
-  if (kind === "generic") {
-    if (input.url !== undefined) {
-      const verified = await assertSafeWebhookDestination(input.url.trim(), ssrfOpts);
-      nextUrl = verified.normalizedUrl;
-    }
-    if (input.rotateSecret === true || input.secret !== undefined) {
-      const rawSecret =
-        input.secret !== undefined ? input.secret.trim() : generateWebhookSecretHex();
-      if (rawSecret.length < 16 || rawSecret.length > 256) {
-        throw new ValidationError("Webhook signing secret must be between 16 and 256 characters.");
-      }
-      revealedSecret = rawSecret;
-      nextSecret = await encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "webhook_endpoints",
-          rowId: endpointId,
-          columnName: "secret",
-        },
-        rawSecret,
-      );
-      reencryptTouched = true;
-    }
-  } else if (kind === "slack") {
-    if (input.url !== undefined) {
-      const slackUrl = assertValidSlackWebhookUrl(input.url.trim());
-      const verified = await assertSafeWebhookDestination(slackUrl, ssrfOpts);
-      nextUrl = await encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "webhook_endpoints",
-          rowId: endpointId,
-          columnName: "url",
-        },
-        verified.normalizedUrl,
-      );
-      reencryptTouched = true;
-    }
-  } else if (kind === "telegram") {
-    if (input.config !== undefined || input.botToken !== undefined || input.chatId !== undefined) {
-      const currentConfigJson = await decryptNullableField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "webhook_endpoints",
-          rowId: endpointId,
-          columnName: "config",
-        },
-        existing.config,
-      );
-      const currentParsed = currentConfigJson
-        ? (JSON.parse(currentConfigJson) as { botToken?: string; chatId?: string })
-        : {};
-
-      const mergedBotToken =
-        input.config?.botToken ?? input.botToken ?? currentParsed.botToken ?? "";
-      const mergedChatId = input.config?.chatId ?? input.chatId ?? currentParsed.chatId ?? "";
-
-      const validTg = assertValidTelegramConfig({
-        botToken: mergedBotToken,
-        chatId: mergedChatId,
-      });
-      const verified = await assertSafeWebhookDestination(validTg.apiUrl, ssrfOpts);
-      const [encUrl, encConfig] = await Promise.all([
-        encryptField(
-          keyring,
-          {
-            organizationId: principal.organizationId,
-            tableName: "webhook_endpoints",
-            rowId: endpointId,
-            columnName: "url",
-          },
-          verified.normalizedUrl,
-        ),
-        encryptField(
-          keyring,
-          {
-            organizationId: principal.organizationId,
-            tableName: "webhook_endpoints",
-            rowId: endpointId,
-            columnName: "config",
-          },
-          JSON.stringify({ botToken: validTg.botToken, chatId: validTg.chatId }),
-        ),
-      ]);
-      nextUrl = encUrl;
-      nextConfig = encConfig;
-      reencryptTouched = true;
-    }
-  }
-
-  if (reencryptTouched) {
-    nextEncKeyVersion = keyring.activeKeyId;
-  }
-
-  const { statement: auditStmt } = buildActivityLogStatement(d1, {
-    organizationId: principal.organizationId,
-    actorUserId: principal.userId,
-    actorType: resolveActorType(principal),
-    actorLabel: resolveActorLabel(principal, ctx.session),
-    eventType: "webhook.updated",
-    entityType: "webhook_endpoint",
-    entityId: endpointId,
-    metadata: {
-      kind,
-      enabled: nextEnabled === 1,
-      reencrypted: reencryptTouched,
-    },
-    requestId: ctx.requestId,
-    createdAt: nowMs,
-  });
-
-  await d1.batch([
-    d1
-      .prepare(
-        `UPDATE webhook_endpoints
-         SET url = ?,
-             secret = ?,
-             config = ?,
-             enc_key_version = ?,
-             events = ?,
-             enabled = ?,
-             failure_count = ?,
-             disabled_at = ?,
-             last_error = ?,
-             updated_at = ?
-         WHERE id = ? AND organization_id = ?`,
-      )
-      .bind(
-        nextUrl,
-        nextSecret,
-        nextConfig,
-        nextEncKeyVersion,
-        nextEventsJson,
-        nextEnabled,
-        nextFailureCount,
-        nextDisabledAt,
-        nextLastError,
-        nowMs,
-        endpointId,
-        principal.organizationId,
-      ),
-    auditStmt,
-  ]);
-
-  const updatedRow: FullWebhookEndpointRow = {
-    ...existing,
-    url: nextUrl,
-    secret: nextSecret,
-    config: nextConfig,
-    enc_key_version: nextEncKeyVersion,
-    events: nextEventsJson,
-    enabled: nextEnabled,
-    failure_count: nextFailureCount,
-    disabled_at: nextDisabledAt,
-    last_error: nextLastError,
-    updated_at: nowMs,
-  };
-
-  return {
-    webhook: await formatEndpointSummary(keyring, updatedRow),
-    ...(revealedSecret !== undefined ? { secret: revealedSecret } : {}),
-  };
+  return { webhook: await formatEndpointSummary(keyring, updated), secret: changes.secret };
 }
 
 /**
@@ -824,39 +501,83 @@ export async function deleteWebhookEndpoint(
   d1: D1Database,
   principal: Principal,
   endpointId: string,
-  ctx: Pick<WebhookMutationContext, "session" | "requestId" | "nowMs">,
+  ctx: Pick<WebhookMutationContext, "session" | "requestId">,
 ): Promise<{ readonly deleted: true; readonly id: string }> {
-  const nowMs = ctx.nowMs ?? Date.now();
-  // Use `RETURNING id` because SQLite `meta.changes` includes cascaded `webhook_deliveries` rows.
-  const deletedRow = await d1
-    .prepare("DELETE FROM webhook_endpoints WHERE id = ? AND organization_id = ? RETURNING id")
-    .bind(endpointId, principal.organizationId)
-    .first<{ id: string }>();
-
-  if (!deletedRow) {
+  const [deleted] = await auditedWrite(
+    d1,
+    toActor(principal, ctx),
+    d1
+      .prepare("DELETE FROM webhook_endpoints WHERE id = ? AND organization_id = ? RETURNING id")
+      .bind(endpointId, principal.organizationId),
+    {
+      eventType: "webhook.deleted",
+      entityType: "webhook_endpoint",
+      entityId: endpointId,
+      metadata: {},
+      createdAt: Date.now(),
+    },
+  );
+  if (!deleted) {
     throw new NotFoundError("Webhook endpoint not found.");
   }
-
-  await recordActivity(d1, {
-    organizationId: principal.organizationId,
-    actorUserId: principal.userId,
-    actorType: resolveActorType(principal),
-    actorLabel: resolveActorLabel(principal, ctx.session),
-    eventType: "webhook.deleted",
-    entityType: "webhook_endpoint",
-    entityId: endpointId,
-    metadata: {},
-    requestId: ctx.requestId,
-    createdAt: nowMs,
-  });
-
   return { deleted: true, id: endpointId };
 }
 
+async function buildTestRequest(
+  keyring: Keyring,
+  endpoint: FullWebhookEndpointRow,
+  deliveryId: string,
+  payloadJson: string,
+  nowMs: number,
+  options: AssertSafeWebhookOptions,
+): Promise<{ readonly url: string; readonly init: RequestInit }> {
+  const { kind, ...stored } = await decryptEndpoint(keyring, endpoint, ["url", "secret", "config"]);
+  const { url, telegram } = await verifyDestination(
+    kind,
+    { url: stored.url, telegram: parseStoredJson(stored.config, storedTelegramSchema) },
+    options,
+  );
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const text = "[Rezolv] webhook.test";
+  if (telegram) {
+    const body = { chat_id: telegram.chatId, text, disable_web_page_preview: true };
+    return { url, init: { headers, body: JSON.stringify(body) } };
+  }
+  headers["X-Rezolv-Event"] = "webhook.test";
+  headers["X-Rezolv-Delivery"] = deliveryId;
+  if (kind === "slack") {
+    return { url, init: { headers, body: JSON.stringify({ text }) } };
+  }
+  if (stored.secret) {
+    headers["X-Rezolv-Signature"] = await signWebhookPayload(
+      stored.secret,
+      Math.floor(nowMs / 1_000),
+      payloadJson,
+    );
+  }
+  return { url, init: { headers, body: payloadJson } };
+}
+
+function deliveryErrorCode(err: unknown): string {
+  if (err instanceof SsrfBlockedError) {
+    return `ssrf_blocked:${err.reason}`;
+  }
+  if (err instanceof ValidationError) {
+    return "invalid_endpoint_config";
+  }
+  if (err instanceof CryptoIntegrityError) {
+    return "crypto_integrity_error";
+  }
+  return err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")
+    ? "timeout"
+    : "delivery_error";
+}
+
 /**
- * Inserts a durable `webhook.test` delivery row (FLE-encrypted payload) and runs an immediate
- * single-shot test delivery. Failed test deliveries are marked `abandoned` immediately (never
- * retried by cron) and NEVER increment `webhook_endpoints.failure_count` or auto-disable the endpoint.
+ * Runs an immediate single-shot `webhook.test` delivery and records its outcome with the
+ * FLE-encrypted payload. Failed test deliveries are `abandoned` right away (never retried by cron)
+ * and NEVER increment `webhook_endpoints.failure_count` or auto-disable the endpoint.
  */
 export async function testWebhookEndpoint(
   d1: D1Database,
@@ -866,228 +587,79 @@ export async function testWebhookEndpoint(
   endpointId: string,
   ctx: WebhookMutationContext,
 ): Promise<AttemptWebhookDeliveryResult> {
-  const endpoint = await d1
-    .prepare(
-      `SELECT ${ENDPOINT_SELECT_COLS}
-       FROM webhook_endpoints
-       WHERE id = ? AND organization_id = ?
-       LIMIT 1`,
-    )
-    .bind(endpointId, principal.organizationId)
-    .first<FullWebhookEndpointRow>();
-
-  if (!endpoint) {
-    throw new NotFoundError("Webhook endpoint not found.");
-  }
-
-  const nowMs = ctx.nowMs ?? Date.now();
+  const endpoint = await loadEndpoint(d1, principal, endpointId);
+  const { organizationId } = principal;
+  const nowMs = Date.now();
   const deliveryId = generateId(ID_PREFIXES.webhookDelivery);
-  const leaseUntil = nowMs + WEBHOOK_DELIVERY_LEASE_MS;
-
-  const testPayloadJson = JSON.stringify({
+  const payloadJson = JSON.stringify({
     id: deliveryId,
     event: "webhook.test",
-    organizationId: principal.organizationId,
+    organizationId,
     createdAt: nowMs,
     data: {
       test: true,
-      endpointId: endpoint.id,
+      endpointId,
       message: "Rezolv outbound webhook verification event.",
     },
   });
 
-  const encryptedPayload = await encryptField(
-    keyring,
-    {
-      organizationId: principal.organizationId,
-      tableName: "webhook_deliveries",
-      rowId: deliveryId,
-      columnName: "payload",
-    },
-    testPayloadJson,
-  );
-
-  await d1
-    .prepare(
-      `INSERT INTO webhook_deliveries (
-         id, organization_id, endpoint_id, event, payload, enc_key_version,
-         status, attempts, lease_until, next_attempt_at, response_code, last_error,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, 'webhook.test', ?, ?, 'processing', 0, ?, 0, NULL, NULL, ?, ?)`,
-    )
-    .bind(
-      deliveryId,
-      principal.organizationId,
-      endpoint.id,
-      encryptedPayload,
-      keyring.activeKeyId,
-      leaseUntil,
-      nowMs,
-      nowMs,
-    )
-    .run();
-
-  const ssrfOpts = buildSsrfOptions(env, ctx);
-  const fetchFn: typeof fetch = ctx.fetchFn ?? ((url, init) => fetch(url, init));
-  const kind = endpoint.kind as WebhookKind;
-
   let responseCode: number | null = null;
   let errorCode: string | null = null;
-  let delivered = false;
-
   try {
-    let targetUrl: string;
-    let headers: Record<string, string>;
-    let body: string;
-
-    if (kind === "slack") {
-      const rawUrl = isEncryptedEnvelope(endpoint.url)
-        ? await decryptField(
-            keyring,
-            {
-              organizationId: endpoint.organization_id,
-              tableName: "webhook_endpoints",
-              rowId: endpoint.id,
-              columnName: "url",
-            },
-            endpoint.url,
-          )
-        : endpoint.url;
-      const slackUrl = assertValidSlackWebhookUrl(rawUrl);
-      const verified = await assertSafeWebhookDestination(slackUrl, ssrfOpts);
-      targetUrl = verified.normalizedUrl;
-      headers = {
-        "Content-Type": "application/json",
-        "X-Rezolv-Event": "webhook.test",
-        "X-Rezolv-Delivery": deliveryId,
-      };
-      body = JSON.stringify({ text: "[Rezolv] webhook.test" });
-    } else if (kind === "telegram") {
-      const configJson = await decryptNullableField(
-        keyring,
-        {
-          organizationId: endpoint.organization_id,
-          tableName: "webhook_endpoints",
-          rowId: endpoint.id,
-          columnName: "config",
-        },
-        endpoint.config,
-      );
-      if (!configJson) {
-        throw new ValidationError("Telegram webhook configuration is missing.");
-      }
-      const parsedCfg = JSON.parse(configJson) as { botToken?: unknown; chatId?: unknown };
-      const validTg = assertValidTelegramConfig({
-        botToken: typeof parsedCfg.botToken === "string" ? parsedCfg.botToken : "",
-        chatId:
-          typeof parsedCfg.chatId === "string" || typeof parsedCfg.chatId === "number"
-            ? parsedCfg.chatId
-            : "",
-      });
-      const verified = await assertSafeWebhookDestination(validTg.apiUrl, ssrfOpts);
-      targetUrl = verified.normalizedUrl;
-      headers = { "Content-Type": "application/json" };
-      body = JSON.stringify({
-        chat_id: validTg.chatId,
-        text: "[Rezolv] webhook.test",
-        disable_web_page_preview: true,
-      });
-    } else {
-      const rawUrl = isEncryptedEnvelope(endpoint.url)
-        ? await decryptField(
-            keyring,
-            {
-              organizationId: endpoint.organization_id,
-              tableName: "webhook_endpoints",
-              rowId: endpoint.id,
-              columnName: "url",
-            },
-            endpoint.url,
-          )
-        : endpoint.url;
-      const verified = await assertSafeWebhookDestination(rawUrl, ssrfOpts);
-      const decryptedSecret = await decryptNullableField(
-        keyring,
-        {
-          organizationId: endpoint.organization_id,
-          tableName: "webhook_endpoints",
-          rowId: endpoint.id,
-          columnName: "secret",
-        },
-        endpoint.secret,
-      );
-      targetUrl = verified.normalizedUrl;
-      headers = {
-        "Content-Type": "application/json",
-        "X-Rezolv-Event": "webhook.test",
-        "X-Rezolv-Delivery": deliveryId,
-      };
-      if (decryptedSecret && decryptedSecret.length > 0) {
-        headers["X-Rezolv-Signature"] = await signWebhookPayload(
-          decryptedSecret,
-          Math.floor(nowMs / 1_000),
-          testPayloadJson,
-        );
-      }
-      body = testPayloadJson;
-    }
-
-    const response = await fetchFn(targetUrl, {
+    const { url, init } = await buildTestRequest(
+      keyring,
+      endpoint,
+      deliveryId,
+      payloadJson,
+      nowMs,
+      deploymentSsrfOptions(env, ctx),
+    );
+    const response = await (ctx.fetchFn ?? fetch)(url, {
+      ...init,
       method: "POST",
-      headers,
-      body,
       redirect: "manual",
       signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
     });
-
     responseCode = response.status;
     await response.body?.cancel().catch(() => undefined);
-
-    if (response.status >= 200 && response.status < 300) {
-      delivered = true;
-    } else if (response.status >= 300 && response.status < 400) {
-      errorCode = `redirect_blocked_${response.status}`;
-    } else {
-      errorCode = `http_${response.status}`;
+    if (!response.ok) {
+      const redirected = responseCode >= 300 && responseCode < 400;
+      errorCode = `${redirected ? "redirect_blocked" : "http"}_${responseCode}`;
     }
   } catch (err: unknown) {
-    if (err instanceof SsrfBlockedError) {
-      errorCode = `ssrf_blocked:${err.reason}`;
-    } else if (err instanceof ValidationError) {
-      errorCode = "invalid_endpoint_config";
-    } else if (err instanceof CryptoIntegrityError) {
-      errorCode = "crypto_integrity_error";
-    } else if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
-      errorCode = "timeout";
-    } else {
-      errorCode = "delivery_error";
-    }
+    errorCode = deliveryErrorCode(err);
   }
 
-  // Test deliveries are strictly single-shot (`delivered` or `abandoned`, `next_attempt_at = 0`)
-  // and NEVER increment `webhook_endpoints.failure_count` or disable the endpoint!
-  const finalStatus: WebhookDeliveryStatus = delivered ? "delivered" : "abandoned";
+  const status: WebhookDeliveryStatus = errorCode === null ? "delivered" : "abandoned";
+  const { payload } = await encryptColumns(
+    keyring,
+    { organizationId, tableName: "webhook_deliveries", rowId: deliveryId },
+    { payload: payloadJson },
+  );
+  const row = insertColumns({
+    id: deliveryId,
+    organization_id: organizationId,
+    endpoint_id: endpointId,
+    event: "webhook.test",
+    payload,
+    enc_key_version: keyring.activeKeyId,
+    status,
+    attempts: 1,
+    response_code: responseCode,
+    last_error: errorCode,
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  // Selecting from the endpoint inserts nothing if it was deleted during the request.
   await d1
     .prepare(
-      `UPDATE webhook_deliveries
-       SET status = ?,
-           attempts = 1,
-           lease_until = 0,
-           next_attempt_at = 0,
-           response_code = ?,
-           last_error = ?,
-           updated_at = ?
-       WHERE id = ? AND organization_id = ?`,
+      `INSERT INTO webhook_deliveries ${row.sql}
+       FROM webhook_endpoints WHERE id = ? AND organization_id = ?`,
     )
-    .bind(finalStatus, responseCode, errorCode, nowMs, deliveryId, principal.organizationId)
+    .bind(...row.params, endpointId, organizationId)
     .run();
 
-  return {
-    deliveryId,
-    status: finalStatus,
-    responseCode,
-    errorCode,
-  };
+  return { deliveryId, status, responseCode, errorCode };
 }
 
 /**
@@ -1097,64 +669,39 @@ export async function listWebhookDeliveries(
   d1: D1Database,
   principal: Principal,
   endpointId: string,
-  options: ListWebhookDeliveriesOptions = {},
+  options: { readonly limit?: string | number; readonly cursor?: string } = {},
 ): Promise<PaginatedResponse<WebhookDeliverySummary>> {
-  const exists = await d1
-    .prepare(
-      `SELECT id
-       FROM webhook_endpoints
-       WHERE id = ? AND organization_id = ?
-       LIMIT 1`,
-    )
-    .bind(endpointId, principal.organizationId)
-    .first<{ id: string }>();
+  const limit = clampPaginationLimit(options.limit, 20, 50);
+  const cursor = decodeKeysetCursor(options.cursor);
+  const scope = [endpointId, principal.organizationId];
 
-  if (!exists) {
+  const [endpoints, deliveries] = await d1.batch([
+    d1
+      .prepare("SELECT id FROM webhook_endpoints WHERE id = ? AND organization_id = ?")
+      .bind(...scope),
+    d1
+      .prepare(
+        `SELECT id, endpoint_id, event, status, attempts, response_code,
+                last_error, next_attempt_at, created_at, updated_at
+         FROM webhook_deliveries
+         WHERE endpoint_id = ? AND organization_id = ?
+           ${cursor ? "AND (created_at < ? OR (created_at = ? AND id < ?))" : ""}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .bind(...scope, ...(cursor ? [cursor.sortKey, cursor.sortKey, cursor.id] : []), limit + 1),
+  ]);
+  if (!endpoints?.results.length) {
     throw new NotFoundError("Webhook endpoint not found.");
   }
 
-  const limit = clampPaginationLimit(options.limit, 20, 50);
-  const cursor = decodeKeysetCursor(options.cursor);
-
-  const whereParts = ["organization_id = ?", "endpoint_id = ?"];
-  const params: (string | number)[] = [principal.organizationId, endpointId];
-
-  if (cursor) {
-    whereParts.push("(created_at < ? OR (created_at = ? AND id < ?))");
-    params.push(cursor.sortKey, cursor.sortKey, cursor.id);
-  }
-
-  const res = await d1
-    .prepare(
-      `SELECT id, endpoint_id, event, status, attempts, response_code,
-              last_error, next_attempt_at, created_at, updated_at
-       FROM webhook_deliveries
-       WHERE ${whereParts.join(" AND ")}
-       ORDER BY created_at DESC, id DESC
-       LIMIT ?`,
-    )
-    .bind(...params, limit + 1)
-    .all<WebhookDeliveryListRow>();
-
-  const hasMore = res.results.length > limit;
-  const slice = hasMore ? res.results.slice(0, limit) : res.results;
-  const last = slice[slice.length - 1];
-
-  return {
-    items: slice.map((row) => ({
-      id: row.id,
-      endpointId: row.endpoint_id,
-      event: row.event,
-      status: row.status as WebhookDeliveryStatus,
-      attempts: row.attempts,
-      responseCode: row.response_code,
-      lastError: row.last_error ? redactSensitiveText(row.last_error) : null,
-      nextAttemptAt: row.next_attempt_at,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    })),
-    nextCursor:
-      hasMore && last ? encodeKeysetCursor({ sortKey: last.created_at, id: last.id }) : null,
-    hasMore,
-  };
+  return toKeysetPage(
+    deliveries!.results as DbRow<WebhookDeliverySummary>[],
+    limit,
+    (row) => ({ sortKey: row.created_at, id: row.id }),
+    (row) => ({
+      ...camelRow(row),
+      lastError: row.last_error && redactSensitiveText(row.last_error),
+    }),
+  );
 }

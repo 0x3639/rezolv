@@ -2,14 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { Hono, type Context } from "hono";
 import * as z from "zod";
-import {
-  checkNativeRateLimit,
-  requirePrincipal,
-  requireRole,
-  requireSessionAuth,
-  type AppEnv,
-} from "../middleware";
-import { resolveActorLabel, resolveActorType } from "../repos";
+import { requirePrincipal, requireRole, requireSessionAuth, type AppEnv } from "../middleware";
+import { resolveActorType } from "../repos";
 import {
   createBackup,
   downloadBackupTableStream,
@@ -19,6 +13,7 @@ import {
 } from "../services/backups";
 import { recordActivity } from "../services/primitives";
 import { ValidationError } from "../shared/errors";
+import { buildActor, parseJson, writeLimit } from "./helpers";
 
 const createBackupSchema = z
   .object({
@@ -34,32 +29,20 @@ const updateBackupScheduleSchema = z
   })
   .strict();
 
-async function parseOptionalJson<T>(
-  c: Context<AppEnv>,
-  schema: z.ZodType<T>,
-  defaultValue: T,
-): Promise<T> {
-  const text = await c.req.text();
-  if (text.trim().length === 0) {
-    return defaultValue;
+/**
+ * Header values are trimmed and limited to Latin-1, so clients send the passphrase
+ * percent-encoded; the raw header is still accepted for existing API scripts.
+ */
+function readBackupPassphrase(c: Context<AppEnv>): string | undefined {
+  const encoded = c.req.header("x-backup-passphrase-encoded");
+  if (encoded === undefined) {
+    return c.req.header("x-backup-passphrase");
   }
-  let raw: unknown;
   try {
-    raw = JSON.parse(text);
+    return decodeURIComponent(encoded);
   } catch {
-    throw new ValidationError("Request body must be valid JSON.");
+    throw new ValidationError("X-Backup-Passphrase-Encoded must be percent-encoded UTF-8.");
   }
-  return schema.parse(raw);
-}
-
-async function parseJson<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T> {
-  let raw: unknown;
-  try {
-    raw = await c.req.json();
-  } catch {
-    throw new ValidationError("Request body must be valid JSON.");
-  }
-  return schema.parse(raw);
 }
 
 /**
@@ -72,66 +55,47 @@ export function createBackupsRoutes(): Hono<AppEnv> {
   routes.use("*", requireSessionAuth, requireRole("admin"));
 
   routes.get("/", async (c) => {
-    const principal = requirePrincipal(c);
-    const result = await listBackups(c.env.DB, principal, {
+    const result = await listBackups(c.env.DB, requirePrincipal(c), {
       limit: c.req.query("limit"),
       cursor: c.req.query("cursor"),
     });
     return c.json(result, 200);
   });
 
-  routes.post("/", async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `backups:${principal.organizationId}:${principal.userId}`,
-    );
-
-    const body = await parseOptionalJson(c, createBackupSchema, {});
+  routes.post("/", writeLimit("backups"), async (c) => {
+    // The body is optional: an empty request creates an org-key backup.
+    const hasBody = (await c.req.text()).trim().length > 0;
     const backup = await createBackup(
       c.env.DB,
       c.env.ATTACHMENTS,
       c.get("keyring"),
-      principal,
-      body,
-      {
-        session: c.get("session"),
-        requestId: c.get("requestId"),
-      },
+      requirePrincipal(c),
+      hasBody ? await parseJson(c, createBackupSchema) : {},
+      { session: c.get("session"), requestId: c.get("requestId") },
     );
-
     return c.json({ backup }, backup.status === "completed" ? 201 : 202);
   });
 
   // Static `/schedule` routes registered before `/:id/*`
   routes.get("/schedule", async (c) => {
-    const principal = requirePrincipal(c);
-    const schedule = await getBackupSchedule(c.env.DB, principal);
+    const schedule = await getBackupSchedule(c.env.DB, requirePrincipal(c));
     return c.json({ schedule }, 200);
   });
 
-  routes.put("/schedule", async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `backups-schedule:${principal.organizationId}:${principal.userId}`,
+  routes.put("/schedule", writeLimit("backups-schedule"), async (c) => {
+    const schedule = await updateBackupSchedule(
+      c.env.DB,
+      requirePrincipal(c),
+      await parseJson(c, updateBackupScheduleSchema),
+      { session: c.get("session"), requestId: c.get("requestId") },
     );
-
-    const body = await parseJson(c, updateBackupScheduleSchema);
-    const schedule = await updateBackupSchedule(c.env.DB, principal, body, {
-      session: c.get("session"),
-      requestId: c.get("requestId"),
-    });
     return c.json({ schedule }, 200);
   });
 
   routes.get("/:id/download/:table", async (c) => {
-    const principal = requirePrincipal(c);
+    const { principal, actorLabel, requestId } = buildActor(c);
     const backupId = c.req.param("id");
     const tableName = c.req.param("table");
-    const passphrase = c.req.header("x-backup-passphrase") ?? undefined;
 
     const result = await downloadBackupTableStream(
       c.env.DB,
@@ -140,14 +104,14 @@ export function createBackupsRoutes(): Hono<AppEnv> {
       principal,
       backupId,
       tableName,
-      { passphrase },
+      { passphrase: readBackupPassphrase(c) },
     );
 
     await recordActivity(c.env.DB, {
       organizationId: principal.organizationId,
       actorUserId: principal.userId,
       actorType: resolveActorType(principal),
-      actorLabel: resolveActorLabel(principal, c.get("session")),
+      actorLabel,
       eventType: "backup.downloaded",
       entityType: "organization_backup",
       entityId: backupId,
@@ -156,7 +120,7 @@ export function createBackupsRoutes(): Hono<AppEnv> {
         expectedChunkCount: result.expectedChunkCount,
         rowCount: result.rowCount,
       },
-      requestId: c.get("requestId"),
+      requestId,
     });
 
     return new Response(result.stream, {

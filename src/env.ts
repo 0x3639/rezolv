@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import type { DeploymentMode, MailProviderId, SearchEncryptionMode } from "./shared/types";
+import {
+  DEPLOYMENT_MODES,
+  type DeploymentMode,
+  type MailProviderId,
+  type SearchEncryptionMode,
+} from "./shared/types";
 
 export interface Env {
   // Cloudflare platform bindings (synchronized with wrangler.jsonc)
@@ -63,4 +68,10 @@ export interface Env {
   TURNSTILE_SECRET_KEY?: string;
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
+}
+
+/** Resolves `DEPLOYMENT_MODE` fail-closed to `"single_tenant"` (Single Mode default). */
+export function resolveDeploymentMode(raw: string | undefined | null): DeploymentMode {
+  const mode = raw?.trim();
+  return DEPLOYMENT_MODES.find((candidate) => candidate === mode) ?? "single_tenant";
 }

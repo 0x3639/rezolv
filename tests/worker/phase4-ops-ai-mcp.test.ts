@@ -2203,9 +2203,7 @@ describe("Phase 4a: Ops (Webhooks & Backups), Privacy/GDPR, Reports, AI Assistan
         .bind(failedBkpId, fx.orgId, failedPrefix, fx.now, fx.now + 86_400_000, fx.now, fx.now)
         .run();
 
-      const reapRes = await reapFailedBackups(env.DB, env.ATTACHMENTS, fx.now + 10_000, 5, {
-        maxStatements: 4,
-      });
+      const reapRes = await reapFailedBackups(env.DB, env.ATTACHMENTS, fx.now + 10_000, 5);
       expect(reapRes.reapedBackupIds).toContain(failedBkpId);
       expect(reapRes.deletedObjectCount).toBe(2);
       expect(reapRes.statementsUsed).toBeLessThanOrEqual(4);
@@ -2235,7 +2233,7 @@ describe("Phase 4a: Ops (Webhooks & Backups), Privacy/GDPR, Reports, AI Assistan
            ON CONFLICT(organization_id, key) DO UPDATE SET value = excluded.value`,
         ).bind(fx2.orgId, schedVal, fx.now),
       ]);
-      const tick1 = await scheduleDueWeeklyBackups(env.DB, sundayTime, { maxStatements: 4 });
+      const tick1 = await scheduleDueWeeklyBackups(env.DB, sundayTime);
       expect(tick1.scheduledCount).toBe(1);
       expect(tick1.statementsUsed).toBeLessThanOrEqual(4);
     });

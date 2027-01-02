@@ -1,37 +1,28 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
-import { useState, type ReactElement } from "react";
-import { RouterProvider } from "react-router";
-import { RootErrorBoundary } from "./components/ui";
-import { appQueryClient } from "./lib/queryClient";
+import { QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
+import { BrowserRouter } from "react-router";
+import { RootErrorBoundary } from "./components/ui/RootErrorBoundary";
+import { createAppQueryClient } from "./lib/queryClient";
 import { AuthProvider } from "./providers/AuthProvider";
 import { ThemeProvider } from "./providers/ThemeProvider";
 import { ToastProvider } from "./providers/ToastProvider";
-import { createAppRouter, type AppRouteSlots } from "./router";
+import { AppRoutes } from "./router";
 
-export interface AppProps {
-  readonly queryClient?: QueryClient;
-  readonly router?: ReturnType<typeof createAppRouter>;
-  readonly routeSlots?: AppRouteSlots;
-}
+const queryClient = createAppQueryClient();
 
-export function App({
-  queryClient = appQueryClient,
-  router: providedRouter,
-  routeSlots,
-}: AppProps = {}): ReactElement {
-  const [defaultRouter] = useState(() => providedRouter ?? createAppRouter(routeSlots));
-  const activeRouter = providedRouter ?? defaultRouter;
-
+export function App(): ReactElement {
   return (
     <RootErrorBoundary>
       <ThemeProvider>
         <QueryClientProvider client={queryClient}>
           <AuthProvider>
             <ToastProvider>
-              <RouterProvider router={activeRouter} />
+              <BrowserRouter>
+                <AppRoutes />
+              </BrowserRouter>
             </ToastProvider>
           </AuthProvider>
         </QueryClientProvider>

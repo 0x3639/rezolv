@@ -5,10 +5,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
 import { parseLocalEndOfDay } from "../lib/format";
-import { SETTINGS_SECTIONS, SettingsPage } from "../pages/settings";
+import { SettingsPage } from "../pages/settings/SettingsPage";
+import { SETTINGS_SECTIONS } from "../pages/settings/sections/sectionMeta";
 import { AuthProvider } from "../providers/AuthProvider";
 import { ThemeProvider } from "../providers/ThemeProvider";
 import { ToastProvider } from "../providers/ToastProvider";
@@ -239,8 +240,25 @@ function renderSettings(
   return { ...result, queryClient };
 }
 
+/** Under fake timers: lets the lazy section render, then its first request finish. */
+async function flushFirstLoad(): Promise<void> {
+  for (const ms of [0, 50]) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+}
+
 describe("SettingsPage & all 15 sections", () => {
   const originalFetch = globalThis.fetch;
+
+  // The sections are lazy chunks. Loading them up front lets the fake-timer tests open one.
+  beforeAll(async () => {
+    await Promise.all([
+      import("../pages/settings/sections/SecuritySection"),
+      import("../pages/settings/sections/BackupsSection"),
+    ]);
+  });
 
   beforeEach(() => {
     document.cookie = "rezolv_csrf=test_csrf_token; Path=/";
@@ -348,10 +366,7 @@ describe("SettingsPage & all 15 sections", () => {
 
     renderSettings("/settings/security");
 
-    // Flush initial fetch promise under fake timers
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
+    await flushFirstLoad();
 
     const progressbar = screen.getByRole("progressbar", {
       name: "Field-Level Encryption key rotation progress",
@@ -402,7 +417,7 @@ describe("SettingsPage & all 15 sections", () => {
 
     renderSettings("/settings/security");
 
-    const section = screen.getByTestId("settings-section-security");
+    const section = await screen.findByTestId("settings-section-security");
     const alert = await within(section).findByRole("alert");
     expect(alert).toHaveClass("banner--amber");
     expect(alert).toHaveTextContent(/Plaintext FTS5 enabled/i);
@@ -720,9 +735,7 @@ describe("SettingsPage & all 15 sections", () => {
 
     renderSettings("/settings/backups");
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
+    await flushFirstLoad();
 
     expect(listCalls).toBe(1);
     expect(screen.getByText(/Backup in progress/i)).toBeInTheDocument();
@@ -856,7 +869,7 @@ describe("SettingsPage & all 15 sections", () => {
 
     // 4. MCP section: endpoint, password-masked preview toggle, single-quoted CLI snippet
     const mcpRender = renderSettings("/settings/mcp");
-    expect(screen.getByText("https://rezolv.help/api/mcp")).toBeInTheDocument();
+    expect(await screen.findByText("https://rezolv.help/api/mcp")).toBeInTheDocument();
     const keyInput = screen.getByLabelText(/API key preview/i);
     expect(keyInput).toHaveAttribute("type", "password");
     await user.type(keyInput, "rzv_live_test'key");
@@ -908,7 +921,7 @@ describe("SettingsPage & all 15 sections", () => {
     // 7. Account theme switch + change password
     globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ ok: true }));
     const acctRender = renderSettings("/settings/account");
-    await user.click(screen.getByRole("button", { name: "Dark" }));
+    await user.click(await screen.findByRole("button", { name: "Dark" }));
     expect(document.documentElement.dataset.theme).toBe("dark");
     await user.type(screen.getByLabelText("Current password"), "old-password-123");
     await user.type(screen.getByLabelText("New password"), "new-strong-password-456");
@@ -996,7 +1009,9 @@ describe("SettingsPage & all 15 sections", () => {
       const view = renderSettings(`/settings/${entry.section}`);
 
       // Heading ALWAYS renders even on error
-      expect(screen.getByRole("heading", { level: 2, name: entry.heading })).toBeInTheDocument();
+      expect(
+        await screen.findByRole("heading", { level: 2, name: entry.heading }),
+      ).toBeInTheDocument();
       const sectionEl = screen.getByTestId(`settings-section-${entry.section}`);
       const alert = await within(sectionEl).findByRole("alert");
       expect(alert).toHaveTextContent(`Simulated outage on ${entry.section}`);

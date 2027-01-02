@@ -430,6 +430,7 @@ export const tickets = sqliteTable(
       .on(table.organizationId, table.resolvedAt)
       .where(sql`resolved_at IS NOT NULL`),
     index("tickets_org_created_idx").on(table.organizationId, table.createdAt),
+    index("tickets_org_updated_idx").on(table.organizationId, table.updatedAt, table.id),
     index("tickets_cron_sla_active_idx")
       .on(table.nextSlaDueAt)
       .where(

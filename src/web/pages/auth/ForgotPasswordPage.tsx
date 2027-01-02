@@ -1,63 +1,38 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useMutation } from "@tanstack/react-query";
-import { useId, useState, type FormEvent, type ReactElement } from "react";
-import { Link } from "react-router";
-import { Button } from "../../components/ui";
-import { api } from "../../lib";
+import { useState, type ReactElement } from "react";
+import { TextField } from "../../components/ui/Field";
+import { useAppMutation } from "../../hooks/useAppMutation";
+import { api } from "../../lib/api";
 import type { OkResponse } from "../../types/api";
-import { AuthLayout, useAuthConfig } from "./AuthLayout";
-import { TurnstileWidget } from "./TurnstileWidget";
+import { AuthForm, AuthLayout, AuthNotice, SignInPrompt, useTurnstile } from "./AuthLayout";
 
 export function ForgotPasswordPage(): ReactElement {
-  const emailId = useId();
   const [email, setEmail] = useState("");
-  const [submitted, setSubmitted] = useState(false);
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
-  const [turnstileReset, setTurnstileReset] = useState(0);
-  const [formError, setFormError] = useState<string | null>(null);
 
-  const configQuery = useAuthConfig();
-  const turnstileSiteKey = configQuery.data?.turnstileSiteKey ?? null;
-
-  const forgotMutation = useMutation({
-    mutationFn: (payload: { readonly email: string; readonly turnstileToken?: string }) =>
+  const requestLink = useAppMutation({
+    mutationFn: (body: { email: string; turnstileToken?: string }) =>
       api<OkResponse>("/api/auth/forgot-password", {
         method: "POST",
-        body: payload,
+        body,
         skipUnauthEvent: true,
       }),
-    onSuccess: () => {
-      setSubmitted(true);
-      setFormError(null);
-    },
-    onError: (err: unknown) => {
-      setTurnstileToken(null);
-      setTurnstileReset((prev) => prev + 1);
-      setFormError(err instanceof Error ? err.message : "Could not process password reset.");
-    },
+    onError: () => turnstile.reset(),
+    errorToast: false,
+    errorFallback: "Could not process password reset.",
   });
+  const turnstile = useTurnstile("forgot_password", requestLink.setFormError);
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
-    event.preventDefault();
-    setFormError(null);
-
+  const handleSubmit = (): void => {
     const trimmedEmail = email.trim();
     if (trimmedEmail.length === 0) {
-      setFormError("Enter your email address.");
-      return;
+      requestLink.setFormError("Enter your email address.");
+    } else if (turnstile.unsolved) {
+      requestLink.setFormError("Complete the verification challenge before continuing.");
+    } else {
+      requestLink.mutate({ email: trimmedEmail, ...turnstile.payload });
     }
-
-    if (turnstileSiteKey && !turnstileToken) {
-      setFormError("Complete the verification challenge before continuing.");
-      return;
-    }
-
-    forgotMutation.mutate({
-      email: trimmedEmail,
-      ...(turnstileToken ? { turnstileToken } : {}),
-    });
   };
 
   return (
@@ -65,74 +40,34 @@ export function ForgotPasswordPage(): ReactElement {
       title="Reset your password"
       subtitle="Enter your email address and we will send a time-limited reset link."
     >
-      {submitted ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-          <div className="banner banner--green" role="status">
-            <span>
-              If an account matches that email address, we have sent a password reset link. Check
-              your inbox — links expire after 30 minutes.
-            </span>
-          </div>
-          <Button asChild variant="primary" fullWidth>
-            <Link to="/login">Back to sign in</Link>
-          </Button>
-        </div>
+      {requestLink.isSuccess ? (
+        <AuthNotice tone="green" role="status" linkTo="/login" linkLabel="Back to sign in">
+          If an account matches that email address, we have sent a password reset link. Check your
+          inbox — links expire after 30 minutes.
+        </AuthNotice>
       ) : (
         <>
-          {formError ? (
-            <div className="banner banner--red" role="alert">
-              <span>{formError}</span>
-            </div>
-          ) : null}
-
-          <form
+          <AuthForm
+            error={requestLink.formError}
+            submitLabel="Send reset link"
+            busy={requestLink.isPending}
             onSubmit={handleSubmit}
-            noValidate
-            style={{ display: "flex", flexDirection: "column", gap: "14px" }}
           >
-            <div className="field">
-              <label className="field-label" htmlFor={emailId}>
-                Email address
-              </label>
-              <input
-                id={emailId}
-                name="email"
-                type="email"
-                autoComplete="email"
-                className="input"
-                placeholder="you@rezolv.help"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                required
-              />
-            </div>
-
-            <TurnstileWidget
-              siteKey={turnstileSiteKey}
-              action="forgot_password"
-              resetSignal={turnstileReset}
-              onToken={setTurnstileToken}
-              onError={(msg) => setFormError(msg)}
+            <TextField
+              id="forgot-email"
+              label="Email address"
+              name="email"
+              type="email"
+              autoComplete="email"
+              placeholder="you@rezolv.help"
+              value={email}
+              onChange={setEmail}
+              required
             />
+            {turnstile.widget}
+          </AuthForm>
 
-            <Button type="submit" variant="primary" fullWidth loading={forgotMutation.isPending}>
-              Send reset link
-            </Button>
-          </form>
-
-          <p
-            style={{
-              margin: 0,
-              fontSize: "var(--text-ui)",
-              color: "var(--fg-secondary)",
-              textAlign: "center",
-            }}
-          >
-            Remembered your password?{" "}
-            <Link to="/login" style={{ fontWeight: 700 }}>
-              Back to sign in
-            </Link>
-          </p>
+          <SignInPrompt prompt="Remembered your password?" linkLabel="Back to sign in" />
         </>
       )}
     </AuthLayout>

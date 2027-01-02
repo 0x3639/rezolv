@@ -19,6 +19,10 @@ export type MailProviderId = (typeof MAIL_PROVIDERS)[number];
 export const ROLES = ["owner", "admin", "agent"] as const;
 export type Role = (typeof ROLES)[number];
 
+export function isRole(value: unknown): value is Role {
+  return (ROLES as readonly unknown[]).includes(value);
+}
+
 export const INVITE_ROLES = ["admin", "agent"] as const;
 export type InviteRole = (typeof INVITE_ROLES)[number];
 
@@ -109,9 +113,6 @@ export const SYSTEM_MAIL_STATUSES = [
 ] as const;
 export type SystemMailStatus = (typeof SYSTEM_MAIL_STATUSES)[number];
 
-export const MAIL_SUPPRESSION_REASONS = ["complained", "hard_bounced", "manual"] as const;
-export type MailSuppressionReason = (typeof MAIL_SUPPRESSION_REASONS)[number];
-
 export const CSAT_RATINGS = [1, 3, 5] as const;
 export type CsatRating = (typeof CSAT_RATINGS)[number];
 
@@ -151,9 +152,6 @@ export const MAINTENANCE_TASK_KINDS = [
   "outbox",
 ] as const;
 export type MaintenanceTaskKind = (typeof MAINTENANCE_TASK_KINDS)[number];
-
-export const MAINTENANCE_TASK_STATUSES = ["pending", "completed", "failed"] as const;
-export type MaintenanceTaskStatus = (typeof MAINTENANCE_TASK_STATUSES)[number];
 
 export interface PaginatedResponse<T> {
   items: T[];

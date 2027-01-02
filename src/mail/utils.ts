@@ -8,10 +8,12 @@ import {
   type Keyring,
 } from "../crypto";
 
-export const MAIL_SUPPRESSION_BLIND_INDEX_TABLE = "mail_suppressions";
-export const MAIL_SUPPRESSION_BLIND_INDEX_COLUMN = "address";
+const MAIL_SUPPRESSION_BLIND_INDEX = {
+  tableName: "mail_suppressions",
+  columnName: "address",
+} as const;
 
-export const MAX_MESSAGE_ID_LENGTH = 998;
+const MAX_MESSAGE_ID_LENGTH = 998;
 export const MAX_HEADER_REFERENCES = 20;
 
 const MAIL_RETRY_BACKOFF_MS: readonly number[] = [
@@ -22,7 +24,8 @@ const MAIL_RETRY_BACKOFF_MS: readonly number[] = [
   4 * 60 * 60_000, // attempt 5 -> 4 hours
 ];
 
-const STANDARD_BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/** Multiple of 3 (so chunks concatenate without padding) that stays below the call-argument limit. */
+const BASE64_CHUNK_BYTES = 24_576;
 
 const SIGNED_REPLY_TAG_RE = /^t([1-9][0-9]{0,11})\.([a-z2-7]{16})$/i;
 const SUBJECT_TICKET_NUMBER_RE = /\[#([1-9][0-9]{0,11})\]/;
@@ -65,17 +68,20 @@ const DISALLOWED_ATTACHMENT_EXTENSIONS = new Set<string>([
   ".scr",
 ]);
 
-/**
- * Strips ASCII CR/LF and control characters and checks for header injection.
- */
+/** Returns `true` when `value` holds ASCII control characters (CR/LF header injection). */
 export function hasHeaderControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+/** Turns control characters (e.g. the TAB of a folded header) into single spaces. */
+export function cleanHeaderText(value: string): string {
+  return value.replace(/\p{Cc}+/gu, " ").trim();
+}
+
+/** Typed rows of one statement of a `d1.batch()` call. */
+export function batchRows<T>(result: D1Result | undefined): readonly T[] {
+  return (result?.results ?? []) as T[];
 }
 
 /**
@@ -115,23 +121,9 @@ export function normalizeMessageId(raw: string | null | undefined): string | nul
  * normalized `<id>` tokens in appearance order.
  */
 export function parseMessageIdList(raw: string | null | undefined): string[] {
-  if (typeof raw !== "string" || raw.trim().length === 0) {
-    return [];
-  }
-  const seen = new Set<string>();
-  const out: string[] = [];
-
-  const angleMatches = raw.match(/<[^<>\s\r\n]+>/g);
-  const tokens = angleMatches ?? raw.trim().split(/\s+/);
-
-  for (const tok of tokens) {
-    const normalized = normalizeMessageId(tok);
-    if (normalized !== null && !seen.has(normalized)) {
-      seen.add(normalized);
-      out.push(normalized);
-    }
-  }
-  return out;
+  const text = raw?.trim() ?? "";
+  const tokens = text.match(/<[^<>\s]+>/g) ?? text.split(/\s+/);
+  return [...new Set(tokens.map(normalizeMessageId).filter((id) => id !== null))];
 }
 
 export interface CanonicalEmailRecipient {
@@ -257,72 +249,22 @@ export function extractSubjectTicketNumber(subject: string | null | undefined): 
   return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
-/**
- * Encodes raw bytes to standard RFC 4648 Base64 without intermediate Latin-1 string building
- * or `String.fromCharCode(...)` stack overflows.
- */
+/** Encodes raw bytes to standard RFC 4648 Base64 in bounded chunks. */
 export function encodeBase64Standard(bytes: Uint8Array): string {
-  const len = bytes.byteLength;
-  if (len === 0) {
-    return "";
-  }
   const chunks: string[] = [];
-  const chunkTriples = 4096; // 12 KiB input -> 16 KiB output per chunk
-  let i = 0;
-
-  while (i < len) {
-    const end = Math.min(len, i + chunkTriples * 3);
-    let out = "";
-    for (; i + 2 < end; i += 3) {
-      const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-      out +=
-        STANDARD_BASE64_ALPHABET[(n >> 18) & 63]! +
-        STANDARD_BASE64_ALPHABET[(n >> 12) & 63]! +
-        STANDARD_BASE64_ALPHABET[(n >> 6) & 63]! +
-        STANDARD_BASE64_ALPHABET[n & 63]!;
-    }
-    if (i < end && end === len) {
-      const rem = len - i;
-      if (rem === 1) {
-        const n = bytes[i]! << 16;
-        out +=
-          STANDARD_BASE64_ALPHABET[(n >> 18) & 63]! +
-          STANDARD_BASE64_ALPHABET[(n >> 12) & 63]! +
-          "==";
-        i += 1;
-      } else if (rem === 2) {
-        const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-        out +=
-          STANDARD_BASE64_ALPHABET[(n >> 18) & 63]! +
-          STANDARD_BASE64_ALPHABET[(n >> 12) & 63]! +
-          STANDARD_BASE64_ALPHABET[(n >> 6) & 63]! +
-          "=";
-        i += 2;
-      }
-    }
-    chunks.push(out);
+  for (let i = 0; i < bytes.byteLength; i += BASE64_CHUNK_BYTES) {
+    chunks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + BASE64_CHUNK_BYTES))));
   }
-
   return chunks.join("");
 }
 
 /**
- * Decodes standard RFC 4648 Base64 (with or without padding) into a `Uint8Array<ArrayBuffer>`.
+ * Decodes standard or URL-safe Base64 (with or without padding) into a `Uint8Array<ArrayBuffer>`.
  */
 export function decodeBase64Standard(input: string): Uint8Array<ArrayBuffer> {
-  const cleaned = input.trim().replace(/\s+/g, "");
-  if (cleaned.length === 0) {
-    return new Uint8Array(new ArrayBuffer(0));
-  }
-  const normalized = cleaned.replace(/-/g, "+").replace(/_/g, "/");
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  const padded = normalized + "=".repeat(padLen);
-  const binary = atob(padded);
-  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
+  const cleaned = input.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  const padded = cleaned.padEnd(Math.ceil(cleaned.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
 }
 
 /**
@@ -345,8 +287,7 @@ export async function computeMailSuppressionBlindIndex(
   return computeBlindIndex(keyring, {
     keyId,
     organizationId,
-    tableName: MAIL_SUPPRESSION_BLIND_INDEX_TABLE,
-    columnName: MAIL_SUPPRESSION_BLIND_INDEX_COLUMN,
+    ...MAIL_SUPPRESSION_BLIND_INDEX,
     value: email,
   });
 }
@@ -361,8 +302,7 @@ export async function computeMailSuppressionBlindIndexCandidates(
 ): Promise<string[]> {
   return computeBlindIndexCandidates(keyring, {
     organizationId,
-    tableName: MAIL_SUPPRESSION_BLIND_INDEX_TABLE,
-    columnName: MAIL_SUPPRESSION_BLIND_INDEX_COLUMN,
+    ...MAIL_SUPPRESSION_BLIND_INDEX,
     value: email,
   });
 }
@@ -387,7 +327,7 @@ export function sanitizeAttachmentFilename(
     .split(/[\\/]/)
     .pop()
     ?.trim();
-  if (!base || base.length === 0 || base === "." || base === "..") {
+  if (!base || base === "." || base === "..") {
     return `attachment-${fallbackIndex + 1}.bin`;
   }
   return base.slice(0, 255);
@@ -421,35 +361,10 @@ export function isSafeInboundAttachment(
 
   // Inspect up to 1024 leading bytes for disguised HTML/SVG/XML/script polyglots.
   // Never let NUL bytes (e.g. UTF-16 or NUL-prefixed polyglots) bypass markup sniffing!
-  const sampleLen = Math.min(bytes.byteLength, 1024);
-  if (sampleLen > 0) {
-    let sample = "";
-    for (let i = 0; i < sampleLen; i += 1) {
-      const b = bytes[i]!;
-      if (b === 0) {
-        continue;
-      }
-      if (b < 128) {
-        sample += String.fromCharCode(b);
-      }
-    }
-    const lower = sample.trimStart().toLowerCase();
-    if (
-      lower.startsWith("<!doctype html") ||
-      lower.startsWith("<html") ||
-      lower.startsWith("<svg") ||
-      lower.startsWith("<script") ||
-      lower.startsWith("<?xml") ||
-      lower.includes("<svg") ||
-      lower.includes("<script") ||
-      lower.includes("<!doctype html") ||
-      lower.includes("<html")
-    ) {
-      return false;
-    }
-  }
-
-  return true;
+  const sample = String.fromCharCode(
+    ...bytes.subarray(0, 1024).filter((byte) => byte > 0 && byte < 128),
+  );
+  return !/^\s*<\?xml|<(?:!doctype html|html|svg|script)/i.test(sample);
 }
 
 /**

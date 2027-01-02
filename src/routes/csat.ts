@@ -9,50 +9,31 @@ import {
   type AppEnv,
 } from "../middleware";
 import { readBodyWithByteLimit } from "../repos";
-import { CSAT_MAX_BODY_BYTES, getCsatSurveyState, submitCsatSurvey } from "../services/csat";
+import type { OutboundFetchOverrides } from "../security";
+import { getCsatSurveyState, submitCsatSurvey } from "../services/csat";
 import { PayloadTooLargeError, ValidationError } from "../shared/errors";
 
-export const CSAT_D1_POST_RATE_LIMIT = 30;
-export const CSAT_D1_POST_WINDOW_MS = 15 * 60_000; // 15 minutes
+const CSAT_MAX_BODY_BYTES = 16 * 1024; // 16 KiB
+const CSAT_D1_POST_RATE_LIMIT = 30;
+const CSAT_D1_POST_WINDOW_MS = 15 * 60_000; // 15 minutes
 
-export interface CsatRoutesDeps {
+export interface CsatRoutesDeps extends OutboundFetchOverrides {
   readonly nowMs?: () => number;
-  readonly fetchFn?: typeof fetch;
-  readonly dohFetchFn?: typeof fetch;
-  readonly allowTestDomains?: boolean;
 }
 
+/** Reads the small JSON body of a public form post; an empty body stands for `{}`. */
 async function readBoundedCsatBody(req: Request): Promise<unknown> {
-  const contentLength = req.headers.get("content-length");
-  if (contentLength !== null) {
-    const declared = Number(contentLength);
-    if (Number.isFinite(declared) && declared > CSAT_MAX_BODY_BYTES) {
-      throw new PayloadTooLargeError(`CSAT payload exceeds the ${CSAT_MAX_BODY_BYTES}-byte limit.`);
-    }
-  }
-
-  let rawBytes: Uint8Array<ArrayBuffer>;
-  try {
-    rawBytes = await readBodyWithByteLimit(req.body, CSAT_MAX_BODY_BYTES);
-  } catch (err: unknown) {
-    if (err instanceof PayloadTooLargeError) {
-      throw new PayloadTooLargeError(`CSAT payload exceeds the ${CSAT_MAX_BODY_BYTES}-byte limit.`);
-    }
-    throw err;
-  }
-
-  const text = utf8Decode(rawBytes).trim();
-  if (text.length === 0) {
-    return {};
-  }
-
+  const bytes = await readBodyWithByteLimit(req.body, CSAT_MAX_BODY_BYTES).catch((err: unknown) => {
+    throw err instanceof PayloadTooLargeError
+      ? new PayloadTooLargeError(`CSAT payload exceeds the ${CSAT_MAX_BODY_BYTES}-byte limit.`)
+      : err;
+  });
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(utf8Decode(bytes).trim() || "{}");
   } catch {
     throw new ValidationError("Request body must be valid JSON.");
   }
-
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new ValidationError("Request body must be a JSON object.");
   }
@@ -69,51 +50,37 @@ async function readBoundedCsatBody(req: Request): Promise<unknown> {
 export function createCsatRoutes(deps: CsatRoutesDeps = {}): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
   const getNowMs = deps.nowMs ?? (() => Date.now());
-
-  routes.get(
-    "/:token",
+  const publicLimit = (name: string) =>
     nativeRateLimitMiddleware("PUBLIC_RATE_LIMIT", (c) =>
-      buildRateLimitKey("csat-get", c.get("clientIp")),
-    ),
-    async (c) => {
-      const token = c.req.param("token");
-      const state = await getCsatSurveyState(c.env.DB, c.get("keyring"), token, getNowMs());
-      return c.json(state, 200);
-    },
-  );
+      buildRateLimitKey(name, c.get("clientIp")),
+    );
 
-  routes.post(
-    "/:token",
-    nativeRateLimitMiddleware("PUBLIC_RATE_LIMIT", (c) =>
-      buildRateLimitKey("csat-post", c.get("clientIp")),
-    ),
-    async (c) => {
-      const nowMs = getNowMs();
-      const d1Key = await buildRateLimitKey("csat-post-d1", c.get("clientIp"));
-      await checkD1RateLimit(c.env.DB, {
-        key: d1Key,
-        limit: CSAT_D1_POST_RATE_LIMIT,
-        windowMs: CSAT_D1_POST_WINDOW_MS,
-        nowMs,
-      });
+  routes.get("/:token", publicLimit("csat-get"), async (c) => {
+    const token = c.req.param("token");
+    return c.json(await getCsatSurveyState(c.env.DB, c.get("keyring"), token, getNowMs()), 200);
+  });
 
-      const rawBody = await readBoundedCsatBody(c.req.raw);
-      const token = c.req.param("token");
-      const result = await submitCsatSurvey(c.env.DB, c.get("keyring"), c.env, {
-        token,
-        rawBody,
-        selfHosts: c.get("selfHosts"),
-        waitUntil: c.get("waitUntil"),
-        requestId: c.get("requestId"),
-        nowMs,
-        fetchFn: deps.fetchFn,
-        dohFetchFn: deps.dohFetchFn,
-        allowTestDomains: deps.allowTestDomains,
-      });
-
-      return c.json(result, 200);
-    },
-  );
+  routes.post("/:token", publicLimit("csat-post"), async (c) => {
+    const nowMs = getNowMs();
+    await checkD1RateLimit(c.env.DB, {
+      key: await buildRateLimitKey("csat-post-d1", c.get("clientIp")),
+      limit: CSAT_D1_POST_RATE_LIMIT,
+      windowMs: CSAT_D1_POST_WINDOW_MS,
+      nowMs,
+    });
+    const result = await submitCsatSurvey(c.env.DB, c.get("keyring"), c.env, {
+      token: c.req.param("token"),
+      rawBody: await readBoundedCsatBody(c.req.raw),
+      selfHosts: c.get("selfHosts"),
+      waitUntil: c.get("waitUntil"),
+      requestId: c.get("requestId"),
+      nowMs,
+      fetchFn: deps.fetchFn,
+      dohFetchFn: deps.dohFetchFn,
+      allowTestDomains: deps.allowTestDomains,
+    });
+    return c.json(result, 200);
+  });
 
   return routes;
 }

@@ -13,7 +13,8 @@ import { AutomationsPage } from "../pages/AutomationsPage";
 import { CustomersPage } from "../pages/CustomersPage";
 import { DashboardPage } from "../pages/DashboardPage";
 import { KnowledgeBasePage } from "../pages/KnowledgeBasePage";
-import { HelpCenterPage, RatePage } from "../pages/public";
+import { HelpCenterPage } from "../pages/public/HelpCenterPage";
+import { RatePage } from "../pages/public/RatePage";
 import { ReportsPage } from "../pages/ReportsPage";
 import { TeamPage } from "../pages/TeamPage";
 import { AuthProvider } from "../providers/AuthProvider";
@@ -520,14 +521,15 @@ describe("AutomationsPage", () => {
     let capturedPatchBody: unknown = null;
     globalThis.fetch = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
+      const path = url.split("?")[0];
       const method = (init?.method ?? "GET").toUpperCase();
       if (url === "/api/automations" && method === "GET") {
         return jsonResponse({ items: [pausedRule] });
       }
-      if (url === "/api/automations/runs") {
+      if (path === "/api/automations/runs") {
         return jsonResponse({ items: runs, nextCursor: null, hasMore: false });
       }
-      if (url === "/api/organization/members") {
+      if (path === "/api/organization/members") {
         return jsonResponse({
           items: [
             {
@@ -544,7 +546,7 @@ describe("AutomationsPage", () => {
           ],
         });
       }
-      if (url === "/api/tags") {
+      if (path === "/api/tags") {
         return jsonResponse({
           items: [
             {
@@ -557,10 +559,10 @@ describe("AutomationsPage", () => {
           ],
         });
       }
-      if (url === "/api/organization/inboxes") {
+      if (path === "/api/organization/inboxes") {
         return jsonResponse({ items: [] });
       }
-      if (url === "/api/operations/teams") {
+      if (path === "/api/operations/teams") {
         return jsonResponse({ items: [] });
       }
       if (url === "/api/automations/aut_1" && method === "PATCH") {
@@ -796,14 +798,15 @@ describe("TeamPage", () => {
 
     globalThis.fetch = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
+      const path = url.split("?")[0];
       const method = (init?.method ?? "GET").toUpperCase();
-      if (url === "/api/organization/members") {
+      if (path === "/api/organization/members") {
         return jsonResponse({ items: members });
       }
-      if (url === "/api/organization/invitations" && method === "GET") {
+      if (path === "/api/organization/invitations" && method === "GET") {
         return jsonResponse({ items: [] });
       }
-      if (url === "/api/organization/invitations" && method === "POST") {
+      if (path === "/api/organization/invitations" && method === "POST") {
         return jsonResponse(
           {
             invitation: {

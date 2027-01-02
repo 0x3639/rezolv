@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import type { Env } from "../env";
 import { CryptoIntegrityError, ServiceMisconfiguredError } from "../shared/errors";
+import { parseJsonObject } from "../shared/json";
 import {
   decodeBase64Url,
   decodeHex,
@@ -10,7 +11,7 @@ import {
   utf8Encode,
 } from "./encoding";
 
-export const KEY_ID_REGEX = /^[a-zA-Z0-9_-]{1,32}$/;
+const KEY_ID_REGEX = /^[a-zA-Z0-9_-]{1,32}$/;
 
 const FORBIDDEN_KEY_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const HEX_ONLY_REGEX = /^[0-9a-fA-F]+$/;
@@ -51,7 +52,6 @@ export interface MasterSecretsSummary {
 interface ParsedMasterSecrets {
   readonly authSecretBytes: Uint8Array<ArrayBuffer>;
   readonly activeKeyId: string;
-  readonly keyIds: readonly string[];
   readonly encryptionKeys: ReadonlyMap<string, Uint8Array<ArrayBuffer>>;
 }
 
@@ -84,12 +84,12 @@ class BoundedLruCache<K, V> {
   }
 
   set(key: K, value: V): void {
-    if (this.map.has(key)) {
-      this.map.delete(key);
-    } else if (this.map.size >= this.maxEntries) {
-      const oldestKey = this.map.keys().next().value;
-      if (oldestKey !== undefined) {
+    this.map.delete(key);
+    if (this.map.size >= this.maxEntries) {
+      // The map is in LRU order, so the first entry is the oldest.
+      for (const oldestKey of this.map.keys()) {
         this.map.delete(oldestKey);
+        break;
       }
     }
     this.map.set(key, value);
@@ -97,10 +97,6 @@ class BoundedLruCache<K, V> {
 
   clear(): void {
     this.map.clear();
-  }
-
-  get size(): number {
-    return this.map.size;
   }
 }
 
@@ -118,34 +114,19 @@ const derivedR2KeyCache = new BoundedLruCache<string, Uint8Array<ArrayBuffer>>(
  * Clears per-isolate derived key caches (for unit tests verifying cache/eviction behavior).
  */
 export function clearKeyringCache(): void {
+  lastKeyring = null;
   baseHkdfKeyCache.clear();
   derivedCryptoKeyCache.clear();
   derivedR2KeyCache.clear();
-}
-
-/**
- * Returns current per-isolate cache occupancy metrics (non-sensitive counters).
- */
-export function getKeyringCacheStats(): {
-  readonly baseKeys: number;
-  readonly derivedKeys: number;
-  readonly r2Keys: number;
-} {
-  return {
-    baseKeys: baseHkdfKeyCache.size,
-    derivedKeys: derivedCryptoKeyCache.size,
-    r2Keys: derivedR2KeyCache.size,
-  };
 }
 
 export function isValidKeyId(keyId: unknown): keyId is string {
   return typeof keyId === "string" && KEY_ID_REGEX.test(keyId) && !FORBIDDEN_KEY_IDS.has(keyId);
 }
 
-function zeroParsedSecrets(parsed: ParsedMasterSecrets): void {
-  parsed.authSecretBytes.fill(0);
-  for (const rawKey of parsed.encryptionKeys.values()) {
-    rawKey.fill(0);
+function zeroSecrets(secrets: Iterable<Uint8Array>): void {
+  for (const secret of secrets) {
+    secret.fill(0);
   }
 }
 
@@ -183,117 +164,71 @@ function decodeAuthSecret(raw: unknown): Uint8Array<ArrayBuffer> {
   return decoded;
 }
 
+function decodeEncryptionKey(
+  encodedKey: unknown,
+  authSecretBytes: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  if (typeof encodedKey !== "string" || encodedKey.length === 0) {
+    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS contains a non-string key entry.");
+  }
+  let decodedKey: Uint8Array<ArrayBuffer>;
+  try {
+    decodedKey = decodeBase64Url(encodedKey);
+  } catch {
+    throw new ServiceMisconfiguredError(
+      "ENCRYPTION_KEYS contains a key that is not valid strict base64url.",
+    );
+  }
+  if (decodedKey.byteLength !== EXACT_AES_KEY_BYTES) {
+    decodedKey.fill(0);
+    throw new ServiceMisconfiguredError(
+      "Every key in ENCRYPTION_KEYS must decode to exactly 32 bytes (256 bits).",
+    );
+  }
+  if (timingSafeEqualBytes(authSecretBytes, decodedKey)) {
+    decodedKey.fill(0);
+    throw new ServiceMisconfiguredError(
+      "AUTH_SECRET must not be reused as an encryption key in ENCRYPTION_KEYS.",
+    );
+  }
+  return decodedKey;
+}
+
 function parseMasterSecrets(env: MasterSecretEnv): ParsedMasterSecrets {
   const authSecretBytes = decodeAuthSecret(env.AUTH_SECRET);
-
-  if (typeof env.ENCRYPTION_KEYS !== "string" || env.ENCRYPTION_KEYS.trim().length === 0) {
-    authSecretBytes.fill(0);
-    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS is missing or empty.");
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(env.ENCRYPTION_KEYS);
-  } catch {
-    authSecretBytes.fill(0);
-    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS must be valid JSON.");
-  }
-
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    authSecretBytes.fill(0);
-    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS must be a JSON object.");
-  }
-
-  const record = parsed as Record<string, unknown>;
-  const active = record.active;
-  const keysRaw = record.keys;
-
-  if (!isValidKeyId(active)) {
-    authSecretBytes.fill(0);
-    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS.active must be a valid key identifier.");
-  }
-
-  if (keysRaw === null || typeof keysRaw !== "object" || Array.isArray(keysRaw)) {
-    authSecretBytes.fill(0);
-    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS.keys must be a JSON object.");
-  }
-
-  const keysRecord = keysRaw as Record<string, unknown>;
-  const keyEntries = Object.entries(keysRecord);
-  if (keyEntries.length === 0) {
-    authSecretBytes.fill(0);
-    throw new ServiceMisconfiguredError("ENCRYPTION_KEYS.keys must define at least one key.");
-  }
-
   const encryptionKeys = new Map<string, Uint8Array<ArrayBuffer>>();
-  const keyIds: string[] = [];
 
   try {
-    for (const [keyId, encodedKey] of keyEntries) {
+    if (!env.ENCRYPTION_KEYS?.trim()) {
+      throw new ServiceMisconfiguredError("ENCRYPTION_KEYS is missing or empty.");
+    }
+    const config = parseJsonObject(env.ENCRYPTION_KEYS);
+    if (config === null) {
+      throw new ServiceMisconfiguredError("ENCRYPTION_KEYS must be a valid JSON object.");
+    }
+    const { active, keys } = config;
+    if (!isValidKeyId(active)) {
+      throw new ServiceMisconfiguredError("ENCRYPTION_KEYS.active must be a valid key identifier.");
+    }
+    if (keys === null || typeof keys !== "object" || Array.isArray(keys)) {
+      throw new ServiceMisconfiguredError("ENCRYPTION_KEYS.keys must be a JSON object.");
+    }
+
+    for (const [keyId, encodedKey] of Object.entries(keys)) {
       if (!isValidKeyId(keyId)) {
         throw new ServiceMisconfiguredError("ENCRYPTION_KEYS contains an invalid key identifier.");
       }
-      if (typeof encodedKey !== "string" || encodedKey.length === 0) {
-        throw new ServiceMisconfiguredError("ENCRYPTION_KEYS contains a non-string key entry.");
-      }
-      let decodedKey: Uint8Array<ArrayBuffer>;
-      try {
-        decodedKey = decodeBase64Url(encodedKey);
-      } catch {
-        throw new ServiceMisconfiguredError(
-          "ENCRYPTION_KEYS contains a key that is not valid strict base64url.",
-        );
-      }
-      if (decodedKey.byteLength !== EXACT_AES_KEY_BYTES) {
-        decodedKey.fill(0);
-        throw new ServiceMisconfiguredError(
-          "Every key in ENCRYPTION_KEYS must decode to exactly 32 bytes (256 bits).",
-        );
-      }
-      if (timingSafeEqualBytes(authSecretBytes, decodedKey)) {
-        decodedKey.fill(0);
-        throw new ServiceMisconfiguredError(
-          "AUTH_SECRET must not be reused as an encryption key in ENCRYPTION_KEYS.",
-        );
-      }
-      encryptionKeys.set(keyId, decodedKey);
-      keyIds.push(keyId);
+      encryptionKeys.set(keyId, decodeEncryptionKey(encodedKey, authSecretBytes));
     }
-
-    if (!Object.prototype.hasOwnProperty.call(keysRecord, active) || !encryptionKeys.has(active)) {
+    if (!encryptionKeys.has(active)) {
       throw new ServiceMisconfiguredError(
         "ENCRYPTION_KEYS.active must reference an existing key in ENCRYPTION_KEYS.keys.",
       );
     }
-  } catch (err) {
-    authSecretBytes.fill(0);
-    for (const rawKey of encryptionKeys.values()) {
-      rawKey.fill(0);
-    }
+    return { authSecretBytes, activeKeyId: active, encryptionKeys };
+  } catch (err: unknown) {
+    zeroSecrets([authSecretBytes, ...encryptionKeys.values()]);
     throw err;
-  }
-
-  return {
-    authSecretBytes,
-    activeKeyId: active,
-    keyIds,
-    encryptionKeys,
-  };
-}
-
-/**
- * Fails closed with `ServiceMisconfiguredError` (HTTP 503, `service_misconfigured`)
- * if `AUTH_SECRET` or `ENCRYPTION_KEYS` is missing, weak, malformed, or reuses key material.
- */
-export function assertMasterSecrets(env: MasterSecretEnv): MasterSecretsSummary {
-  const parsed = parseMasterSecrets(env);
-  try {
-    return {
-      activeKeyId: parsed.activeKeyId,
-      keyIds: parsed.keyIds,
-    };
-  } finally {
-    zeroParsedSecrets(parsed);
   }
 }
 
@@ -333,62 +268,38 @@ async function importAndZeroMasterSecrets(
     }
     return { authHandle, encHandles };
   } finally {
-    zeroParsedSecrets(parsed);
+    zeroSecrets([parsed.authSecretBytes, ...parsed.encryptionKeys.values()]);
   }
 }
 
-async function deriveCachedHmacKey(handle: BaseSecretHandle, info: string): Promise<CryptoKey> {
-  const cacheKey = `${handle.digest}\0hmac\0${info}`;
+function hkdfParams(info: string) {
+  return { name: "HKDF", hash: "SHA-256", salt: HKDF_SALT, info: utf8Encode(info) };
+}
+
+async function deriveCachedKey(
+  handle: BaseSecretHandle,
+  info: string,
+  algorithm: { readonly name: "HMAC" | "AES-GCM"; readonly hash?: string; readonly length: number },
+  usages: string[],
+): Promise<CryptoKey> {
+  const cacheKey = `${handle.digest}\0${algorithm.name}\0${info}`;
   const cached = derivedCryptoKeyCache.get(cacheKey);
   if (cached) {
     return cached;
   }
-
   const derived = await crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: HKDF_SALT,
-      info: utf8Encode(info),
-    },
+    hkdfParams(info),
     handle.hkdfKey,
-    {
-      name: "HMAC",
-      hash: "SHA-256",
-      length: 256,
-    },
+    algorithm,
     false,
-    ["sign"],
+    usages,
   );
   derivedCryptoKeyCache.set(cacheKey, derived);
   return derived;
 }
 
-async function deriveCachedAesGcmKey(handle: BaseSecretHandle, info: string): Promise<CryptoKey> {
-  const cacheKey = `${handle.digest}\0aes-gcm\0${info}`;
-  const cached = derivedCryptoKeyCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-
-  const derived = await crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: HKDF_SALT,
-      info: utf8Encode(info),
-    },
-    handle.hkdfKey,
-    {
-      name: "AES-GCM",
-      length: 256,
-    },
-    false,
-    ["encrypt", "decrypt"],
-  );
-  derivedCryptoKeyCache.set(cacheKey, derived);
-  return derived;
-}
+const deriveCachedHmacKey = (handle: BaseSecretHandle, info: string): Promise<CryptoKey> =>
+  deriveCachedKey(handle, info, { name: "HMAC", hash: "SHA-256", length: 256 }, ["sign"]);
 
 async function deriveCachedRaw32Bytes(
   handle: BaseSecretHandle,
@@ -400,16 +311,7 @@ async function deriveCachedRaw32Bytes(
     return new Uint8Array(cached);
   }
 
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: HKDF_SALT,
-      info: utf8Encode(info),
-    },
-    handle.hkdfKey,
-    256,
-  );
+  const bits = await crypto.subtle.deriveBits(hkdfParams(info), handle.hkdfKey, 256);
   const derived = new Uint8Array(bits);
   derivedR2KeyCache.set(cacheKey, derived);
   return new Uint8Array(derived);
@@ -424,14 +326,12 @@ export class Keyring {
   readonly activeKeyId: string;
   readonly keyIds: readonly string[];
 
-  private readonly keyIdSet: ReadonlySet<string>;
   private resolvedHandles: ImportedMasterHandles | null = null;
   private handlesPromise: Promise<ImportedMasterHandles> | null;
 
-  constructor(parsed: ParsedMasterSecrets) {
+  constructor(parsed: ParsedMasterSecrets, onReady?: (keyring: Keyring) => void) {
     this.activeKeyId = parsed.activeKeyId;
-    this.keyIds = Object.freeze([...parsed.keyIds]);
-    this.keyIdSet = new Set(parsed.keyIds);
+    this.keyIds = Object.freeze([...parsed.encryptionKeys.keys()]);
 
     const pending = importAndZeroMasterSecrets(parsed);
     this.handlesPromise = pending;
@@ -439,6 +339,7 @@ export class Keyring {
       (handles) => {
         this.resolvedHandles = handles;
         this.handlesPromise = null;
+        onReady?.(this);
       },
       () => {
         // Error will be surfaced when a caller awaits `getHandles()`.
@@ -447,7 +348,7 @@ export class Keyring {
   }
 
   hasKey(keyId: string): boolean {
-    return this.keyIdSet.has(keyId);
+    return this.keyIds.includes(keyId);
   }
 
   /**
@@ -520,9 +421,11 @@ export class Keyring {
 
   async getFleDataKey(keyId: string, organizationId: string): Promise<CryptoKey> {
     assertNonEmptyOrgId(organizationId);
-    return deriveCachedAesGcmKey(
+    return deriveCachedKey(
       await this.getEncryptionHandle(keyId),
       `${HKDF_INFO.fleDataPrefix}${organizationId}`,
+      { name: "AES-GCM", length: 256 },
+      ["encrypt", "decrypt"],
     );
   }
 
@@ -543,9 +446,37 @@ export class Keyring {
   }
 }
 
+let lastKeyring: {
+  readonly authSecret: string | undefined;
+  readonly encryptionKeys: string | undefined;
+  readonly keyring: Keyring;
+} | null = null;
+
 /**
- * Validates master secrets and constructs a `Keyring` instance backed by per-isolate LRU caches.
+ * Validates master secrets and returns their `Keyring`, reused for as long as the isolate sees
+ * the same secrets so requests skip re-parsing, re-hashing and re-importing them.
  */
 export function createKeyring(env: MasterSecretEnv): Keyring {
-  return new Keyring(parseMasterSecrets(env));
+  const { AUTH_SECRET: authSecret, ENCRYPTION_KEYS: encryptionKeys } = env;
+  if (
+    lastKeyring !== null &&
+    lastKeyring.authSecret === authSecret &&
+    lastKeyring.encryptionKeys === encryptionKeys
+  ) {
+    return lastKeyring.keyring;
+  }
+  // Published only once its keys are imported: a pending import belongs to the request that
+  // started it and must not be awaited by another one.
+  return new Keyring(parseMasterSecrets(env), (keyring) => {
+    lastKeyring = { authSecret, encryptionKeys, keyring };
+  });
+}
+
+/**
+ * Fails closed with `ServiceMisconfiguredError` (HTTP 503, `service_misconfigured`)
+ * if `AUTH_SECRET` or `ENCRYPTION_KEYS` is missing, weak, malformed, or reuses key material.
+ */
+export function assertMasterSecrets(env: MasterSecretEnv): MasterSecretsSummary {
+  const { activeKeyId, keyIds } = createKeyring(env);
+  return { activeKeyId, keyIds };
 }

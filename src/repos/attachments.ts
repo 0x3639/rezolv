@@ -9,6 +9,8 @@ import {
   verifyUploadIntentToken,
   type Keyring,
 } from "../crypto";
+import { getChangedRowCount } from "../db/d1-helpers";
+import { camelRow, type DbRow } from "../db/rows";
 import type { Env } from "../env";
 import {
   ConflictError,
@@ -19,7 +21,7 @@ import {
 } from "../shared/errors";
 import { generateId, ID_PREFIXES, isPrefixedId } from "../shared/ids";
 import type { Principal } from "../shared/types";
-import { assertInboxAllowedOrNotFound, buildTicketInboxClause } from "./shared";
+import { buildTicketInboxClause, type SqlClause } from "./shared";
 
 export type AttachmentRepoEnv = Pick<Env, "R2_SSEC_ENABLED">;
 
@@ -118,20 +120,13 @@ export interface DownloadAttachmentResult {
   readonly contentDisposition: string;
 }
 
-interface AttachmentJoinRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly ticket_id: string;
-  readonly message_id: string | null;
-  readonly object_key: string;
-  readonly filename: string;
-  readonly content_type: string;
-  readonly size: number;
-  readonly checksum: string;
-  readonly enc_key_version: string;
-  readonly uploaded_by_user_id: string | null;
-  readonly created_at: number;
-  readonly ticket_inbox_id: string | null;
+/** Selects the ticket only inside the caller's organization and inboxes. */
+function ticketInScope(principal: Principal, ticketId: string): SqlClause {
+  const inbox = buildTicketInboxClause(principal, "t");
+  return {
+    sql: `SELECT t.id FROM tickets t WHERE t.organization_id = ? AND t.id = ? AND ${inbox.sql}`,
+    params: [principal.organizationId, ticketId, ...inbox.params],
+  };
 }
 
 /**
@@ -293,36 +288,20 @@ export async function createUploadIntent(
 
   validateAttachmentTypeAndName(input.filename, input.contentType);
 
-  const inboxClause = buildTicketInboxClause(principal, "t");
-  const ticketRow = await d1
-    .prepare(
-      `SELECT t.id, t.inbox_id
-       FROM tickets t
-       WHERE t.organization_id = ?
-         AND t.id = ?
-         AND ${inboxClause.sql}
-       LIMIT 1`,
-    )
-    .bind(principal.organizationId, input.ticketId, ...inboxClause.params)
-    .first<{ id: string; inbox_id: string | null }>();
-
-  if (!ticketRow) {
-    throw new NotFoundError("Ticket not found.");
-  }
-  assertInboxAllowedOrNotFound(principal, ticketRow.inbox_id, "Ticket not found.");
-
   const nowMs = input.nowMs ?? Date.now();
   const expiresAt = nowMs + UPLOAD_INTENT_TTL_MS;
   const intentId = generateId(ID_PREFIXES.attachmentUploadIntent);
   const attachmentId = generateId(ID_PREFIXES.attachment);
   const objectKey = `${principal.organizationId}/uploads/${attachmentId}`;
 
-  await d1
+  const scope = ticketInScope(principal, input.ticketId);
+  const created = await d1
     .prepare(
       `INSERT INTO attachment_upload_intents (
          id, object_key, organization_id, user_id, ticket_id,
          expires_at, consumed_at, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+       )
+       SELECT ?, ?, ?, ?, ?, ?, NULL, ? WHERE EXISTS (${scope.sql})`,
     )
     .bind(
       intentId,
@@ -332,8 +311,12 @@ export async function createUploadIntent(
       input.ticketId,
       expiresAt,
       nowMs,
+      ...scope.params,
     )
     .run();
+  if (getChangedRowCount(created) !== 1) {
+    throw new NotFoundError("Ticket not found.");
+  }
 
   const uploadToken = await signUploadIntentToken(keyring, {
     intentId,
@@ -378,25 +361,6 @@ export async function completeUploadIntent(
     throw new NotFoundError("Upload intent not found.");
   }
 
-  // Re-verify ticket exists in org + InboxLattice at upload completion time
-  const inboxClause = buildTicketInboxClause(principal, "t");
-  const ticketRow = await d1
-    .prepare(
-      `SELECT t.id, t.inbox_id
-       FROM tickets t
-       WHERE t.organization_id = ?
-         AND t.id = ?
-         AND ${inboxClause.sql}
-       LIMIT 1`,
-    )
-    .bind(principal.organizationId, payload.ticketId, ...inboxClause.params)
-    .first<{ id: string; inbox_id: string | null }>();
-
-  if (!ticketRow) {
-    throw new NotFoundError("Ticket not found.");
-  }
-  assertInboxAllowedOrNotFound(principal, ticketRow.inbox_id, "Ticket not found.");
-
   const byteLength = input.body.byteLength;
   if (byteLength < MIN_ATTACHMENT_BYTES) {
     throw new ValidationError("Uploaded file must not be empty.");
@@ -423,7 +387,8 @@ export async function completeUploadIntent(
     throw new ValidationError("Upload intent attachment ID is invalid.");
   }
 
-  // Atomic single-use claim (`consumed_at IS NULL AND expires_at > nowMs`)
+  // Atomic single-use claim that also re-verifies ticket scope at upload completion time
+  const scope = ticketInScope(principal, payload.ticketId);
   const claimed = await d1
     .prepare(
       `UPDATE attachment_upload_intents
@@ -435,7 +400,7 @@ export async function completeUploadIntent(
          AND object_key = ?
          AND consumed_at IS NULL
          AND expires_at > ?
-       RETURNING id`,
+         AND EXISTS (${scope.sql})`,
     )
     .bind(
       nowMs,
@@ -445,10 +410,18 @@ export async function completeUploadIntent(
       payload.ticketId,
       payload.objectKey,
       nowMs,
+      ...scope.params,
     )
-    .first<{ id: string }>();
+    .run();
 
-  if (!claimed) {
+  if (getChangedRowCount(claimed) !== 1) {
+    const ticket = await d1
+      .prepare(scope.sql)
+      .bind(...scope.params)
+      .first();
+    if (!ticket) {
+      throw new NotFoundError("Ticket not found.");
+    }
     throw new ConflictError(
       ERROR_CODES.CONFLICT,
       "Upload intent has already been consumed or expired.",
@@ -457,10 +430,20 @@ export async function completeUploadIntent(
 
   const normalizedBytes = toArrayBufferBytes(input.body);
   const digest = await crypto.subtle.digest("SHA-256", normalizedBytes);
-  const checksum = encodeHex(new Uint8Array(digest));
-
   const useSsec = isR2SsecEnabled(env.R2_SSEC_ENABLED);
-  const encKeyVersion = useSsec ? keyring.activeKeyId : PLAIN_R2_ENC_VERSION;
+  const attachment: AttachmentRecord = {
+    id: attachmentId,
+    organizationId: principal.organizationId,
+    ticketId: payload.ticketId,
+    messageId: null,
+    filename,
+    contentType,
+    size: byteLength,
+    checksum: encodeHex(new Uint8Array(digest)),
+    encKeyVersion: useSsec ? keyring.activeKeyId : PLAIN_R2_ENC_VERSION,
+    uploadedByUserId: principal.userId,
+    createdAt: nowMs,
+  };
 
   const putOptions: R2PutOptions = {
     httpMetadata: {
@@ -468,9 +451,9 @@ export async function completeUploadIntent(
       contentDisposition: buildAttachmentContentDisposition(filename),
     },
     customMetadata: {
-      organizationId: principal.organizationId,
-      ticketId: payload.ticketId,
-      sha256: checksum,
+      organizationId: attachment.organizationId,
+      ticketId: attachment.ticketId,
+      sha256: attachment.checksum,
     },
   };
 
@@ -495,17 +478,17 @@ export async function completeUploadIntent(
          ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
       )
       .bind(
-        attachmentId,
-        principal.organizationId,
-        payload.ticketId,
+        attachment.id,
+        attachment.organizationId,
+        attachment.ticketId,
         payload.objectKey,
-        filename,
-        contentType,
-        byteLength,
-        checksum,
-        encKeyVersion,
-        principal.userId,
-        nowMs,
+        attachment.filename,
+        attachment.contentType,
+        attachment.size,
+        attachment.checksum,
+        attachment.encKeyVersion,
+        attachment.uploadedByUserId,
+        attachment.createdAt,
       )
       .run();
   } catch (err: unknown) {
@@ -513,19 +496,7 @@ export async function completeUploadIntent(
     throw err;
   }
 
-  return {
-    id: attachmentId,
-    organizationId: principal.organizationId,
-    ticketId: payload.ticketId,
-    messageId: null,
-    filename,
-    contentType,
-    size: byteLength,
-    checksum,
-    encKeyVersion,
-    uploadedByUserId: principal.userId,
-    createdAt: nowMs,
-  };
+  return attachment;
 }
 
 /**
@@ -537,7 +508,6 @@ export async function getAttachmentForDownload(
   d1: D1Database,
   r2: R2Bucket,
   keyring: Keyring,
-  env: AttachmentRepoEnv,
   principal: Principal,
   attachmentId: string,
 ): Promise<DownloadAttachmentResult> {
@@ -545,19 +515,9 @@ export async function getAttachmentForDownload(
   const row = await d1
     .prepare(
       `SELECT
-         a.id,
-         a.organization_id,
-         a.ticket_id,
-         a.message_id,
-         a.object_key,
-         a.filename,
-         a.content_type,
-         a.size,
-         a.checksum,
-         a.enc_key_version,
-         a.uploaded_by_user_id,
-         a.created_at,
-         t.inbox_id AS ticket_inbox_id
+         a.id, a.organization_id, a.ticket_id, a.message_id, a.object_key, a.filename,
+         a.content_type, a.size, a.checksum, a.enc_key_version, a.uploaded_by_user_id,
+         a.created_at
        FROM attachments a
        INNER JOIN tickets t
          ON t.id = a.ticket_id AND t.organization_id = a.organization_id
@@ -567,52 +527,32 @@ export async function getAttachmentForDownload(
        LIMIT 1`,
     )
     .bind(attachmentId, principal.organizationId, ...inboxClause.params)
-    .first<AttachmentJoinRow>();
+    .first<DbRow<AttachmentRecord> & { readonly object_key: string }>();
 
   if (!row) {
     throw new NotFoundError("Attachment not found.");
   }
-  assertInboxAllowedOrNotFound(principal, row.ticket_inbox_id, "Attachment not found.");
-
   // M8: Always follow the stored `row.enc_key_version` on read regardless of current `env.R2_SSEC_ENABLED`
   // so toggling R2_SSEC_ENABLED off never makes previously SSE-C encrypted objects unreadable.
-  void env;
-  const useSsecForObject =
-    typeof row.enc_key_version === "string" &&
-    row.enc_key_version.length > 0 &&
-    row.enc_key_version !== PLAIN_R2_ENC_VERSION;
-
-  let object: R2ObjectBody | null;
-  if (useSsecForObject) {
+  const { object_key: objectKey, ...attachmentRow } = row;
+  const attachment = camelRow(attachmentRow);
+  let options: R2GetOptions | undefined;
+  if (attachment.encKeyVersion && attachment.encKeyVersion !== PLAIN_R2_ENC_VERSION) {
     const ssecKeyBytes = await deriveR2SsecKey(
       keyring,
-      row.enc_key_version,
+      attachment.encKeyVersion,
       principal.organizationId,
     );
-    object = await r2.get(row.object_key, { ssecKey: ssecKeyBytes.buffer });
-  } else {
-    object = await r2.get(row.object_key);
+    options = { ssecKey: ssecKeyBytes.buffer };
   }
-
+  const object = await r2.get(objectKey, options);
   if (!object) {
     throw new NotFoundError("Attachment content not found.");
   }
 
   return {
-    attachment: {
-      id: row.id,
-      organizationId: row.organization_id,
-      ticketId: row.ticket_id,
-      messageId: row.message_id,
-      filename: row.filename,
-      contentType: row.content_type,
-      size: row.size,
-      checksum: row.checksum,
-      encKeyVersion: row.enc_key_version,
-      uploadedByUserId: row.uploaded_by_user_id,
-      createdAt: row.created_at,
-    },
+    attachment,
     object,
-    contentDisposition: buildAttachmentContentDisposition(row.filename),
+    contentDisposition: buildAttachmentContentDisposition(attachment.filename),
   };
 }

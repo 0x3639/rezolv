@@ -11,9 +11,11 @@ import {
   verifyWebhookSignature,
   WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
 } from "../crypto";
+import type { Env } from "../env";
 import {
   applyNormalizedDeliveryEvent,
   decodeBase64Standard,
+  isHardBounceSignal,
   normalizeMessageId,
   readStreamWithLimit,
   type NormalizedDeliveryEvent,
@@ -28,18 +30,18 @@ import {
   ValidationError,
 } from "../shared/errors";
 
-export const INBOUND_WEBHOOK_MAX_BODY_BYTES = 256 * 1024; // 256 KiB streaming cap (Spec 02 §4.4)
-const NON_NEGATIVE_INT_RE = /^(?:0|[1-9][0-9]{0,14})$/;
-const LOWER_HEX_64_RE = /^[0-9a-f]{64}$/i;
+const INBOUND_WEBHOOK_MAX_BODY_BYTES = 256 * 1024; // 256 KiB streaming cap (Spec 02 §4.4)
 const MAX_SVIX_SIGNATURES = 8;
 
 export interface InboundWebhooksRoutesDeps {
   readonly nowMs?: () => number;
 }
 
+type HeaderReader = (name: string) => string | undefined;
+
 async function hmacSha256Raw(
   secretBytes: Uint8Array,
-  message: string | Uint8Array,
+  message: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -48,128 +50,92 @@ async function hmacSha256Raw(
     false,
     ["sign"],
   );
-  const data = typeof message === "string" ? utf8Encode(message) : toArrayBufferBytes(message);
-  const sig = await crypto.subtle.sign("HMAC", key, data);
-  return new Uint8Array(sig);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8Encode(message)));
+}
+
+/** Enforces the `±300s` replay window on a unix-seconds header value. */
+function isFreshTimestamp(raw: string, nowSec: number): boolean {
+  return (
+    /^(?:0|[1-9]\d{0,14})$/.test(raw) &&
+    Math.abs(nowSec - Number(raw)) <= WEBHOOK_SIGNATURE_TOLERANCE_SECONDS
+  );
+}
+
+/** Malformed Base64 / hex never matches instead of throwing. */
+function decodeOrNull(decode: () => Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> | null {
+  try {
+    return decode();
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Verifies a Resend / Svix HMAC-SHA-256 webhook signature (`svix-id`, `svix-timestamp`,
- * `svix-signature` with `whsec_` base64 secret) in constant time with a `±300s` replay window.
+ * `svix-signature` with `whsec_` base64 secret) in constant time.
  */
-export async function verifySvixSignature(
+async function verifySvixSignature(
   secret: string,
-  svixId: string | undefined,
-  svixTimestamp: string | undefined,
-  svixSignature: string | undefined,
+  header: HeaderReader,
   rawBody: string,
-  nowSec: number = Math.floor(Date.now() / 1_000),
-  toleranceSec: number = WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
+  nowSec: number,
 ): Promise<boolean> {
+  const svixHeader = (name: string) =>
+    (header(`svix-${name}`) ?? header(`webhook-${name}`))?.trim();
+  const id = svixHeader("id");
+  const timestamp = svixHeader("timestamp");
+  const signature = svixHeader("signature");
+  const secretBytes = decodeOrNull(() => decodeBase64Standard(secret.replace(/^whsec_/, "")));
   if (
-    !secret ||
-    !svixId ||
-    !svixTimestamp ||
-    !svixSignature ||
-    !NON_NEGATIVE_INT_RE.test(svixTimestamp.trim())
+    !id ||
+    !timestamp ||
+    !signature ||
+    !secretBytes?.byteLength ||
+    !isFreshTimestamp(timestamp, nowSec)
   ) {
     return false;
   }
 
-  const timestampSec = Number(svixTimestamp.trim());
-  if (!Number.isSafeInteger(timestampSec) || Math.abs(nowSec - timestampSec) > toleranceSec) {
-    return false;
-  }
-
-  const rawSecretPart = secret.startsWith("whsec_") ? secret.slice("whsec_".length) : secret;
-  let secretBytes: Uint8Array<ArrayBuffer>;
-  try {
-    secretBytes = decodeBase64Standard(rawSecretPart);
-  } catch {
-    return false;
-  }
-  if (secretBytes.byteLength === 0) {
-    return false;
-  }
-
-  const signedContent = `${svixId.trim()}.${svixTimestamp.trim()}.${rawBody}`;
-  const expectedMac = await hmacSha256Raw(secretBytes, signedContent);
-
-  const entries = svixSignature.trim().split(/\s+/).slice(0, MAX_SVIX_SIGNATURES);
+  const expected = await hmacSha256Raw(secretBytes, `${id}.${timestamp}.${rawBody}`);
   let matched = false;
-
-  for (const entry of entries) {
-    const commaIdx = entry.indexOf(",");
-    if (commaIdx <= 0) {
-      continue;
-    }
-    const version = entry.slice(0, commaIdx);
-    const sigB64 = entry.slice(commaIdx + 1);
-    if (version !== "v1" || sigB64.length === 0) {
-      continue;
-    }
-    try {
-      const candidate = decodeBase64Standard(sigB64);
-      if (timingSafeEqualBytes(candidate, expectedMac)) {
-        matched = true;
-      }
-    } catch {
-      // Malformed candidate signature entry; ignore and continue constant-time check
+  for (const entry of signature.split(/\s+/).slice(0, MAX_SVIX_SIGNATURES)) {
+    const candidate = entry.startsWith("v1,")
+      ? decodeOrNull(() => decodeBase64Standard(entry.slice("v1,".length)))
+      : null;
+    if (candidate && timingSafeEqualBytes(candidate, expected)) {
+      matched = true;
     }
   }
-
   return matched;
 }
 
 /**
- * Verifies a Postmark inbound webhook HMAC-SHA-256 signature with a `±300s` replay window:
- * - Accepts `X-Rezolv-Signature: t=<unix>,v1=<hex>` OR `X-Postmark-Timestamp` + `X-Postmark-Signature`
- *   (hex or base64 HMAC-SHA-256 over `"<timestamp>.<rawBody>"`) in constant time.
+ * Verifies a Postmark webhook HMAC-SHA-256 signature in constant time: either
+ * `X-Rezolv-Signature: t=<unix>,v1=<hex>` or `X-Postmark-Timestamp` + `X-Postmark-Signature`
+ * (hex or base64 HMAC-SHA-256 over `"<timestamp>.<rawBody>"`).
  */
-export async function verifyPostmarkHmacSignature(
+async function verifyPostmarkSignature(
   secret: string,
-  headers: {
-    readonly rezolvSignature?: string;
-    readonly postmarkTimestamp?: string;
-    readonly postmarkSignature?: string;
-  },
+  header: HeaderReader,
   rawBody: string,
-  nowSec: number = Math.floor(Date.now() / 1_000),
-  toleranceSec: number = WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
+  nowSec: number,
 ): Promise<boolean> {
-  if (!secret || secret.length === 0) {
+  const rezolvSignature = header("x-rezolv-signature");
+  if (rezolvSignature) {
+    return verifyWebhookSignature(secret, rezolvSignature, rawBody, nowSec);
+  }
+  const timestamp = header("x-postmark-timestamp")?.trim() ?? "";
+  const signature = header("x-postmark-signature")?.trim() ?? "";
+  if (!signature || !isFreshTimestamp(timestamp, nowSec)) {
     return false;
   }
-
-  if (headers.rezolvSignature) {
-    return verifyWebhookSignature(secret, headers.rezolvSignature, rawBody, nowSec, toleranceSec);
-  }
-
-  const tsRaw = headers.postmarkTimestamp?.trim();
-  const sigRaw = headers.postmarkSignature?.trim();
-  if (!tsRaw || !sigRaw || !NON_NEGATIVE_INT_RE.test(tsRaw)) {
-    return false;
-  }
-
-  const timestampSec = Number(tsRaw);
-  if (!Number.isSafeInteger(timestampSec) || Math.abs(nowSec - timestampSec) > toleranceSec) {
-    return false;
-  }
-
-  const expectedMac = await hmacSha256Raw(utf8Encode(secret), `${tsRaw}.${rawBody}`);
-
-  let candidate: Uint8Array<ArrayBuffer>;
-  try {
-    if (LOWER_HEX_64_RE.test(sigRaw)) {
-      candidate = decodeHex(sigRaw.toLowerCase());
-    } else {
-      candidate = decodeBase64Standard(sigRaw);
-    }
-  } catch {
-    return false;
-  }
-
-  return timingSafeEqualBytes(candidate, expectedMac);
+  const expected = await hmacSha256Raw(utf8Encode(secret), `${timestamp}.${rawBody}`);
+  const candidate = decodeOrNull(() =>
+    /^[0-9a-f]{64}$/i.test(signature)
+      ? decodeHex(signature.toLowerCase())
+      : decodeBase64Standard(signature),
+  );
+  return candidate !== null && timingSafeEqualBytes(candidate, expected);
 }
 
 const resendWebhookSchema = z.object({
@@ -206,182 +172,186 @@ const customWebhookSchema = z.object({
   timestamp: z.union([z.string(), z.number()]).optional(),
 });
 
-function parseResendEvent(payload: unknown, svixId: string): NormalizedDeliveryEvent | null {
+const RESEND_KINDS: ReadonlyMap<string, NormalizedDeliveryKind> = new Map([
+  ["email.delivered", "delivered"],
+  ["email.bounced", "bounced"],
+  ["email.complained", "complained"],
+  ["email.delivery_delayed", "deferred"],
+  ["email.failed", "failed"],
+]);
+
+function parseResendEvent(
+  payload: unknown,
+  header: HeaderReader,
+): Omit<NormalizedDeliveryEvent, "provider"> | null {
   const parsed = resendWebhookSchema.safeParse(payload);
-  if (!parsed.success) {
+  const kind = RESEND_KINDS.get(parsed.data?.type ?? "");
+  if (!parsed.success || !kind) {
     return null;
   }
   const { type, data, created_at } = parsed.data;
-  const providerMessageId = normalizeMessageId(data.email_id);
-  if (!providerMessageId) {
-    return null;
-  }
-
-  let kind: NormalizedDeliveryKind;
-  switch (type) {
-    case "email.delivered":
-      kind = "delivered";
-      break;
-    case "email.bounced":
-      kind = "bounced";
-      break;
-    case "email.complained":
-      kind = "complained";
-      break;
-    case "email.delivery_delayed":
-      kind = "deferred";
-      break;
-    case "email.failed":
-      kind = "failed";
-      break;
-    default:
-      return null;
-  }
-
-  const bounceType = data.bounce?.type?.toLowerCase() ?? null;
-  const isHardBounce =
-    kind === "bounced" &&
-    (bounceType === null || (!bounceType.includes("transient") && !bounceType.includes("soft")));
-
+  const category = data.bounce?.type?.toLowerCase() ?? data.bounce?.subType ?? null;
   return {
-    provider: "http-resend",
-    externalEventId: svixId,
+    // The Svix id is part of the signed content, so it is present on every verified request.
+    externalEventId: (header("svix-id") ?? header("webhook-id") ?? "").trim(),
     eventType: type,
     kind,
-    providerMessageId,
+    providerMessageId: data.email_id,
     smtpCode: null,
-    category: bounceType ?? data.bounce?.subType ?? null,
-    isHardBounce,
+    category,
+    isHardBounce: isHardBounceSignal(kind, null, category),
     timestamp: created_at ?? null,
   };
 }
 
-function parsePostmarkEvent(payload: unknown): NormalizedDeliveryEvent | null {
+const POSTMARK_KINDS: ReadonlyMap<string, NormalizedDeliveryKind> = new Map([
+  ["Delivery", "delivered"],
+  ["Bounce", "bounced"],
+  ["SpamComplaint", "complained"],
+]);
+
+/** Postmark bounce types that mean "this address does not accept mail", by `Type` and `TypeCode`. */
+const POSTMARK_HARD_TYPES: readonly unknown[] = ["HardBounce", 1, "BadEmailAddress", 100_000];
+
+/**
+ * Records that Postmark files under `Bounce` although the reply was delivered: list requests and
+ * automatic answers such as an out-of-office note.
+ */
+const POSTMARK_DELIVERED_TYPES: readonly unknown[] = [
+  ...["Unsubscribe", 16],
+  ...["Subscribe", 32],
+  ...["AutoResponder", 64],
+  ...["AddressChange", 128],
+  ...["ChallengeVerification", 16_384],
+];
+
+function parsePostmarkEvent(payload: unknown): Omit<NormalizedDeliveryEvent, "provider"> | null {
   const parsed = postmarkWebhookSchema.safeParse(payload);
-  if (!parsed.success) {
+  const kind = POSTMARK_KINDS.get(parsed.data?.RecordType ?? "");
+  if (!parsed.success || !kind) {
     return null;
   }
-  const data = parsed.data;
-  const providerMessageId = normalizeMessageId(data.MessageID);
-  if (!providerMessageId) {
+  const { RecordType, MessageID, ID, Type, TypeCode, ...times } = parsed.data;
+  const isBounceType = (types: readonly unknown[]) =>
+    types.includes(Type) || types.includes(TypeCode);
+  if (kind === "bounced" && isBounceType(POSTMARK_DELIVERED_TYPES)) {
     return null;
   }
-
-  let kind: NormalizedDeliveryKind;
-  switch (data.RecordType) {
-    case "Delivery":
-      kind = "delivered";
-      break;
-    case "Bounce":
-      kind = "bounced";
-      break;
-    case "SpamComplaint":
-      kind = "complained";
-      break;
-    default:
-      return null;
-  }
-
-  const externalEventId =
-    data.ID !== undefined
-      ? `pm:${data.RecordType}:${String(data.ID)}`
-      : `pm:${data.RecordType}:${data.MessageID}`;
-
-  const typeLower = (data.Type ?? "").toLowerCase();
-  const isHardBounce =
-    kind === "bounced" &&
-    (data.TypeCode === 1 ||
-      typeLower === "hardbounce" ||
-      (!typeLower.includes("soft") && !typeLower.includes("transient")));
-
   return {
-    provider: "http-postmark",
-    externalEventId,
-    eventType: `postmark.${data.RecordType.toLowerCase()}`,
+    externalEventId: `pm:${RecordType}:${ID ?? MessageID}`,
+    eventType: `postmark.${RecordType.toLowerCase()}`,
     kind,
-    providerMessageId,
+    providerMessageId: MessageID,
     smtpCode: null,
-    category: data.Type ?? null,
-    isHardBounce,
-    timestamp: data.BouncedAt ?? data.DeliveredAt ?? data.ReceivedAt ?? null,
+    category: Type ?? null,
+    // Everything else with a type (SoftBounce, Transient, DnsError, SpamNotification, ...) is temporary.
+    isHardBounce:
+      kind === "bounced" &&
+      (isBounceType(POSTMARK_HARD_TYPES) || (Type === undefined && TypeCode === undefined)),
+    timestamp: times.BouncedAt ?? times.DeliveredAt ?? times.ReceivedAt ?? null,
   };
 }
 
-const SAFE_SMTP_CODE_RE = /^[A-Za-z0-9._-]{1,40}$/;
+/** Checked in order: `deliver` comes last because `delivery_failed` / `delivery_delayed` hold it too. */
+const CUSTOM_KINDS: ReadonlyArray<readonly [RegExp, NormalizedDeliveryKind]> = [
+  [/complain/i, "complained"],
+  [/bounce/i, "bounced"],
+  [/reject/i, "rejected"],
+  [/defer|delay/i, "deferred"],
+  [/fail|undeliver|not.?deliver/i, "failed"],
+  [/deliver/i, "delivered"],
+];
 
-function sanitizeWebhookSmtpCode(raw: string | undefined): string | null {
-  if (typeof raw !== "string") {
-    return null;
-  }
-  const trimmed = raw.trim();
-  return SAFE_SMTP_CODE_RE.test(trimmed) ? trimmed : null;
-}
-
-function parseCustomEvent(payload: unknown): NormalizedDeliveryEvent | null {
+function parseCustomEvent(payload: unknown): Omit<NormalizedDeliveryEvent, "provider"> | null {
   const parsed = customWebhookSchema.safeParse(payload);
-  if (!parsed.success) {
+  const kind = CUSTOM_KINDS.find(([pattern]) => pattern.test(parsed.data?.eventType ?? ""))?.[1];
+  if (!parsed.success || !kind) {
     return null;
   }
-  const data = parsed.data;
-  const providerMessageId = normalizeMessageId(data.messageId);
-  if (!providerMessageId) {
-    return null;
-  }
-
-  const lower = data.eventType.toLowerCase();
-  let kind: NormalizedDeliveryKind;
-  if (lower.includes("deliver")) {
-    kind = "delivered";
-  } else if (lower.includes("complain")) {
-    kind = "complained";
-  } else if (lower.includes("bounce")) {
-    kind = "bounced";
-  } else if (lower.includes("reject")) {
-    kind = "rejected";
-  } else if (lower.includes("defer") || lower.includes("delay")) {
-    kind = "deferred";
-  } else if (lower.includes("fail")) {
-    kind = "failed";
-  } else {
-    return null;
-  }
-
-  const catLower = (data.category ?? "").toLowerCase();
-  const isHardBounce =
-    kind === "bounced" && !catLower.includes("soft") && !catLower.includes("transient");
-
+  const { eventId, eventType, messageId, category, timestamp } = parsed.data;
+  const smtpCode = parsed.data.smtpCode?.trim() ?? null;
   return {
-    provider: "http-custom",
-    externalEventId: data.eventId,
-    eventType: data.eventType,
+    externalEventId: eventId,
+    eventType,
     kind,
-    providerMessageId,
-    smtpCode: sanitizeWebhookSmtpCode(data.smtpCode),
-    category: data.category ?? null,
-    isHardBounce,
-    timestamp: data.timestamp ?? null,
+    providerMessageId: messageId,
+    smtpCode,
+    category: category ?? null,
+    // Relays often put the class into the event name (`soft_bounce`) instead of `category`.
+    isHardBounce: isHardBounceSignal(kind, smtpCode, `${category ?? ""} ${eventType}`),
+    timestamp: timestamp ?? null,
   };
 }
 
-async function readBodyWithStreamingCap(req: Request, maxBytes: number): Promise<string> {
-  const contentLengthHeader = req.headers.get("content-length");
-  if (contentLengthHeader) {
-    const declared = Number(contentLengthHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new PayloadTooLargeError(`Webhook body exceeds ${maxBytes}-byte limit.`);
-    }
-  }
+interface WebhookProvider {
+  readonly id: NormalizedDeliveryEvent["provider"];
+  readonly label: string;
+  readonly secretName:
+    "RESEND_WEBHOOK_SECRET" | "POSTMARK_WEBHOOK_TOKEN" | "MAIL_HTTP_WEBHOOK_SECRET";
+  readonly verify: typeof verifySvixSignature;
+  readonly parse: (
+    payload: unknown,
+    header: HeaderReader,
+  ) => Omit<NormalizedDeliveryEvent, "provider"> | null;
+}
 
+const WEBHOOK_PROVIDERS: ReadonlyMap<string, WebhookProvider> = new Map<string, WebhookProvider>([
+  [
+    "resend",
+    {
+      id: "http-resend",
+      label: "Resend",
+      secretName: "RESEND_WEBHOOK_SECRET",
+      verify: verifySvixSignature,
+      parse: parseResendEvent,
+    },
+  ],
+  [
+    "postmark",
+    {
+      id: "http-postmark",
+      label: "Postmark",
+      secretName: "POSTMARK_WEBHOOK_TOKEN",
+      verify: verifyPostmarkSignature,
+      parse: parsePostmarkEvent,
+    },
+  ],
+  [
+    "custom",
+    {
+      id: "http-custom",
+      label: "custom mail",
+      secretName: "MAIL_HTTP_WEBHOOK_SECRET",
+      verify: (secret, header, rawBody, nowSec) =>
+        verifyWebhookSignature(secret, header("x-rezolv-signature") ?? "", rawBody, nowSec),
+      parse: parseCustomEvent,
+    },
+  ],
+]);
+
+/** Returns the trimmed shared secret, failing closed when the provider is not set up. */
+function requireSecret(env: Env, name: WebhookProvider["secretName"]): string {
+  const secret = env[name]?.trim();
+  if (!secret) {
+    throw new ServiceMisconfiguredError(`${name} is not configured.`);
+  }
+  return secret;
+}
+
+async function readBodyWithStreamingCap(req: Request): Promise<string> {
+  const tooLarge = () =>
+    new PayloadTooLargeError(`Webhook body exceeds ${INBOUND_WEBHOOK_MAX_BODY_BYTES}-byte limit.`);
+  if (Number(req.headers.get("content-length") ?? 0) > INBOUND_WEBHOOK_MAX_BODY_BYTES) {
+    throw tooLarge();
+  }
   if (!req.body) {
     return "";
   }
-
-  const readRes = await readStreamWithLimit(req.body, maxBytes);
-  if (readRes.exceeded) {
-    throw new PayloadTooLargeError(`Webhook body exceeds ${maxBytes}-byte limit.`);
+  const read = await readStreamWithLimit(req.body, INBOUND_WEBHOOK_MAX_BODY_BYTES);
+  if (read.exceeded) {
+    throw tooLarge();
   }
-
-  return utf8Decode(readRes.bytes);
+  return utf8Decode(read.bytes);
 }
 
 /**
@@ -403,111 +373,39 @@ export function createInboundWebhooksRoutes(deps: InboundWebhooksRoutesDeps = {}
       buildRateLimitKey("webhook-in", c.req.param("provider") ?? "unknown", c.get("clientIp")),
     ),
     async (c) => {
-      const provider = c.req.param("provider").toLowerCase();
-      if (provider !== "resend" && provider !== "postmark" && provider !== "custom") {
+      const provider = WEBHOOK_PROVIDERS.get(c.req.param("provider").toLowerCase());
+      if (!provider) {
         throw new NotFoundError("Unknown mail webhook provider.");
       }
 
       // Enforce streaming 256 KiB body cap BEFORE buffering or HMAC verification
-      const rawBody = await readBodyWithStreamingCap(c.req.raw, INBOUND_WEBHOOK_MAX_BODY_BYTES);
+      const rawBody = await readBodyWithStreamingCap(c.req.raw);
       const nowMs = getNowMs();
-      const nowSec = Math.floor(nowMs / 1_000);
-
-      let normalizedEvent: NormalizedDeliveryEvent | null = null;
-
-      if (provider === "resend") {
-        const secret = c.env.RESEND_WEBHOOK_SECRET?.trim() ?? "";
-        if (secret.length === 0) {
-          throw new ServiceMisconfiguredError("RESEND_WEBHOOK_SECRET is not configured.");
-        }
-
-        const svixId = c.req.header("svix-id") ?? c.req.header("webhook-id");
-        const svixTimestamp = c.req.header("svix-timestamp") ?? c.req.header("webhook-timestamp");
-        const svixSignature = c.req.header("svix-signature") ?? c.req.header("webhook-signature");
-
-        const valid = await verifySvixSignature(
-          secret,
-          svixId,
-          svixTimestamp,
-          svixSignature,
-          rawBody,
-          nowSec,
-        );
-        if (!valid || !svixId) {
-          throw new UnauthorizedError("Invalid or expired Resend webhook signature.");
-        }
-
-        let jsonBody: unknown;
-        try {
-          jsonBody = JSON.parse(rawBody);
-        } catch {
-          throw new ValidationError("Webhook payload must be valid JSON.");
-        }
-        normalizedEvent = parseResendEvent(jsonBody, svixId.trim());
-      } else if (provider === "postmark") {
-        const secret = c.env.POSTMARK_WEBHOOK_TOKEN?.trim() ?? "";
-        if (secret.length === 0) {
-          throw new ServiceMisconfiguredError("POSTMARK_WEBHOOK_TOKEN is not configured.");
-        }
-
-        const valid = await verifyPostmarkHmacSignature(
-          secret,
-          {
-            rezolvSignature: c.req.header("x-rezolv-signature"),
-            postmarkTimestamp: c.req.header("x-postmark-timestamp"),
-            postmarkSignature: c.req.header("x-postmark-signature"),
-          },
-          rawBody,
-          nowSec,
-        );
-        if (!valid) {
-          throw new UnauthorizedError("Invalid or expired Postmark webhook signature.");
-        }
-
-        let jsonBody: unknown;
-        try {
-          jsonBody = JSON.parse(rawBody);
-        } catch {
-          throw new ValidationError("Webhook payload must be valid JSON.");
-        }
-        normalizedEvent = parsePostmarkEvent(jsonBody);
-      } else {
-        const secret = c.env.MAIL_HTTP_WEBHOOK_SECRET?.trim() ?? "";
-        if (secret.length === 0) {
-          throw new ServiceMisconfiguredError("MAIL_HTTP_WEBHOOK_SECRET is not configured.");
-        }
-
-        const sigHeader = c.req.header("x-rezolv-signature") ?? "";
-        const valid = await verifyWebhookSignature(secret, sigHeader, rawBody, nowSec);
-        if (!valid) {
-          throw new UnauthorizedError("Invalid or expired custom mail webhook signature.");
-        }
-
-        let jsonBody: unknown;
-        try {
-          jsonBody = JSON.parse(rawBody);
-        } catch {
-          throw new ValidationError("Webhook payload must be valid JSON.");
-        }
-        normalizedEvent = parseCustomEvent(jsonBody);
+      const header: HeaderReader = (name) => c.req.header(name);
+      const secret = requireSecret(c.env, provider.secretName);
+      if (!(await provider.verify(secret, header, rawBody, Math.floor(nowMs / 1_000)))) {
+        throw new UnauthorizedError(`Invalid or expired ${provider.label} webhook signature.`);
       }
 
-      if (!normalizedEvent) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        throw new ValidationError("Webhook payload must be valid JSON.");
+      }
+
+      const event = provider.parse(payload, header);
+      if (!event || !normalizeMessageId(event.providerMessageId)) {
         return c.json({ ok: true, ignored: true }, 200);
       }
 
-      const keyring = c.get("keyring");
-      const result = await applyNormalizedDeliveryEvent(c.env.DB, keyring, normalizedEvent, nowMs);
-
-      return c.json(
-        {
-          ok: true,
-          deduplicated: result.deduplicated,
-          matched: result.matched,
-          target: result.target,
-        },
-        200,
+      const { deduplicated, matched, target } = await applyNormalizedDeliveryEvent(
+        c.env.DB,
+        c.get("keyring"),
+        { ...event, provider: provider.id },
+        nowMs,
       );
+      return c.json({ ok: true, deduplicated, matched, target }, 200);
     },
   );
 

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { ZodError } from "zod";
-import { sendSystemMail as dispatchSystemMail } from "../mail";
+import { sendSystemMail } from "../mail";
 import {
   requireDualAuth,
   requireSessionAuth,
   secretsMiddleware,
   securityHeadersMiddleware,
+  selfHostsMiddleware,
   type AppEnv,
   type AppVariables,
   type RequestWaitUntil,
@@ -38,7 +39,13 @@ import { createTicketsRoutes } from "../routes/tickets";
 import { createInboundWebhooksRoutes } from "../routes/webhooks-inbound";
 import { createWebhooksOutRoutes } from "../routes/webhooks-out";
 import { sanitizeLogPayload } from "../security";
-import { AppError, ERROR_CODES, RateLimitedError } from "../shared/errors";
+import {
+  AppError,
+  ERROR_CODES,
+  NotFoundError,
+  RateLimitedError,
+  ValidationError,
+} from "../shared/errors";
 
 export type { AppEnv, AppVariables, RequestWaitUntil, SessionRecord };
 
@@ -46,41 +53,10 @@ export type RouteRegistrar = (app: Hono<AppEnv>) => void;
 
 export interface CreateAppOptions {
   readonly registrars?: readonly RouteRegistrar[];
+  /** `false` mounts only the caller's registrars, unless `includeDefaultRoutes` says otherwise. */
   readonly includeGlobalRegistrars?: boolean;
   readonly includeDefaultRoutes?: boolean;
   readonly sendSystemMail?: SystemMailSender;
-}
-
-const registeredRoutes: RouteRegistrar[] = [];
-const namedRouteRegistrars = new Map<string, RouteRegistrar>();
-
-/**
- * Default bridge connecting Auth & Organization routes to `src/mail/system-mail.ts`.
- */
-export const defaultSystemMailSender: SystemMailSender = (env, d1, message) =>
-  dispatchSystemMail(env, d1, message);
-
-/**
- * Registers a route module to be mounted onto the canonical Worker Hono app.
- * Phase 4 route modules call this or `registerNamedRoutes` (or pass registrars into `createApp`).
- */
-export function registerRoutes(registrar: RouteRegistrar): void {
-  registeredRoutes.push(registrar);
-}
-
-/**
- * Registers a named route group idempotently so repeated module evaluation never mounts duplicates.
- */
-export function registerNamedRoutes(name: string, registrar: RouteRegistrar): void {
-  namedRouteRegistrars.set(name, registrar);
-}
-
-/**
- * Clears globally registered route modules (for isolated tests).
- */
-export function clearRegisteredRoutes(): void {
-  registeredRoutes.length = 0;
-  namedRouteRegistrars.clear();
 }
 
 function mountDefaultRoutes(app: Hono<AppEnv>, systemMailSender: SystemMailSender): void {
@@ -138,73 +114,54 @@ function mountDefaultRoutes(app: Hono<AppEnv>, systemMailSender: SystemMailSende
   app.route("/api/v1/reports", createReportsRoutes(requireDualAuth));
 }
 
+function errorResponse(c: Context<AppEnv>, err: AppError): Response {
+  const requestId = c.get("requestId") ?? crypto.randomUUID();
+  return c.json(err.toEnvelope(requestId), err.status as ContentfulStatusCode);
+}
+
 export function createApp(
   registrarsOrOptions: readonly RouteRegistrar[] | CreateAppOptions = [],
 ): Hono<AppEnv> {
   const options: CreateAppOptions = Array.isArray(registrarsOrOptions)
-    ? { registrars: registrarsOrOptions, includeGlobalRegistrars: true }
+    ? { registrars: registrarsOrOptions }
     : (registrarsOrOptions as CreateAppOptions);
-
-  const includeGlobal = options.includeGlobalRegistrars !== false;
-  const includeDefaultRoutes = options.includeDefaultRoutes ?? includeGlobal;
-  const extraRegistrars = options.registrars ?? [];
-  const systemMailSender = options.sendSystemMail ?? defaultSystemMailSender;
 
   const app = new Hono<AppEnv>();
 
   // 1. Outermost: Request ID assignment + post-next() mutable security header / Cache-Control wrapper.
   app.use("*", securityHeadersMiddleware);
 
-  // 2. Fail-closed master secret validation, HKDF keyring initialization, selfHosts & waitUntil capture.
+  // 2. Fail-closed master secret validation, HKDF keyring initialization & waitUntil capture.
   app.use("*", secretsMiddleware);
 
+  // Public survey submissions emit webhooks without an auth guard that would supply `selfHosts`.
+  app.post("/api/csat/*", selfHostsMiddleware);
+
   app.onError((err, c) => {
-    const requestId = c.get("requestId") ?? crypto.randomUUID();
-
-    if (err instanceof AppError) {
-      const headers: Record<string, string> = {};
-      if (err instanceof RateLimitedError && typeof err.retryAfterSeconds === "number") {
-        headers["Retry-After"] = String(Math.max(1, Math.ceil(err.retryAfterSeconds)));
-      }
-      return c.json(err.toEnvelope(requestId), err.status as ContentfulStatusCode, headers);
+    if (err instanceof RateLimitedError && typeof err.retryAfterSeconds === "number") {
+      c.header("Retry-After", String(Math.max(1, Math.ceil(err.retryAfterSeconds))));
     }
-
+    if (err instanceof AppError) {
+      return errorResponse(c, err);
+    }
     if (err instanceof ZodError) {
-      return c.json(
-        {
-          error: {
-            code: ERROR_CODES.VALIDATION_ERROR,
-            message: "Request validation failed.",
-            details: {
-              issues: err.issues.map((issue) => ({
-                path: issue.path.join("."),
-                message: issue.message,
-              })),
-            },
-            requestId,
-          },
-        },
-        400,
-      );
+      const issues = err.issues.map((issue) => ({
+        path: issue.path.join("."),
+        message: issue.message,
+      }));
+      return errorResponse(c, new ValidationError("Request validation failed.", { issues }));
     }
 
     console.error(
       sanitizeLogPayload({
         event: "unhandled_worker_error",
-        requestId,
+        requestId: c.get("requestId"),
         error: err,
       }),
     );
-
-    return c.json(
-      {
-        error: {
-          code: ERROR_CODES.INTERNAL_ERROR,
-          message: "An unexpected internal error occurred.",
-          requestId,
-        },
-      },
-      500,
+    return errorResponse(
+      c,
+      new AppError(ERROR_CODES.INTERNAL_ERROR, "An unexpected internal error occurred.", 500),
     );
   });
 
@@ -213,34 +170,14 @@ export function createApp(
   });
 
   // Mount caller-supplied registrars first so test overrides take precedence cleanly.
-  for (const registrar of extraRegistrars) {
+  for (const registrar of options.registrars ?? []) {
     registrar(app);
   }
-  if (includeGlobal) {
-    for (const registrar of namedRouteRegistrars.values()) {
-      registrar(app);
-    }
-    for (const registrar of registeredRoutes) {
-      registrar(app);
-    }
-  }
-  if (includeDefaultRoutes) {
-    mountDefaultRoutes(app, systemMailSender);
+  if (options.includeDefaultRoutes ?? options.includeGlobalRegistrars !== false) {
+    mountDefaultRoutes(app, options.sendSystemMail ?? sendSystemMail);
   }
 
-  app.notFound((c) => {
-    const requestId = c.get("requestId") ?? crypto.randomUUID();
-    return c.json(
-      {
-        error: {
-          code: ERROR_CODES.NOT_FOUND,
-          message: "Endpoint not found.",
-          requestId,
-        },
-      },
-      404,
-    );
-  });
+  app.notFound((c) => errorResponse(c, new NotFoundError("Endpoint not found.")));
 
   return app;
 }

@@ -1,117 +1,73 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { KeyRound, Plus, Trash2 } from "lucide-react";
 import { useState, type FormEvent, type ReactElement } from "react";
+import { API_SCOPES } from "../../../../shared/types";
 import {
   Badge,
+  BadgeList,
   Button,
-  ConfirmAlertDialog,
+  CheckboxField,
+  CheckboxGroup,
+  ConfirmTargetDialog,
   EmptyState,
-  ErrorState,
-  SkeletonLines,
+  FormError,
+  TextField,
 } from "../../../components/ui";
+import { useAppMutation } from "../../../hooks/useAppMutation";
+import { useActiveInboxes } from "../../../hooks/useWorkspaceData";
+import { useWorkspace } from "../../../hooks/useWorkspace";
 import {
   api,
   encodePathSegment,
+  fetchAllPages,
   formatDateTime,
   parseLocalEndOfDay,
-  queryKeys,
 } from "../../../lib";
-import { useToast } from "../../../providers/ToastProvider";
-import { API_SCOPES } from "../../../../shared/types";
-import type {
-  ApiKeysListResponse,
-  ApiKeySummary,
-  ApiScope,
-  CreateApiKeyResponse,
-  InboxesListResponse,
-} from "../../../types/api";
+import { toggleItem } from "../../../lib/collections";
+import type { ApiKeySummary, ApiScope, CreateApiKeyResponse, OkResponse } from "../../../types/api";
 import { SecretRevealModal } from "../SecretRevealModal";
-import { getErrorMessage, SettingsSectionShell } from "./sectionMeta";
+import { SettingsQuerySection } from "./sectionMeta";
 
-export function ApiKeysSection(): ReactElement {
-  const toast = useToast();
-  const queryClient = useQueryClient();
-
+function CreateApiKeyForm({
+  onCreated,
+}: {
+  readonly onCreated: (key: string) => void;
+}): ReactElement {
+  const { orgId } = useWorkspace();
   const [name, setName] = useState("");
-  const [selectedScopes, setSelectedScopes] = useState<ApiScope[]>(["tickets:read"]);
+  const [scopes, setScopes] = useState<ApiScope[]>(["tickets:read"]);
   const [restrictInboxes, setRestrictInboxes] = useState(false);
-  const [selectedInboxIds, setSelectedInboxIds] = useState<string[]>([]);
+  const [inboxIds, setInboxIds] = useState<string[]>([]);
   const [expiryDate, setExpiryDate] = useState("");
-  const [formError, setFormError] = useState<string | null>(null);
-  const [revealedKey, setRevealedKey] = useState<string | null>(null);
-  const [revokeTarget, setRevokeTarget] = useState<ApiKeySummary | null>(null);
 
-  const keysQuery = useQuery({
-    queryKey: queryKeys.apiKeys(),
-    queryFn: ({ signal }) => api<ApiKeysListResponse>("/api/organization/api-keys", { signal }),
-  });
+  const inboxes = useActiveInboxes(orgId).data ?? [];
 
-  const inboxesQuery = useQuery({
-    queryKey: queryKeys.inboxes(),
-    queryFn: ({ signal }) => api<InboxesListResponse>("/api/organization/inboxes", { signal }),
-  });
-
-  const createMutation = useMutation({
-    mutationFn: (payload: {
+  const create = useAppMutation({
+    mutationFn: (body: {
       name: string;
       scopes: readonly ApiScope[];
-      inboxIds?: readonly string[] | null;
-      expiresAt?: number | null;
-    }) =>
-      api<CreateApiKeyResponse>("/api/organization/api-keys", {
-        method: "POST",
-        body: payload,
-      }),
-    onSuccess: async (res) => {
+      inboxIds: readonly string[] | null;
+      expiresAt?: number;
+    }) => api<CreateApiKeyResponse>("/api/organization/api-keys", { method: "POST", body }),
+    onSuccess: ({ key }) => {
       setName("");
       setExpiryDate("");
       setRestrictInboxes(false);
-      setSelectedInboxIds([]);
-      setFormError(null);
-      setRevealedKey(res.key);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys() });
-      toast.success("API key created.");
+      setInboxIds([]);
+      onCreated(key);
     },
-    onError: (err) => {
-      const msg = getErrorMessage(err, "Failed to create API key.");
-      setFormError(msg);
-      toast.error(msg);
-    },
+    invalidate: [["api-keys"]],
+    success: "API key created.",
+    errorFallback: "Failed to create API key.",
   });
-
-  const revokeMutation = useMutation({
-    mutationFn: (id: string) =>
-      api<{ ok: true }>(`/api/organization/api-keys/${encodePathSegment(id)}`, {
-        method: "DELETE",
-      }),
-    onSuccess: async () => {
-      setRevokeTarget(null);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys() });
-      toast.success("API key revoked.");
-    },
-    onError: (err) => {
-      toast.error(getErrorMessage(err, "Failed to revoke API key."));
-    },
-  });
-
-  const toggleScope = (scope: ApiScope): void => {
-    setSelectedScopes((prev) =>
-      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope],
-    );
-  };
-
-  const toggleInbox = (inboxId: string): void => {
-    setSelectedInboxIds((prev) =>
-      prev.includes(inboxId) ? prev.filter((id) => id !== inboxId) : [...prev, inboxId],
-    );
-  };
+  const { isPending: busy, setFormError } = create;
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    if (createMutation.isPending) {
+    if (busy) {
       return;
     }
     const trimmedName = name.trim();
@@ -119,16 +75,16 @@ export function ApiKeysSection(): ReactElement {
       setFormError("API key name is required.");
       return;
     }
-    if (selectedScopes.length === 0) {
+    if (scopes.length === 0) {
       setFormError("Select at least one API scope.");
       return;
     }
-    if (restrictInboxes && selectedInboxIds.length === 0) {
+    if (restrictInboxes && inboxIds.length === 0) {
       setFormError("Select at least one inbox when restricting inbox access.");
       return;
     }
 
-    let expiresAt: number | null = null;
+    let expiresAt: number | undefined;
     if (expiryDate.trim().length > 0) {
       const parsed = parseLocalEndOfDay(expiryDate);
       if (parsed === null) {
@@ -142,323 +98,216 @@ export function ApiKeysSection(): ReactElement {
       expiresAt = parsed;
     }
 
-    setFormError(null);
-    createMutation.mutate({
+    create.mutate({
       name: trimmedName,
-      scopes: selectedScopes,
-      inboxIds: restrictInboxes ? selectedInboxIds : null,
-      ...(expiresAt !== null ? { expiresAt } : {}),
+      scopes,
+      inboxIds: restrictInboxes ? inboxIds : null,
+      expiresAt,
     });
   };
 
-  if (keysQuery.isPending) {
-    return (
-      <SettingsSectionShell
-        id="api-keys"
-        title="API Keys"
-        description="Mint scoped bearer tokens (rzv_live_…) for REST automation and MCP clients with optional inbox restrictions and local end-of-day expiry."
-      >
-        <SkeletonLines lines={5} />
-      </SettingsSectionShell>
-    );
-  }
-
-  if (keysQuery.isError) {
-    return (
-      <SettingsSectionShell
-        id="api-keys"
-        title="API Keys"
-        description="Mint scoped bearer tokens (rzv_live_…) for REST automation and MCP clients with optional inbox restrictions and local end-of-day expiry."
-      >
-        <ErrorState
-          title="Could not load API keys"
-          error={keysQuery.error}
-          onRetry={() => {
-            void keysQuery.refetch();
-          }}
-        />
-      </SettingsSectionShell>
-    );
-  }
-
-  const keys = keysQuery.data.items;
-  const activeInboxes = inboxesQuery.data?.items ?? [];
-
   return (
-    <SettingsSectionShell
-      id="api-keys"
-      title="API Keys"
-      description="Mint scoped bearer tokens (rzv_live_…) for REST automation and MCP clients with optional inbox restrictions and local end-of-day expiry."
-    >
-      <form className="card" onSubmit={handleSubmit} noValidate>
-        <h3 className="card-title" style={{ marginBottom: "12px" }}>
-          Create API key
-        </h3>
+    <form className="card" onSubmit={handleSubmit} noValidate>
+      <h3 className="card-title" style={{ marginBottom: "12px" }}>
+        Create API key
+      </h3>
+      <FormError message={create.formError} style={{ marginBottom: "12px" }} />
 
-        {formError ? (
-          <div className="banner banner--red" role="alert" style={{ marginBottom: "12px" }}>
-            <span>{formError}</span>
+      <div className="stack" style={{ gap: "14px" }}>
+        <div className="form-grid">
+          <TextField
+            id="apikey-name"
+            label="Key name"
+            value={name}
+            onChange={setName}
+            placeholder="CI triage bot"
+            disabled={busy}
+            required
+          />
+          <TextField
+            id="apikey-expiry"
+            label="Expiration date (optional, local end of day)"
+            type="date"
+            value={expiryDate}
+            onChange={setExpiryDate}
+            disabled={busy}
+            hint="Expires at 23:59:59 local time on the selected date."
+          />
+        </div>
+
+        <CheckboxGroup
+          legend="Scopes"
+          values={API_SCOPES}
+          selected={scopes}
+          onChange={setScopes}
+          disabled={busy}
+          minColumnWidth={150}
+        />
+
+        {inboxes.length > 0 ? (
+          <div className="stack" style={{ gap: "8px" }}>
+            <CheckboxField checked={restrictInboxes} onChange={setRestrictInboxes} disabled={busy}>
+              Restrict access to specific support inboxes
+            </CheckboxField>
+
+            {restrictInboxes ? (
+              <div className="row" style={{ gap: "10px", paddingLeft: "22px" }}>
+                {inboxes.map((inbox) => (
+                  <CheckboxField
+                    key={inbox.id}
+                    checked={inboxIds.includes(inbox.id)}
+                    onChange={() => setInboxIds((prev) => toggleItem(prev, inbox.id))}
+                    disabled={busy}
+                  >
+                    {inbox.name} ({inbox.emailAddress})
+                  </CheckboxField>
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-          <div className="form-grid">
-            <div className="field">
-              <label className="field-label" htmlFor="apikey-name">
-                Key name
-              </label>
-              <input
-                id="apikey-name"
-                className="input"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="CI triage bot"
-                disabled={createMutation.isPending}
-                required
-              />
-            </div>
-
-            <div className="field">
-              <label className="field-label" htmlFor="apikey-expiry">
-                Expiration date (optional, local end of day)
-              </label>
-              <input
-                id="apikey-expiry"
-                type="date"
-                className="input"
-                value={expiryDate}
-                onChange={(e) => setExpiryDate(e.target.value)}
-                disabled={createMutation.isPending}
-              />
-              <span className="field-hint">
-                Expires at 23:59:59 local time on the selected date.
-              </span>
-            </div>
-          </div>
-
-          <fieldset
-            style={{
-              border: "1px solid var(--border-subtle)",
-              borderRadius: "var(--radius-sm)",
-              padding: "12px",
-              margin: 0,
-            }}
-          >
-            <legend className="field-label" style={{ padding: "0 6px" }}>
-              Scopes
-            </legend>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
-                gap: "8px",
-              }}
-            >
-              {API_SCOPES.map((scope) => (
-                <label
-                  key={scope}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontSize: "var(--text-ui)",
-                    fontFamily: "var(--font-mono)",
-                    cursor: "pointer",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedScopes.includes(scope)}
-                    onChange={() => toggleScope(scope)}
-                    disabled={createMutation.isPending}
-                  />
-                  <span>{scope}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-
-          {activeInboxes.length > 0 ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  fontSize: "var(--text-ui)",
-                  cursor: "pointer",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={restrictInboxes}
-                  onChange={(e) => setRestrictInboxes(e.target.checked)}
-                  disabled={createMutation.isPending}
-                />
-                <span>Restrict access to specific support inboxes</span>
-              </label>
-
-              {restrictInboxes ? (
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    gap: "10px",
-                    paddingLeft: "22px",
-                  }}
-                >
-                  {activeInboxes.map((inbox) => (
-                    <label
-                      key={inbox.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "6px",
-                        fontSize: "var(--text-ui)",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={selectedInboxIds.includes(inbox.id)}
-                        onChange={() => toggleInbox(inbox.id)}
-                        disabled={createMutation.isPending}
-                      />
-                      <span>
-                        {inbox.name} ({inbox.emailAddress})
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          <div className="form-actions">
-            <Button type="submit" variant="primary" size="sm" loading={createMutation.isPending}>
-              <Plus size={14} aria-hidden="true" />
-              Create API key
-            </Button>
-          </div>
+        <div className="form-actions">
+          <Button type="submit" variant="primary" size="sm" loading={busy}>
+            <Plus size={14} aria-hidden="true" />
+            Create API key
+          </Button>
         </div>
-      </form>
+      </div>
+    </form>
+  );
+}
 
-      {keys.length === 0 ? (
-        <EmptyState
-          icon={<KeyRound size={24} />}
-          title="No API keys yet"
-          description="Create a scoped API key to integrate external workflows or connect an MCP client."
-        />
+function ApiKeyStatus({
+  item,
+  now,
+}: {
+  readonly item: ApiKeySummary;
+  readonly now: number;
+}): ReactElement {
+  return (
+    <>
+      {item.revokedAt !== null ? (
+        <Badge tone="red">Revoked</Badge>
+      ) : item.expiresAt !== null && item.expiresAt <= now ? (
+        <Badge tone="amber">Expired</Badge>
       ) : (
-        <div className="table-scroll">
-          <table className="data-table" aria-label="Workspace API keys">
-            <thead>
-              <tr>
-                <th scope="col">Name &amp; Prefix</th>
-                <th scope="col">Scopes</th>
-                <th scope="col">Inbox Scope</th>
-                <th scope="col">Status</th>
-                <th scope="col">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {keys.map((item) => {
-                const isRevoked = item.revokedAt !== null;
-                const isExpired =
-                  !isRevoked &&
-                  item.expiresAt !== null &&
-                  keysQuery.dataUpdatedAt > 0 &&
-                  item.expiresAt <= keysQuery.dataUpdatedAt;
-                return (
-                  <tr key={item.id}>
-                    <td>
-                      <div style={{ fontWeight: "var(--weight-bold)" }}>{item.name}</div>
-                      <code
-                        style={{
-                          fontFamily: "var(--font-mono)",
-                          fontSize: "var(--text-mono)",
-                          color: "var(--fg-secondary)",
-                        }}
-                      >
-                        {item.prefix}…
-                      </code>
-                    </td>
-                    <td>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
-                        {item.scopes.map((scope) => (
-                          <Badge
-                            key={scope}
-                            tone="neutral"
-                            style={{ fontFamily: "var(--font-mono)" }}
-                          >
-                            {scope}
-                          </Badge>
-                        ))}
-                      </div>
-                    </td>
-                    <td>
-                      {item.inboxIds === null
-                        ? "All inboxes"
-                        : `${item.inboxIds.length} inbox${item.inboxIds.length === 1 ? "" : "es"}`}
-                    </td>
-                    <td>
-                      {isRevoked ? (
-                        <Badge tone="red">Revoked</Badge>
-                      ) : isExpired ? (
-                        <Badge tone="amber">Expired</Badge>
-                      ) : (
-                        <Badge tone="green">Active</Badge>
-                      )}
-                      {item.expiresAt !== null ? (
-                        <div className="field-hint">Exp: {formatDateTime(item.expiresAt)}</div>
-                      ) : null}
-                    </td>
-                    <td>
-                      {!isRevoked ? (
-                        <Button variant="danger" size="sm" onClick={() => setRevokeTarget(item)}>
-                          <Trash2 size={14} aria-hidden="true" />
-                          Revoke
-                        </Button>
-                      ) : (
-                        <span className="field-hint">—</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <Badge tone="green">Active</Badge>
       )}
+      {item.expiresAt !== null ? (
+        <div className="field-hint">Exp: {formatDateTime(item.expiresAt)}</div>
+      ) : null}
+    </>
+  );
+}
 
-      <SecretRevealModal
-        open={revealedKey !== null}
-        title="Copy your new API key"
-        description="Store this rzv_live_… bearer token now. It cannot be retrieved again after closing."
-        secretLabel="API Key"
-        secretValue={revealedKey ?? ""}
-        onClose={() => setRevealedKey(null)}
-      />
+export function ApiKeysSection(): ReactElement {
+  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<ApiKeySummary | null>(null);
 
-      <ConfirmAlertDialog
-        open={revokeTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setRevokeTarget(null);
-        }}
-        title="Revoke API key?"
-        description={
-          revokeTarget
-            ? `Revoke "${revokeTarget.name}" (${revokeTarget.prefix}…)? Any integrations or MCP clients using this key will immediately stop authenticating.`
-            : ""
-        }
-        confirmLabel="Revoke key"
-        busy={revokeMutation.isPending}
-        onConfirm={() => {
-          if (revokeTarget) {
-            revokeMutation.mutate(revokeTarget.id);
-          }
-        }}
-      />
-    </SettingsSectionShell>
+  const query = useQuery({
+    queryKey: ["api-keys"],
+    queryFn: ({ signal }) => fetchAllPages<ApiKeySummary>("/api/organization/api-keys", signal),
+  });
+
+  const revoke = useAppMutation({
+    mutationFn: ({ id }: ApiKeySummary) =>
+      api<OkResponse>(`/api/organization/api-keys/${encodePathSegment(id)}`, { method: "DELETE" }),
+    onSuccess: () => setRevokeTarget(null),
+    invalidate: [["api-keys"]],
+    success: "API key revoked.",
+    errorFallback: "Failed to revoke API key.",
+  });
+
+  return (
+    <SettingsQuerySection
+      id="api-keys"
+      description="Mint scoped bearer tokens (rzv_live_…) for REST automation and MCP clients with optional inbox restrictions and local end-of-day expiry."
+      query={query}
+      errorTitle="Could not load API keys"
+    >
+      {(keys) => (
+        <>
+          <CreateApiKeyForm onCreated={setRevealedKey} />
+
+          {keys.length === 0 ? (
+            <EmptyState
+              icon={<KeyRound size={24} />}
+              title="No API keys yet"
+              description="Create a scoped API key to integrate external workflows or connect an MCP client."
+            />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table" aria-label="Workspace API keys">
+                <thead>
+                  <tr>
+                    <th scope="col">Name &amp; Prefix</th>
+                    <th scope="col">Scopes</th>
+                    <th scope="col">Inbox Scope</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.map((item) => (
+                    <tr key={item.id}>
+                      <td>
+                        <div className="strong">{item.name}</div>
+                        <code
+                          style={{ fontSize: "var(--text-mono)", color: "var(--fg-secondary)" }}
+                        >
+                          {item.prefix}…
+                        </code>
+                      </td>
+                      <td>
+                        <BadgeList values={item.scopes} gap="4px" />
+                      </td>
+                      <td>
+                        {item.inboxIds === null
+                          ? "All inboxes"
+                          : `${item.inboxIds.length} inbox${item.inboxIds.length === 1 ? "" : "es"}`}
+                      </td>
+                      <td>
+                        <ApiKeyStatus item={item} now={query.dataUpdatedAt} />
+                      </td>
+                      <td>
+                        {item.revokedAt === null ? (
+                          <Button variant="danger" size="sm" onClick={() => setRevokeTarget(item)}>
+                            <Trash2 size={14} aria-hidden="true" />
+                            Revoke
+                          </Button>
+                        ) : (
+                          <span className="field-hint">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <SecretRevealModal
+            secret={revealedKey}
+            title="Copy your new API key"
+            description="Store this rzv_live_… bearer token now. It cannot be retrieved again after closing."
+            secretLabel="API Key"
+            onClose={() => setRevealedKey(null)}
+          />
+
+          <ConfirmTargetDialog
+            target={revokeTarget}
+            onClose={() => setRevokeTarget(null)}
+            title="Revoke API key?"
+            description={(key) =>
+              `Revoke "${key.name}" (${key.prefix}…)? Any integrations or MCP clients using this key will immediately stop authenticating.`
+            }
+            confirmLabel="Revoke key"
+            busy={revoke.isPending}
+            onConfirm={revoke.mutate}
+          />
+        </>
+      )}
+    </SettingsQuerySection>
   );
 }

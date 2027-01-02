@@ -7,12 +7,10 @@ export type RezolvDb = DrizzleD1Database<typeof schema>;
 
 export { schema };
 export {
-  assertAtLeastOneRowChanged,
   assertSingleRowChanged,
   collectErrorMessages,
   enableForeignKeys,
   getChangedRowCount,
-  isForeignKeyConstraintError,
   isUniqueConstraintError,
   type D1ChangesResult,
 } from "./d1-helpers";

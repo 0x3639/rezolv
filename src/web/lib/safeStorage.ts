@@ -5,7 +5,7 @@ export const THEME_STORAGE_KEY = "rezolv-theme";
 export const SETUP_BANNER_DISMISSED_KEY = "rezolv-setup-banner-dismissed";
 export const PENDING_INVITE_TOKEN_KEY = "rezolv-pending-invite-token";
 
-export interface SafeStorage {
+interface SafeStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): boolean;
   removeItem(key: string): boolean;

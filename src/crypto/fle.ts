@@ -18,27 +18,15 @@ export interface FleFieldContext {
   readonly columnName: string;
 }
 
-export interface ParsedEnvelopeHeader {
-  readonly version: "v1";
+interface ParsedEnvelope {
   readonly keyId: string;
-}
-
-interface ParsedEnvelope extends ParsedEnvelopeHeader {
   readonly iv: Uint8Array<ArrayBuffer>;
   readonly ciphertext: Uint8Array<ArrayBuffer>;
 }
 
 function assertValidFieldContext(ctx: FleFieldContext): void {
-  if (
-    typeof ctx.organizationId !== "string" ||
-    ctx.organizationId.trim().length === 0 ||
-    typeof ctx.tableName !== "string" ||
-    ctx.tableName.trim().length === 0 ||
-    typeof ctx.rowId !== "string" ||
-    ctx.rowId.trim().length === 0 ||
-    typeof ctx.columnName !== "string" ||
-    ctx.columnName.trim().length === 0
-  ) {
+  const parts = [ctx.organizationId, ctx.tableName, ctx.rowId, ctx.columnName];
+  if (!parts.every((part) => typeof part === "string" && part.trim().length > 0)) {
     throw new CryptoIntegrityError(
       "FLE field context requires non-empty organizationId, tableName, rowId, and columnName.",
     );
@@ -101,24 +89,7 @@ function parseEnvelopeStrict(envelope: unknown): ParsedEnvelope {
     throw new CryptoIntegrityError("Invalid ciphertext/tag length in FLE envelope.");
   }
 
-  return {
-    version: "v1",
-    keyId,
-    iv,
-    ciphertext,
-  };
-}
-
-/**
- * Validates an `enc:v1:...` envelope strictly and returns its version and embedded key ID.
- * Throws `CryptoIntegrityError` if malformed.
- */
-export function parseEnvelopeHeader(envelope: string): ParsedEnvelopeHeader {
-  const parsed = parseEnvelopeStrict(envelope);
-  return {
-    version: parsed.version,
-    keyId: parsed.keyId,
-  };
+  return { keyId, iv, ciphertext };
 }
 
 /**
@@ -266,4 +237,55 @@ export async function reencryptNullableField(
     return null;
   }
   return reencryptField(keyring, ctx, envelope);
+}
+
+/** Identifies the row whose columns are being encrypted or decrypted (AAD minus `columnName`). */
+export type FleRowContext = Omit<FleFieldContext, "columnName">;
+
+/**
+ * Encrypts several columns of one row under the active key, passing `null` / `undefined` through as `null`.
+ */
+export async function encryptColumns<V extends Readonly<Record<string, string | null | undefined>>>(
+  keyring: Keyring,
+  ctx: FleRowContext,
+  values: V,
+): Promise<{ [K in keyof V]: V[K] extends string ? string : string | null }> {
+  const entries = await Promise.all(
+    Object.entries(values).map(async ([columnName, plaintext]) => [
+      columnName,
+      await encryptNullableField(keyring, { ...ctx, columnName }, plaintext),
+    ]),
+  );
+  return Object.fromEntries(entries) as {
+    [K in keyof V]: V[K] extends string ? string : string | null;
+  };
+}
+
+/**
+ * Returns a copy of a D1 row with the named FLE columns decrypted in place (`NULL` stays `null`).
+ * `organizationId` / `rowId` default to the row's own `organization_id` / `id` columns.
+ */
+export async function decryptRow<R extends object, K extends keyof R & string>(
+  keyring: Keyring,
+  tableName: string,
+  row: R,
+  columns: readonly K[],
+  ids: { readonly organizationId?: string; readonly rowId?: string } = {},
+): Promise<R> {
+  const own = row as { readonly id?: string; readonly organization_id?: string };
+  const ctx = {
+    organizationId: ids.organizationId ?? own.organization_id ?? "",
+    tableName,
+    rowId: ids.rowId ?? own.id ?? "",
+  };
+  const plain = await Promise.all(
+    columns.map((columnName) =>
+      decryptNullableField(keyring, { ...ctx, columnName }, row[columnName] as string | null),
+    ),
+  );
+  const out = { ...row };
+  columns.forEach((columnName, i) => {
+    out[columnName] = plain[i] as R[K];
+  });
+  return out;
 }

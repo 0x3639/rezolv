@@ -7,9 +7,8 @@ import { cn } from "../../lib/cn";
 
 export const DropdownMenu = DropdownMenuPrimitive.Root;
 export const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger;
-export const DropdownMenuGroup = DropdownMenuPrimitive.Group;
 
-export type DropdownMenuContentProps = ComponentPropsWithRef<typeof DropdownMenuPrimitive.Content>;
+type DropdownMenuContentProps = ComponentPropsWithRef<typeof DropdownMenuPrimitive.Content>;
 
 export function DropdownMenuContent({
   className,
@@ -29,9 +28,7 @@ export function DropdownMenuContent({
   );
 }
 
-export interface DropdownMenuItemProps extends ComponentPropsWithRef<
-  typeof DropdownMenuPrimitive.Item
-> {
+interface DropdownMenuItemProps extends ComponentPropsWithRef<typeof DropdownMenuPrimitive.Item> {
   readonly danger?: boolean;
 }
 
@@ -48,15 +45,13 @@ export function DropdownMenuItem({
   );
 }
 
-export type DropdownMenuLabelProps = ComponentPropsWithRef<typeof DropdownMenuPrimitive.Label>;
+type DropdownMenuLabelProps = ComponentPropsWithRef<typeof DropdownMenuPrimitive.Label>;
 
 export function DropdownMenuLabel({ className, ...props }: DropdownMenuLabelProps): ReactElement {
   return <DropdownMenuPrimitive.Label className={cn("menu-label", className)} {...props} />;
 }
 
-export type DropdownMenuSeparatorProps = ComponentPropsWithRef<
-  typeof DropdownMenuPrimitive.Separator
->;
+type DropdownMenuSeparatorProps = ComponentPropsWithRef<typeof DropdownMenuPrimitive.Separator>;
 
 export function DropdownMenuSeparator({
   className,

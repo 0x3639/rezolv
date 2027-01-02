@@ -71,13 +71,6 @@ export interface AuthConfigResponse {
   readonly bootstrapTokenRequired: boolean;
 }
 
-export interface ReadyProbeResponse {
-  readonly ready: boolean;
-  readonly migrationsApplied?: number;
-  readonly migrationsExpected?: number;
-  readonly missingMigrations?: readonly string[];
-}
-
 export interface AuthUser {
   readonly id: string;
   readonly email: string;
@@ -228,10 +221,6 @@ export interface OrganizationMember {
   readonly createdAt: number;
 }
 
-export interface MembersListResponse {
-  readonly items: readonly OrganizationMember[];
-}
-
 export interface UpdateMemberResponse {
   readonly member: {
     readonly userId: string;
@@ -254,10 +243,6 @@ export interface OrganizationInvitation {
   readonly createdAt: number;
 }
 
-export interface InvitationsListResponse {
-  readonly items: readonly OrganizationInvitation[];
-}
-
 export interface CreateInvitationResponse {
   readonly invitation: OrganizationInvitation;
   readonly inviteUrl: string;
@@ -273,10 +258,6 @@ export interface OrganizationInbox {
   readonly disabledAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
-}
-
-export interface InboxesListResponse {
-  readonly items: readonly OrganizationInbox[];
 }
 
 export interface InboxMutationResponse {
@@ -295,10 +276,6 @@ export interface ApiKeySummary {
   readonly revokedAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
-}
-
-export interface ApiKeysListResponse {
-  readonly items: readonly ApiKeySummary[];
 }
 
 export interface CreateApiKeyResponse {
@@ -362,6 +339,11 @@ export interface TicketRecord {
   readonly updatedAt: number;
 }
 
+/** Row of `GET /api/tickets` and `GET /api/search`. */
+export interface TicketListItem extends TicketRecord {
+  readonly customerName: string | null;
+}
+
 export interface MessageRecord {
   readonly id: string;
   readonly organizationId: string;
@@ -408,11 +390,6 @@ export interface CustomerTagSummary {
   readonly color: string;
 }
 
-export interface TagRecord extends CustomerTagSummary {
-  readonly organizationId: string;
-  readonly createdAt: number;
-}
-
 export interface TicketDetailResponse {
   readonly ticket: TicketRecord;
   readonly customer: CustomerRecord;
@@ -456,7 +433,7 @@ export interface BulkUpdateTicketsResponse {
 
 export interface SearchTicketsResponse {
   readonly mode: SearchEncryptionMode;
-  readonly items: readonly TicketRecord[];
+  readonly items: readonly TicketListItem[];
   readonly total: number;
 }
 
@@ -1071,13 +1048,6 @@ export interface RetryMailResponse {
 // ---------------------------------------------------------------------------
 
 export type AiProviderKind = "workers_ai" | "openai_compatible";
-
-export interface AssistantClassificationResult {
-  readonly category: string;
-  readonly priority: TicketPriority;
-  readonly sentiment: "positive" | "neutral" | "negative" | "urgent";
-  readonly tags: readonly string[];
-}
 
 export interface AssistantResult<T = string> {
   readonly result: T;

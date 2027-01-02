@@ -77,16 +77,11 @@ const ssrfHostSchema: z.ZodType<SsrfHostInput> = z.discriminatedUnion("kind", [
     .strict(),
 ]);
 
-function toBendScheme(scheme: SsrfScheme): BendSsrfScheme {
-  switch (scheme) {
-    case "https":
-      return { $: "SchemeHttps" };
-    case "http":
-      return { $: "SchemeHttp" };
-    case "other":
-      return { $: "SchemeOther" };
-  }
-}
+const BEND_SCHEME = {
+  https: { $: "SchemeHttps" },
+  http: { $: "SchemeHttp" },
+  other: { $: "SchemeOther" },
+} as const satisfies Record<SsrfScheme, BendSsrfScheme>;
 
 function toBendIpv4(ip: Ipv4Octets): BendSsrfIPv4 {
   return { $: "V4", a: ip.a, b: ip.b, c: ip.c, d: ip.d };
@@ -122,18 +117,6 @@ function toBendHost(host: SsrfHostInput): BendSsrfHost {
   }
 }
 
-export function isNonPublicIpv4(ip: Ipv4Octets): boolean {
-  const validIp = parseStrict(ipv4OctetsSchema, ip, "ssrf.ipv4");
-  return ssrfKernel.is_non_public_v4(toBendIpv4(validIp));
-}
-
-export function ipv4FromHextets(hi: number, lo: number): Ipv4Octets {
-  const validHi = parseStrict(u16Schema, hi, "ssrf.hi");
-  const validLo = parseStrict(u16Schema, lo, "ssrf.lo");
-  const v4 = ssrfKernel.ipv4_from_hextets(validHi, validLo);
-  return { a: v4.a, b: v4.b, c: v4.c, d: v4.d };
-}
-
 export function isBlockedIpv4(ip: Ipv4Octets, allowLocal: boolean): boolean {
   const validIp = parseStrict(ipv4OctetsSchema, ip, "ssrf.ipv4");
   const validAllowLocal = parseStrict(z.boolean(), allowLocal, "ssrf.allowLocal");
@@ -146,13 +129,6 @@ export function isBlockedIpv6(ip: Ipv6Hextets, allowLocal: boolean): boolean {
   return ssrfKernel.is_blocked_v6(toBendIpv6(validIp), validAllowLocal);
 }
 
-export function checkHost(host: SsrfHostInput, allowLocal: boolean): SsrfVerdict {
-  const validHost = parseStrict(ssrfHostSchema, host, "ssrf.host");
-  const validAllowLocal = parseStrict(z.boolean(), allowLocal, "ssrf.allowLocal");
-  const verdict = ssrfKernel.check_host(toBendHost(validHost), validAllowLocal);
-  return verdict.$ === "UrlAllowed" ? "allowed" : "rejected";
-}
-
 export function checkDestination(
   scheme: SsrfScheme,
   host: SsrfHostInput,
@@ -162,7 +138,7 @@ export function checkDestination(
   const validHost = parseStrict(ssrfHostSchema, host, "ssrf.host");
   const validAllowLocal = parseStrict(z.boolean(), allowLocal, "ssrf.allowLocal");
   const verdict = ssrfKernel.check_destination(
-    toBendScheme(validScheme),
+    BEND_SCHEME[validScheme],
     toBendHost(validHost),
     validAllowLocal,
   );

@@ -13,13 +13,7 @@ function stringifyCellValue(value: unknown): string {
   if (value instanceof Date) {
     return value.toISOString();
   }
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
-    return String(value);
-  }
-  return JSON.stringify(value);
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
 /**
@@ -59,31 +53,14 @@ export function createCsvReadableStream(
   rows: AsyncIterable<readonly unknown[]> | Iterable<readonly unknown[]>,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  let headerSent = false;
-  let iterator: AsyncIterator<readonly unknown[]> | Iterator<readonly unknown[]> | null = null;
-
-  const getIterator = (): AsyncIterator<readonly unknown[]> | Iterator<readonly unknown[]> => {
-    if (iterator !== null) {
-      return iterator;
-    }
-    if (Symbol.asyncIterator in rows) {
-      iterator = rows[Symbol.asyncIterator]();
-    } else {
-      iterator = rows[Symbol.iterator]();
-    }
-    return iterator;
-  };
+  const lines = (async function* () {
+    yield headers;
+    yield* rows;
+  })();
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (!headerSent) {
-        headerSent = true;
-        controller.enqueue(encoder.encode(`${formatCsvRow(headers)}\r\n`));
-        return;
-      }
-
-      const it = getIterator();
-      const next = await it.next();
+      const next = await lines.next();
       if (next.done) {
         controller.close();
         return;
@@ -91,9 +68,7 @@ export function createCsvReadableStream(
       controller.enqueue(encoder.encode(`${formatCsvRow(next.value)}\r\n`));
     },
     async cancel() {
-      if (iterator !== null && typeof iterator.return === "function") {
-        await iterator.return();
-      }
+      await lines.return();
     },
   });
 }

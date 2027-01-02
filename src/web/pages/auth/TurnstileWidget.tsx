@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
 import { useEffect, useRef, type ReactElement } from "react";
-import { useTheme } from "../../providers";
+import { useTheme } from "../../providers/ThemeProvider";
 
 const TURNSTILE_SCRIPT_SRC =
   "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
@@ -77,7 +77,7 @@ function loadTurnstileApi(): Promise<TurnstileApi> {
   return turnstileScriptPromise;
 }
 
-export interface TurnstileWidgetProps {
+interface TurnstileWidgetProps {
   readonly siteKey: string | null | undefined;
   readonly action?: string;
   readonly resetSignal?: number;

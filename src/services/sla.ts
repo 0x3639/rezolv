@@ -1,34 +1,35 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import * as z from "zod";
-import { addBusinessMinutesZoned, MAX_BUSINESS_MINUTES, type BusinessHoursSchedule } from "../core";
-import { assertSingleRowChanged, isUniqueConstraintError } from "../db/d1-helpers";
-import { resolveActorType } from "../repos";
+import {
+  MAX_BUSINESS_MINUTES,
+  maxReachableBusinessMinutes,
+  type BusinessHoursSchedule,
+} from "../core";
+import { isUniqueConstraintError } from "../db/d1-helpers";
+import { camelRow, type DbRow } from "../db/rows";
 import { ConflictError, ERROR_CODES, NotFoundError, ValidationError } from "../shared/errors";
 import { generateId, ID_PREFIXES } from "../shared/ids";
-import { TICKET_PRIORITIES, type Principal, type TicketPriority } from "../shared/types";
+import { TICKET_PRIORITIES, type TicketPriority } from "../shared/types";
 import {
-  buildActivityLogStatement,
+  assignColumns,
+  auditedWrite,
+  insertColumns,
+  parseStoredJson,
+  saveOrgSetting,
+  type ServiceActor,
+} from "./config-helpers";
+import {
   BUSINESS_HOURS_SETTING_KEY,
   loadOrgBusinessHours,
   orgBusinessHoursSettingSchema,
-  recordActivity,
   SATISFACTION_SETTING_KEY,
   type OrgBusinessHoursSetting,
 } from "./primitives";
 
-export const MAX_SLA_MINUTES = MAX_BUSINESS_MINUTES; // 525,600 (1 year)
-export const MAX_SATISFACTION_DELAY_MINUTES = 10_080; // 7 days
+const MAX_SATISFACTION_DELAY_MINUTES = 10_080; // 7 days
 
-const REFERENCE_VALIDATION_EPOCH_MS = Date.UTC(2026, 0, 5, 12, 0, 0); // Mon 2026-01-05T12:00:00Z
-const HOLIDAY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const VALID_PRIORITY_SET = new Set<string>(TICKET_PRIORITIES);
-
-export interface SlaActorContext {
-  readonly principal: Principal;
-  readonly actorLabel: string;
-  readonly requestId?: string | null;
-}
+export type SlaActorContext = ServiceActor;
 
 export interface SlaPolicyItem {
   readonly id: string;
@@ -53,183 +54,88 @@ export interface SatisfactionSettings {
   readonly question?: string;
 }
 
-export const createSlaPolicySchema = z
+const targetMinutesSchema = z.number().int().min(1).max(MAX_BUSINESS_MINUTES).nullable().optional();
+
+const slaPolicyFields = z
   .object({
     name: z.string().trim().min(1).max(120),
     priority: z.enum(TICKET_PRIORITIES).nullable().optional(),
-    firstResponseMinutes: z.number().int().min(1).max(MAX_SLA_MINUTES).nullable().optional(),
-    resolutionMinutes: z.number().int().min(1).max(MAX_SLA_MINUTES).nullable().optional(),
+    firstResponseMinutes: targetMinutesSchema,
+    resolutionMinutes: targetMinutesSchema,
     enabled: z.boolean().optional(),
   })
-  .strict()
-  .refine(
-    (data) =>
-      (typeof data.firstResponseMinutes === "number" && data.firstResponseMinutes > 0) ||
-      (typeof data.resolutionMinutes === "number" && data.resolutionMinutes > 0),
-    {
-      message: "At least one of firstResponseMinutes or resolutionMinutes must be provided.",
-    },
-  );
+  .strict();
 
-export type CreateSlaPolicyInput = z.infer<typeof createSlaPolicySchema>;
+const createSlaPolicySchema = slaPolicyFields.refine(
+  (data) => data.firstResponseMinutes != null || data.resolutionMinutes != null,
+  { message: "At least one of firstResponseMinutes or resolutionMinutes must be provided." },
+);
 
-export const updateSlaPolicySchema = z
-  .object({
-    name: z.string().trim().min(1).max(120).optional(),
-    priority: z.enum(TICKET_PRIORITIES).nullable().optional(),
-    firstResponseMinutes: z.number().int().min(1).max(MAX_SLA_MINUTES).nullable().optional(),
-    resolutionMinutes: z.number().int().min(1).max(MAX_SLA_MINUTES).nullable().optional(),
-    enabled: z.boolean().optional(),
-  })
-  .strict()
-  .refine(
-    (data) =>
-      data.name !== undefined ||
-      data.priority !== undefined ||
-      data.firstResponseMinutes !== undefined ||
-      data.resolutionMinutes !== undefined ||
-      data.enabled !== undefined,
-    { message: "At least one SLA policy field must be provided." },
-  );
+const updateSlaPolicySchema = slaPolicyFields
+  .partial()
+  .refine((data) => Object.values(data).some((value) => value !== undefined), {
+    message: "At least one SLA policy field must be provided.",
+  });
 
-export type UpdateSlaPolicyInput = z.infer<typeof updateSlaPolicySchema>;
+const delayMinutesSchema = z.number().int().min(0).max(MAX_SATISFACTION_DELAY_MINUTES);
+const questionSchema = z.string().trim().min(1).max(500);
 
-export const updateSatisfactionSettingsSchema = z
+const updateSatisfactionSettingsSchema = z
   .object({
     enabled: z.boolean().optional(),
-    delayMinutes: z.number().int().min(0).max(MAX_SATISFACTION_DELAY_MINUTES).nullable().optional(),
-    question: z.string().trim().min(1).max(500).nullable().optional(),
-    promptText: z.string().trim().min(1).max(500).nullable().optional(),
+    delayMinutes: delayMinutesSchema.nullable().optional(),
+    question: questionSchema.nullable().optional(),
+    promptText: questionSchema.nullable().optional(),
   })
   .strict()
-  .refine(
-    (data) =>
-      data.enabled !== undefined ||
-      data.delayMinutes !== undefined ||
-      data.question !== undefined ||
-      data.promptText !== undefined,
-    { message: "At least one satisfaction setting field must be provided." },
-  );
+  .refine((data) => Object.values(data).some((value) => value !== undefined), {
+    message: "At least one satisfaction setting field must be provided.",
+  });
 
-export type UpdateSatisfactionSettingsInput = z.infer<typeof updateSatisfactionSettingsSchema>;
+const POLICY_COLUMNS = `id, organization_id, name, priority, first_response_minutes,
+              resolution_minutes, enabled, created_at, updated_at`;
 
-interface SlaPolicyDbRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly name: string;
-  readonly priority: string | null;
-  readonly first_response_minutes: number | null;
-  readonly resolution_minutes: number | null;
-  readonly enabled: number;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
+type SlaPolicyDbRow = DbRow<SlaPolicyItem>;
 
 function mapPolicyRow(row: SlaPolicyDbRow): SlaPolicyItem {
-  const priority: TicketPriority | null =
-    row.priority !== null && VALID_PRIORITY_SET.has(row.priority)
-      ? (row.priority as TicketPriority)
-      : null;
-
   return {
-    id: row.id,
-    organizationId: row.organization_id,
-    name: row.name,
-    priority,
-    firstResponseMinutes: row.first_response_minutes,
-    resolutionMinutes: row.resolution_minutes,
+    ...camelRow(row),
+    priority: TICKET_PRIORITIES.find((priority) => priority === row.priority) ?? null,
     enabled: row.enabled === 1,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
   };
-}
-
-function isValidCalendarDate(dateStr: string): boolean {
-  if (!HOLIDAY_DATE_RE.test(dateStr)) {
-    return false;
-  }
-  const year = Number(dateStr.slice(0, 4));
-  const month = Number(dateStr.slice(5, 7));
-  const day = Number(dateStr.slice(8, 10));
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
-    return false;
-  }
-  const utc = new Date(Date.UTC(year, month - 1, day));
-  return (
-    utc.getUTCFullYear() === year && utc.getUTCMonth() + 1 === month && utc.getUTCDate() === day
-  );
-}
-
-function assertValidIanaTimeZone(timeZone: string): void {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone });
-  } catch {
-    throw new ValidationError(`Invalid IANA timeZone "${timeZone}".`, { timeZone });
-  }
 }
 
 /**
- * Validates an `OrgBusinessHoursSetting` payload using `orgBusinessHoursSettingSchema` plus
- * IANA timezone and non-empty open window pre-validation via `addBusinessMinutesZoned`.
+ * Rejects a policy target that the business hours cannot reach within the deadline horizon. Both
+ * sides check this on saving, because such a pair would otherwise fail every ticket creation.
  */
-export function validateBusinessHoursSetting(
-  rawInput: unknown,
-): OrgBusinessHoursSetting & { readonly enabled: boolean } {
-  const parsed = orgBusinessHoursSettingSchema.parse(rawInput);
-  const enabled = parsed.enabled ?? true;
-
-  assertValidIanaTimeZone(parsed.timeZone);
-
-  const seenDays = new Set<number>();
-  for (const day of parsed.days) {
-    if (seenDays.has(day.dayOfWeek)) {
-      throw new ValidationError(`Duplicate dayOfWeek ${day.dayOfWeek} in business hours.`);
-    }
-    seenDays.add(day.dayOfWeek);
-  }
-
-  if (parsed.holidays !== undefined) {
-    for (const holiday of parsed.holidays) {
-      if (!isValidCalendarDate(holiday)) {
-        throw new ValidationError(
-          `Holiday "${holiday}" must be a valid calendar date in YYYY-MM-DD format.`,
-        );
-      }
+function assertTargetsReachable(
+  schedule: BusinessHoursSchedule,
+  policies: readonly Pick<SlaPolicyItem, "name" | "firstResponseMinutes" | "resolutionMinutes">[],
+): void {
+  const maxMinutes = maxReachableBusinessMinutes(schedule);
+  for (const { name, firstResponseMinutes, resolutionMinutes } of policies) {
+    const longest = Math.max(firstResponseMinutes ?? 0, resolutionMinutes ?? 0);
+    if (longest > maxMinutes) {
+      throw new ValidationError(
+        `SLA policy "${name}" needs ${longest} business minutes, but the business hours are too ` +
+          `short for targets above ${maxMinutes} minutes.`,
+        { targetMinutes: longest, maxMinutes },
+      );
     }
   }
-
-  const schedule: BusinessHoursSchedule = {
-    timeZone: parsed.timeZone,
-    days: parsed.days,
-    ...(parsed.holidays !== undefined ? { holidays: parsed.holidays } : {}),
-  };
-
-  // Pre-validate via `addBusinessMinutesZoned` whenever enabled (or when open days are supplied),
-  // enforcing a valid IANA zone, valid day/overnight intervals, and a non-empty open window.
-  const hasEnabledDay = parsed.days.some((d) => d.enabled);
-  if (enabled || hasEnabledDay) {
-    addBusinessMinutesZoned(schedule, REFERENCE_VALIDATION_EPOCH_MS, 1);
-  }
-
-  return {
-    enabled,
-    timeZone: parsed.timeZone,
-    days: parsed.days,
-    ...(parsed.holidays !== undefined ? { holidays: parsed.holidays } : {}),
-  };
 }
 
 /**
  * Lists ordered SLA policies for an organization (`urgent`, `high`, `normal`, `low`, then default).
  */
-export async function listSlaPolicies(
+async function listSlaPolicies(
   d1: D1Database,
   organizationId: string,
 ): Promise<readonly SlaPolicyItem[]> {
   const res = await d1
     .prepare(
-      `SELECT id, organization_id, name, priority, first_response_minutes,
-              resolution_minutes, enabled, created_at, updated_at
+      `SELECT ${POLICY_COLUMNS}
        FROM sla_policies
        WHERE organization_id = ?
        ORDER BY CASE priority
@@ -271,105 +177,64 @@ export async function updateOrgBusinessHours(
   rawInput: unknown,
   nowMs: number = Date.now(),
 ): Promise<OrgBusinessHoursSetting & { readonly enabled: boolean }> {
-  const validated = validateBusinessHoursSetting(rawInput);
+  const { enabled = true, ...schedule } = orgBusinessHoursSettingSchema.parse(rawInput);
+  const openDaysCount = schedule.days.filter((day) => day.enabled).length;
 
-  const upsertStmt = d1
-    .prepare(
-      `INSERT INTO organization_settings (organization_id, key, value, updated_by_user_id, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(organization_id, key) DO UPDATE SET
-         value = excluded.value,
-         updated_by_user_id = excluded.updated_by_user_id,
-         updated_at = excluded.updated_at`,
-    )
-    .bind(
-      actor.principal.organizationId,
-      BUSINESS_HOURS_SETTING_KEY,
-      JSON.stringify(validated),
-      actor.principal.userId,
-      nowMs,
+  // Also validates the time zone, the day windows and the holiday dates.
+  const maxMinutes = maxReachableBusinessMinutes(schedule);
+  if (maxMinutes === 0 && (enabled || openDaysCount > 0)) {
+    throw new ValidationError("Business hours schedule has no enabled open working minutes.");
+  }
+  if (enabled) {
+    const policies = await listSlaPolicies(d1, actor.principal.organizationId);
+    assertTargetsReachable(
+      schedule,
+      policies.filter((policy) => policy.enabled),
     );
+  }
 
-  const activityStmt = buildActivityLogStatement(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "sla.business_hours_updated",
-    entityType: "organization_settings",
-    entityId: BUSINESS_HOURS_SETTING_KEY,
-    metadata: {
-      enabled: validated.enabled,
-      timeZone: validated.timeZone,
-      openDaysCount: validated.days.filter((d) => d.enabled).length,
-      holidaysCount: validated.holidays?.length ?? 0,
+  const validated = { enabled, ...schedule };
+  await saveOrgSetting(
+    d1,
+    actor,
+    BUSINESS_HOURS_SETTING_KEY,
+    validated,
+    "sla.business_hours_updated",
+    {
+      enabled,
+      timeZone: schedule.timeZone,
+      openDaysCount,
+      holidaysCount: schedule.holidays?.length ?? 0,
     },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  }).statement;
-
-  await d1.batch([upsertStmt, activityStmt]);
+    nowMs,
+  );
   return validated;
 }
 
 /**
- * Creates a priority-specific or default (`priority: null`) SLA policy, cleanly translating
- * BOTH partial unique index violations (`sla_policies_org_priority_uq` and
- * `sla_policies_org_default_uq`) into `409 conflict`.
+ * Runs an audited policy write, translating BOTH partial unique index violations
+ * (`sla_policies_org_priority_uq` and `sla_policies_org_default_uq`) into `409 conflict`.
  */
-export async function createSlaPolicy(
+async function writePolicy(
   d1: D1Database,
   actor: SlaActorContext,
-  rawInput: unknown,
-  nowMs: number = Date.now(),
+  eventType: string,
+  policy: Omit<SlaPolicyItem, "organizationId" | "name" | "createdAt">,
+  write: D1PreparedStatement,
 ): Promise<SlaPolicyItem> {
-  const input = createSlaPolicySchema.parse(rawInput);
-  const id = generateId(ID_PREFIXES.slaPolicy);
-  const priority: TicketPriority | null = input.priority ?? null;
-  const firstResponseMinutes = input.firstResponseMinutes ?? null;
-  const resolutionMinutes = input.resolutionMinutes ?? null;
-  const enabled = input.enabled ?? true;
-
-  const insertStmt = d1
-    .prepare(
-      `INSERT INTO sla_policies (
-         id, organization_id, name, priority, first_response_minutes,
-         resolution_minutes, enabled, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      id,
-      actor.principal.organizationId,
-      input.name,
-      priority,
-      firstResponseMinutes,
-      resolutionMinutes,
-      enabled ? 1 : 0,
-      nowMs,
-      nowMs,
-    );
-
-  const activityStmt = buildActivityLogStatement(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "sla.policy_created",
-    entityType: "sla_policy",
-    entityId: id,
-    metadata: {
-      policyId: id,
-      priority,
-      firstResponseMinutes,
-      resolutionMinutes,
-      enabled,
-    },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  }).statement;
-
+  const { id, priority, firstResponseMinutes, resolutionMinutes, enabled } = policy;
   try {
-    await d1.batch([insertStmt, activityStmt]);
+    const [row] = await auditedWrite<SlaPolicyDbRow>(d1, actor, write, {
+      eventType,
+      entityType: "sla_policy",
+      entityId: id,
+      metadata: { policyId: id, priority, firstResponseMinutes, resolutionMinutes, enabled },
+      createdAt: policy.updatedAt,
+    });
+    if (!row) {
+      throw new NotFoundError("SLA policy not found.");
+    }
+    return mapPolicyRow(row);
   } catch (err: unknown) {
     if (isUniqueConstraintError(err)) {
       throw new ConflictError(
@@ -381,18 +246,47 @@ export async function createSlaPolicy(
     }
     throw err;
   }
+}
 
-  return {
-    id,
-    organizationId: actor.principal.organizationId,
+/** Creates a priority-specific or default (`priority: null`) SLA policy. */
+export async function createSlaPolicy(
+  d1: D1Database,
+  actor: SlaActorContext,
+  rawInput: unknown,
+  nowMs: number = Date.now(),
+): Promise<SlaPolicyItem> {
+  const input = createSlaPolicySchema.parse(rawInput);
+  const { organizationId } = actor.principal;
+  const policy = {
+    id: generateId(ID_PREFIXES.slaPolicy),
     name: input.name,
-    priority,
-    firstResponseMinutes,
-    resolutionMinutes,
-    enabled,
-    createdAt: nowMs,
+    priority: input.priority ?? null,
+    firstResponseMinutes: input.firstResponseMinutes ?? null,
+    resolutionMinutes: input.resolutionMinutes ?? null,
+    enabled: input.enabled ?? true,
     updatedAt: nowMs,
   };
+
+  const businessHours = policy.enabled ? await loadOrgBusinessHours(d1, organizationId) : null;
+  if (businessHours !== null) {
+    assertTargetsReachable(businessHours, [policy]);
+  }
+
+  const row = insertColumns({
+    id: policy.id,
+    organization_id: organizationId,
+    name: policy.name,
+    priority: policy.priority,
+    first_response_minutes: policy.firstResponseMinutes,
+    resolution_minutes: policy.resolutionMinutes,
+    enabled: Number(policy.enabled),
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  const insert = d1
+    .prepare(`INSERT INTO sla_policies ${row.sql} RETURNING ${POLICY_COLUMNS}`)
+    .bind(...row.params);
+  return writePolicy(d1, actor, "sla.policy_created", policy, insert);
 }
 
 /**
@@ -406,110 +300,52 @@ export async function updateSlaPolicy(
   nowMs: number = Date.now(),
 ): Promise<SlaPolicyItem> {
   const input = updateSlaPolicySchema.parse(rawInput);
+  const { organizationId } = actor.principal;
 
-  const existing = await d1
-    .prepare(
-      `SELECT id, organization_id, name, priority, first_response_minutes,
-              resolution_minutes, enabled, created_at, updated_at
-       FROM sla_policies
-       WHERE organization_id = ? AND id = ?
-       LIMIT 1`,
-    )
-    .bind(actor.principal.organizationId, policyId)
-    .first<SlaPolicyDbRow>();
-
+  const [existing, businessHours] = await Promise.all([
+    d1
+      .prepare(`SELECT ${POLICY_COLUMNS} FROM sla_policies WHERE organization_id = ? AND id = ?`)
+      .bind(organizationId, policyId)
+      .first<SlaPolicyDbRow>(),
+    loadOrgBusinessHours(d1, organizationId),
+  ]);
   if (!existing) {
     throw new NotFoundError("SLA policy not found.");
   }
 
-  const nextName = input.name ?? existing.name;
-  const nextPriority: TicketPriority | null =
-    input.priority !== undefined
-      ? input.priority
-      : existing.priority !== null && VALID_PRIORITY_SET.has(existing.priority)
-        ? (existing.priority as TicketPriority)
-        : null;
-  const nextFirstResponseMinutes =
-    input.firstResponseMinutes !== undefined
-      ? input.firstResponseMinutes
-      : existing.first_response_minutes;
-  const nextResolutionMinutes =
-    input.resolutionMinutes !== undefined ? input.resolutionMinutes : existing.resolution_minutes;
-  const nextEnabled = input.enabled !== undefined ? input.enabled : existing.enabled === 1;
-
-  if (nextFirstResponseMinutes === null && nextResolutionMinutes === null) {
+  const given = Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  ) as Partial<SlaPolicyItem>;
+  const next: SlaPolicyItem = { ...mapPolicyRow(existing), ...given, updatedAt: nowMs };
+  if (next.firstResponseMinutes === null && next.resolutionMinutes === null) {
     throw new ValidationError(
       "At least one of firstResponseMinutes or resolutionMinutes must be set.",
     );
   }
-
-  try {
-    const res = await d1
-      .prepare(
-        `UPDATE sla_policies
-         SET name = ?,
-             priority = ?,
-             first_response_minutes = ?,
-             resolution_minutes = ?,
-             enabled = ?,
-             updated_at = ?
-         WHERE organization_id = ? AND id = ?`,
-      )
-      .bind(
-        nextName,
-        nextPriority,
-        nextFirstResponseMinutes,
-        nextResolutionMinutes,
-        nextEnabled ? 1 : 0,
-        nowMs,
-        actor.principal.organizationId,
-        policyId,
-      )
-      .run();
-
-    assertSingleRowChanged(res, () => new NotFoundError("SLA policy not found."));
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        nextPriority === null
-          ? "A default SLA policy already exists for this organization."
-          : `An SLA policy for priority "${nextPriority}" already exists for this organization.`,
-      );
-    }
-    throw err;
+  if (next.enabled && businessHours !== null) {
+    assertTargetsReachable(businessHours, [next]);
   }
 
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "sla.policy_updated",
-    entityType: "sla_policy",
-    entityId: policyId,
-    metadata: {
-      policyId,
-      priority: nextPriority,
-      firstResponseMinutes: nextFirstResponseMinutes,
-      resolutionMinutes: nextResolutionMinutes,
-      enabled: nextEnabled,
-    },
-    requestId: actor.requestId,
-    createdAt: nowMs,
+  const targetsGiven = [input.firstResponseMinutes, input.resolutionMinutes, input.enabled].some(
+    (value) => value !== undefined,
+  );
+  const set = assignColumns({
+    name: input.name,
+    priority: input.priority,
+    // Checked together above, so written together: another edit may have changed one meanwhile.
+    first_response_minutes: targetsGiven ? next.firstResponseMinutes : undefined,
+    resolution_minutes: targetsGiven ? next.resolutionMinutes : undefined,
+    enabled: targetsGiven ? Number(next.enabled) : undefined,
+    updated_at: nowMs,
   });
-
-  return {
-    id: existing.id,
-    organizationId: existing.organization_id,
-    name: nextName,
-    priority: nextPriority,
-    firstResponseMinutes: nextFirstResponseMinutes,
-    resolutionMinutes: nextResolutionMinutes,
-    enabled: nextEnabled,
-    createdAt: existing.created_at,
-    updatedAt: nowMs,
-  };
+  const update = d1
+    .prepare(
+      `UPDATE sla_policies SET ${set.sql}
+       WHERE organization_id = ? AND id = ?
+       RETURNING ${POLICY_COLUMNS}`,
+    )
+    .bind(...set.params, organizationId, policyId);
+  return writePolicy(d1, actor, "sla.policy_updated", next, update);
 }
 
 /**
@@ -522,65 +358,34 @@ export async function deleteSlaPolicy(
   policyId: string,
   nowMs: number = Date.now(),
 ): Promise<{ readonly ok: true; readonly deletedId: string }> {
-  const deleted = await d1
-    .prepare("DELETE FROM sla_policies WHERE organization_id = ? AND id = ? RETURNING id")
-    .bind(actor.principal.organizationId, policyId)
-    .first<{ id: string }>();
-
+  const [deleted] = await auditedWrite(
+    d1,
+    actor,
+    d1
+      .prepare("DELETE FROM sla_policies WHERE organization_id = ? AND id = ? RETURNING id")
+      .bind(actor.principal.organizationId, policyId),
+    {
+      eventType: "sla.policy_deleted",
+      entityType: "sla_policy",
+      entityId: policyId,
+      metadata: { policyId },
+      createdAt: nowMs,
+    },
+  );
   if (!deleted) {
     throw new NotFoundError("SLA policy not found.");
   }
-
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "sla.policy_deleted",
-    entityType: "sla_policy",
-    entityId: policyId,
-    metadata: { policyId },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  });
-
   return { ok: true, deletedId: policyId };
 }
 
-function parseSatisfactionSettingsRow(rawValue: string | undefined): SatisfactionSettings {
-  if (!rawValue) {
-    return { enabled: false };
-  }
-  try {
-    const parsed: unknown = JSON.parse(rawValue);
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { enabled: false };
-    }
-    const obj = parsed as Record<string, unknown>;
-    const enabled = obj.enabled === true;
-    const delayMinutes =
-      typeof obj.delayMinutes === "number" &&
-      Number.isSafeInteger(obj.delayMinutes) &&
-      obj.delayMinutes >= 0 &&
-      obj.delayMinutes <= MAX_SATISFACTION_DELAY_MINUTES
-        ? obj.delayMinutes
-        : undefined;
-    const rawQuestion =
-      typeof obj.question === "string" && obj.question.trim().length > 0
-        ? obj.question.trim()
-        : typeof obj.promptText === "string" && obj.promptText.trim().length > 0
-          ? obj.promptText.trim()
-          : undefined;
-
-    return {
-      enabled,
-      ...(delayMinutes !== undefined ? { delayMinutes } : {}),
-      ...(rawQuestion !== undefined ? { question: rawQuestion } : {}),
-    };
-  } catch {
-    return { enabled: false };
-  }
-}
+const storedSatisfactionSchema = z
+  .object({
+    enabled: z.boolean().catch(false),
+    delayMinutes: delayMinutesSchema.optional().catch(undefined),
+    question: questionSchema.optional().catch(undefined),
+    promptText: questionSchema.optional().catch(undefined),
+  })
+  .transform(({ promptText, question = promptText, ...rest }) => ({ ...rest, question }));
 
 /**
  * Reads organization CSAT satisfaction settings from `organization_settings` (`key = 'satisfaction'`).
@@ -590,13 +395,10 @@ export async function getSatisfactionSettings(
   organizationId: string,
 ): Promise<SatisfactionSettings> {
   const row = await d1
-    .prepare(
-      "SELECT value FROM organization_settings WHERE organization_id = ? AND key = ? LIMIT 1",
-    )
+    .prepare("SELECT value FROM organization_settings WHERE organization_id = ? AND key = ?")
     .bind(organizationId, SATISFACTION_SETTING_KEY)
     .first<{ value: string }>();
-
-  return parseSatisfactionSettingsRow(row?.value);
+  return parseStoredJson(row?.value, storedSatisfactionSchema) ?? { enabled: false };
 }
 
 /**
@@ -612,67 +414,21 @@ export async function updateSatisfactionSettings(
   const input = updateSatisfactionSettingsSchema.parse(rawInput);
   const current = await getSatisfactionSettings(d1, actor.principal.organizationId);
 
-  const nextEnabled = input.enabled ?? current.enabled;
-  const nextDelayMinutes =
-    input.delayMinutes === null
-      ? undefined
-      : input.delayMinutes !== undefined
-        ? input.delayMinutes
-        : current.delayMinutes;
+  // `null` clears a field; an omitted one keeps its stored value.
+  const givenQuestion = input.question === undefined ? input.promptText : input.question;
+  const enabled = input.enabled ?? current.enabled;
+  const delayMinutes =
+    input.delayMinutes === undefined ? current.delayMinutes : (input.delayMinutes ?? undefined);
+  const question = givenQuestion === undefined ? current.question : (givenQuestion ?? undefined);
 
-  const incomingQuestion = input.question !== undefined ? input.question : input.promptText;
-  const nextQuestion =
-    incomingQuestion === null
-      ? undefined
-      : incomingQuestion !== undefined
-        ? incomingQuestion
-        : current.question;
-
-  const storedPayload = {
-    enabled: nextEnabled,
-    ...(nextDelayMinutes !== undefined ? { delayMinutes: nextDelayMinutes } : {}),
-    ...(nextQuestion !== undefined ? { question: nextQuestion, promptText: nextQuestion } : {}),
-  };
-
-  const upsertStmt = d1
-    .prepare(
-      `INSERT INTO organization_settings (organization_id, key, value, updated_by_user_id, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(organization_id, key) DO UPDATE SET
-         value = excluded.value,
-         updated_by_user_id = excluded.updated_by_user_id,
-         updated_at = excluded.updated_at`,
-    )
-    .bind(
-      actor.principal.organizationId,
-      SATISFACTION_SETTING_KEY,
-      JSON.stringify(storedPayload),
-      actor.principal.userId,
-      nowMs,
-    );
-
-  const activityStmt = buildActivityLogStatement(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "satisfaction.settings_updated",
-    entityType: "organization_settings",
-    entityId: SATISFACTION_SETTING_KEY,
-    metadata: {
-      enabled: nextEnabled,
-      ...(nextDelayMinutes !== undefined ? { delayMinutes: nextDelayMinutes } : {}),
-      hasQuestion: nextQuestion !== undefined,
-    },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  }).statement;
-
-  await d1.batch([upsertStmt, activityStmt]);
-
-  return {
-    enabled: nextEnabled,
-    ...(nextDelayMinutes !== undefined ? { delayMinutes: nextDelayMinutes } : {}),
-    ...(nextQuestion !== undefined ? { question: nextQuestion } : {}),
-  };
+  await saveOrgSetting(
+    d1,
+    actor,
+    SATISFACTION_SETTING_KEY,
+    { enabled, delayMinutes, question, promptText: question },
+    "satisfaction.settings_updated",
+    { enabled, delayMinutes, hasQuestion: question !== undefined },
+    nowMs,
+  );
+  return { enabled, delayMinutes, question };
 }

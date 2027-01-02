@@ -11,14 +11,16 @@ export const DEFAULT_SEARCH_ENCRYPTION_MODE: SearchEncryptionMode = "blind_token
 export const MAX_SEARCH_INPUT_BYTES = 256 * 1024; // 256 KiB UTF-8 cap
 export const MIN_SEARCH_WORD_LENGTH = 2;
 export const MAX_SEARCH_WORD_LENGTH = 64;
+/** Per text, so that one long message cannot crowd out the others of its ticket. */
 export const MAX_SEARCH_UNIQUE_WORDS = 250;
+/** Per ticket: about 54 KB of blind tokens. */
+const MAX_SEARCH_DOCUMENT_WORDS = 2_000;
 export const MAX_SEARCH_QUERY_TERMS = 16;
 
 const SEARCH_TOKEN_TRUNCATED_BYTES = 16; // 128 bits -> exact 26 unpadded RFC 4648 base32 chars
 // Include Unicode combining marks (\p{M}) so Indic, Thai, and combining-diacritic words stay intact.
 const UNICODE_WORD_REGEX = /[\p{L}\p{M}\p{N}]+/gu;
 const HAS_LETTER_OR_NUMBER_REGEX = /[\p{L}\p{N}]/u;
-const UTF8_ENCODER = new TextEncoder();
 
 /**
  * Resolves `SEARCH_ENCRYPTION_MODE` fail-closed.
@@ -31,53 +33,13 @@ export function resolveSearchEncryptionMode(raw: string | undefined | null): Sea
   return DEFAULT_SEARCH_ENCRYPTION_MODE;
 }
 
-function truncateToUtf8Bytes(
-  text: string,
-  maxBytes: number,
-): { readonly text: string; readonly bytesUsed: number } {
-  if (maxBytes <= 0 || text.length === 0) {
-    return { text: "", bytesUsed: 0 };
-  }
+function truncateToUtf8Bytes(text: string, maxBytes: number): string {
   // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs: 2 units -> 4 bytes).
   if (text.length <= Math.floor(maxBytes / 3)) {
-    const encoded = UTF8_ENCODER.encode(text);
-    return { text, bytesUsed: encoded.byteLength };
+    return text;
   }
-  const scratch = new Uint8Array(maxBytes);
-  const { read, written } = UTF8_ENCODER.encodeInto(text, scratch);
-  return {
-    text: read < text.length ? text.slice(0, read) : text,
-    bytesUsed: written,
-  };
-}
-
-function collectSearchWordsInto(
-  text: string,
-  remainingBytes: number,
-  seen: Set<string>,
-  maxUniqueWords: number,
-): number {
-  if (remainingBytes <= 0 || seen.size >= maxUniqueWords || text.length === 0) {
-    return remainingBytes;
-  }
-  const { text: capped, bytesUsed } = truncateToUtf8Bytes(text, remainingBytes);
-  const normalized = capped.normalize("NFKC").toLowerCase();
-
-  for (const match of normalized.matchAll(UNICODE_WORD_REGEX)) {
-    const word = match[0];
-    if (
-      word.length >= MIN_SEARCH_WORD_LENGTH &&
-      word.length <= MAX_SEARCH_WORD_LENGTH &&
-      HAS_LETTER_OR_NUMBER_REGEX.test(word)
-    ) {
-      seen.add(word);
-      if (seen.size >= maxUniqueWords) {
-        break;
-      }
-    }
-  }
-
-  return Math.max(0, remainingBytes - bytesUsed);
+  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(maxBytes));
+  return text.slice(0, read);
 }
 
 /**
@@ -88,11 +50,22 @@ function collectSearchWordsInto(
  * - Deduplicates up to 250 unique words
  */
 export function extractSearchWords(text: string): string[] {
-  if (typeof text !== "string" || text.length === 0) {
-    return [];
-  }
   const seen = new Set<string>();
-  collectSearchWordsInto(text, MAX_SEARCH_INPUT_BYTES, seen, MAX_SEARCH_UNIQUE_WORDS);
+  const normalized = truncateToUtf8Bytes(text, MAX_SEARCH_INPUT_BYTES)
+    .normalize("NFKC")
+    .toLowerCase();
+  for (const [word] of normalized.matchAll(UNICODE_WORD_REGEX)) {
+    if (
+      word.length >= MIN_SEARCH_WORD_LENGTH &&
+      word.length <= MAX_SEARCH_WORD_LENGTH &&
+      HAS_LETTER_OR_NUMBER_REGEX.test(word)
+    ) {
+      seen.add(word);
+      if (seen.size >= MAX_SEARCH_UNIQUE_WORDS) {
+        break;
+      }
+    }
+  }
   return [...seen];
 }
 
@@ -103,17 +76,15 @@ function assertNonEmptyOrgId(organizationId: string): void {
 }
 
 /**
- * Computes a single 128-bit HMAC-SHA-256 search token encoded as 26-char unpadded lowercase RFC 4648 base32 (`[a-z2-7]{26}`).
+ * 128-bit HMAC-SHA-256 search token of a normalized word, encoded as 26-char unpadded lowercase
+ * RFC 4648 base32 (`[a-z2-7]{26}`). Bound to the organization so tenants never share a token.
  */
-export async function computeSearchToken(
-  keyring: Keyring,
+async function computeSearchToken(
+  key: CryptoKey,
   organizationId: string,
-  normalizedWord: string,
-  keyId: string = keyring.activeKeyId,
+  word: string,
 ): Promise<string> {
-  assertNonEmptyOrgId(organizationId);
-  const key = await keyring.getSearchTokenKey(keyId);
-  const payload = utf8Encode(JSON.stringify([organizationId, normalizedWord]));
+  const payload = utf8Encode(JSON.stringify([organizationId, word]));
   const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
   return encodeBase32(mac.subarray(0, SEARCH_TOKEN_TRUNCATED_BYTES));
 }
@@ -123,6 +94,8 @@ export async function computeSearchToken(
  * - `"blind_tokens"` (fail-closed default): space-joined 26-char base32 HMAC tokens (`[a-z2-7]{26}`)
  * - `"metadata_only"`: `""` (nothing from encrypted fields enters FTS5)
  * - `"plaintext_fts"`: space-joined normalized words (explicit opt-in only)
+ *
+ * When a document exceeds the overall word cap the last texts lose out, so pass the important ones first.
  */
 export async function indexSearchContent(
   keyring: Keyring,
@@ -137,37 +110,21 @@ export async function indexSearchContent(
     return "";
   }
 
-  const inputs = typeof texts === "string" ? [texts] : texts;
   const seen = new Set<string>();
-  let remainingBytes = MAX_SEARCH_INPUT_BYTES;
-
-  for (const text of inputs) {
-    if (typeof text !== "string" || text.length === 0) {
-      continue;
-    }
-    remainingBytes = collectSearchWordsInto(text, remainingBytes, seen, MAX_SEARCH_UNIQUE_WORDS);
-    if (remainingBytes <= 0 || seen.size >= MAX_SEARCH_UNIQUE_WORDS) {
+  for (const text of typeof texts === "string" ? [texts] : texts) {
+    extractSearchWords(text).forEach((word) => seen.add(word));
+    if (seen.size >= MAX_SEARCH_DOCUMENT_WORDS) {
       break;
     }
   }
-
-  if (seen.size === 0) {
-    return "";
-  }
-
-  const words = [...seen];
+  const words = [...seen].slice(0, MAX_SEARCH_DOCUMENT_WORDS);
   if (resolvedMode === "plaintext_fts") {
     return words.join(" ");
   }
-
   const key = await keyring.getSearchTokenKey(keyId);
-  const tokens: string[] = [];
-  for (const word of words) {
-    const payload = utf8Encode(JSON.stringify([organizationId, word]));
-    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
-    tokens.push(encodeBase32(mac.subarray(0, SEARCH_TOKEN_TRUNCATED_BYTES)));
-  }
-
+  const tokens = await Promise.all(
+    words.map((word) => computeSearchToken(key, organizationId, word)),
+  );
   return tokens.join(" ");
 }
 
@@ -176,7 +133,7 @@ export async function indexSearchContent(
  * - `"blind_tokens"` (fail-closed default): AND-s across query terms and OR-s across all `keyring.keyIds` per term
  *   (e.g. `(tok_k2 OR tok_k1) AND (tok2_k2 OR tok2_k1)`) for seamless search during key rotation
  * - `"metadata_only"`: returns `null` (caller skips FTS5)
- * - `"plaintext_fts"`: returns a safely escaped/quoted FTS5 token query
+ * - `"plaintext_fts"`: returns a safely quoted FTS5 prefix query (words hold no quotes to escape)
  */
 export async function buildFtsQuery(
   keyring: Keyring,
@@ -194,29 +151,20 @@ export async function buildFtsQuery(
   if (words.length === 0) {
     return null;
   }
-
   if (resolvedMode === "plaintext_fts") {
-    return words.map((word) => `"${word.replace(/"/g, '""')}"`).join(" AND ");
+    return words.map((word) => `"${word}"*`).join(" AND ");
   }
 
-  const orderedKeyIds = [keyring.activeKeyId, ...keyring.retiredKeyIds()];
-  const keys = await Promise.all(orderedKeyIds.map((id) => keyring.getSearchTokenKey(id)));
-
-  const termClauses: string[] = [];
-  for (const word of words) {
-    const payload = utf8Encode(JSON.stringify([organizationId, word]));
-    const tokenSet = new Set<string>();
-    for (const key of keys) {
-      const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
-      tokenSet.add(encodeBase32(mac.subarray(0, SEARCH_TOKEN_TRUNCATED_BYTES)));
-    }
-    const tokens = [...tokenSet];
-    if (tokens.length === 1) {
-      termClauses.push(tokens[0]!);
-    } else {
-      termClauses.push(`(${tokens.join(" OR ")})`);
-    }
-  }
-
-  return termClauses.join(" AND ");
+  const keys = await Promise.all(
+    [keyring.activeKeyId, ...keyring.retiredKeyIds()].map((id) => keyring.getSearchTokenKey(id)),
+  );
+  const terms = await Promise.all(
+    words.map(async (word) => {
+      const tokens = await Promise.all(
+        keys.map((key) => computeSearchToken(key, organizationId, word)),
+      );
+      return tokens.length === 1 ? tokens[0] : `(${[...new Set(tokens)].join(" OR ")})`;
+    }),
+  );
+  return terms.join(" AND ");
 }

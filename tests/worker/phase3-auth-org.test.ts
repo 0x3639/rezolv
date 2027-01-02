@@ -10,7 +10,7 @@ import {
   generateOneTimeToken,
   hashInviteOrResetToken,
   isApiKeyFormat,
-  verifyPassword,
+  verifyPasswordOrDecoy,
 } from "../../src/crypto";
 import { enableForeignKeys } from "../../src/db/client";
 import type { Env } from "../../src/env";
@@ -735,7 +735,7 @@ describe("Phase 3b — Auth & Organization Routes (Single Mode Bootstrap, RBAC, 
         .bind(signupBody.user.id)
         .first<{ password_hash: string }>();
       expect(
-        await verifyPassword(createKeyring(testEnv), NEW_PASSWORD, userRow!.password_hash),
+        await verifyPasswordOrDecoy(createKeyring(testEnv), NEW_PASSWORD, userRow!.password_hash),
       ).toBe(true);
     });
   });

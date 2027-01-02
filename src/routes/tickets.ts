@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import * as z from "zod";
-import { checkNativeRateLimit, requirePrincipal, requireScope, type AppEnv } from "../middleware";
+import { requirePrincipal, requireScope, type AppEnv } from "../middleware";
 import {
   addTicketMessage,
   addTicketTag,
@@ -17,7 +17,7 @@ import {
   TICKET_QUEUES,
   updateTicket,
   wakeTicket,
-  type TicketQueue,
+  type TicketMutationContext,
 } from "../repos";
 import { ValidationError } from "../shared/errors";
 import {
@@ -26,9 +26,8 @@ import {
   MESSAGE_KINDS,
   TICKET_PRIORITIES,
   TICKET_STATUSES,
-  type TicketPriority,
-  type TicketStatus,
 } from "../shared/types";
+import { parseJson, writeLimit } from "./helpers";
 
 const ticketQueueSchema = z.enum(TICKET_QUEUES);
 const ticketStatusSchema = z.enum(TICKET_STATUSES);
@@ -124,14 +123,37 @@ const addTagSchema = z
   })
   .strict();
 
-async function parseJson<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T> {
-  let raw: unknown;
-  try {
-    raw = await c.req.json();
-  } catch {
-    throw new ValidationError("Request body must be valid JSON.");
+/** Optional enum query parameter; an empty value means "not set". */
+function parseEnumQuery<T extends string>(
+  c: Context<AppEnv>,
+  name: string,
+  schema: z.ZodType<T>,
+): T | undefined {
+  return schema.optional().parse(c.req.query(name) || undefined);
+}
+
+function mutationContext(c: Context<AppEnv>): TicketMutationContext {
+  return {
+    selfHosts: c.get("selfHosts"),
+    waitUntil: c.get("waitUntil"),
+    env: c.env,
+    session: c.get("session"),
+    requestId: c.get("requestId"),
+  };
+}
+
+/** Version a wake request pins, from `?version=` or an optional JSON body. */
+async function parseWakeVersion(c: Context<AppEnv>): Promise<number | undefined> {
+  const rawVersion = c.req.query("version");
+  if (rawVersion) {
+    const version = Number(rawVersion);
+    if (!Number.isInteger(version) || version < 1) {
+      throw new ValidationError("version query parameter must be a positive integer.");
+    }
+    return version;
   }
-  return schema.parse(raw);
+  const hasBody = Number(c.req.header("content-length") ?? 0) > 0;
+  return hasBody ? (await parseJson(c, wakeTicketBodySchema)).version : undefined;
 }
 
 /**
@@ -140,32 +162,17 @@ async function parseJson<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T
  */
 export function createTicketsRoutes(authGuard: MiddlewareHandler<AppEnv>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+  const canRead = requireScope("tickets:read");
+  const canWrite = requireScope("tickets:write");
+  const limited = writeLimit();
 
   routes.use("*", authGuard);
 
-  routes.get("/", requireScope("tickets:read"), async (c) => {
-    const principal = requirePrincipal(c);
-    const rawQueue = c.req.query("queue");
-    const rawStatus = c.req.query("status");
-    const rawPriority = c.req.query("priority");
-
-    let queue: TicketQueue | undefined;
-    if (rawQueue !== undefined && rawQueue.length > 0) {
-      queue = ticketQueueSchema.parse(rawQueue);
-    }
-    let status: TicketStatus | undefined;
-    if (rawStatus !== undefined && rawStatus.length > 0) {
-      status = ticketStatusSchema.parse(rawStatus);
-    }
-    let priority: TicketPriority | undefined;
-    if (rawPriority !== undefined && rawPriority.length > 0) {
-      priority = ticketPrioritySchema.parse(rawPriority);
-    }
-
-    const result = await listTickets(c.env.DB, c.get("keyring"), principal, {
-      queue,
-      status,
-      priority,
+  routes.get("/", canRead, async (c) => {
+    const result = await listTickets(c.env.DB, c.get("keyring"), requirePrincipal(c), {
+      queue: parseEnumQuery(c, "queue", ticketQueueSchema),
+      status: parseEnumQuery(c, "status", ticketStatusSchema),
+      priority: parseEnumQuery(c, "priority", ticketPrioritySchema),
       inboxId: c.req.query("inboxId"),
       assignedUserId: c.req.query("assignedUserId"),
       assignedTeamId: c.req.query("assignedTeamId"),
@@ -178,204 +185,118 @@ export function createTicketsRoutes(authGuard: MiddlewareHandler<AppEnv>): Hono<
   });
 
   // Static routes MUST be registered before `/:id`!
-  routes.get("/counts", requireScope("tickets:read"), async (c) => {
-    const principal = requirePrincipal(c);
-    const counts = await getTicketCounts(c.env.DB, principal);
-    return c.json({ counts }, 200);
+  routes.get("/counts", canRead, async (c) => {
+    return c.json({ counts: await getTicketCounts(c.env.DB, requirePrincipal(c)) }, 200);
   });
 
-  routes.post("/bulk", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
+  routes.post("/bulk", canWrite, limited, async (c) => {
+    const result = await bulkUpdateTickets(
+      c.env.DB,
+      c.get("keyring"),
       c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
+      requirePrincipal(c),
+      await parseJson(c, bulkUpdateTicketsSchema),
+      mutationContext(c),
     );
-    const body = await parseJson(c, bulkUpdateTicketsSchema);
-    const result = await bulkUpdateTickets(c.env.DB, c.get("keyring"), c.env, principal, body, {
-      selfHosts: c.get("selfHosts"),
-      waitUntil: c.get("waitUntil"),
-      session: c.get("session"),
-      requestId: c.get("requestId"),
-    });
     return c.json(result, 200);
   });
 
-  routes.post("/", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
+  routes.post("/", canWrite, limited, async (c) => {
+    const result = await createTicket(
+      c.env.DB,
+      c.get("keyring"),
       c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
+      requirePrincipal(c),
+      await parseJson(c, createTicketSchema),
+      mutationContext(c),
     );
-    const body = await parseJson(c, createTicketSchema);
-    const result = await createTicket(c.env.DB, c.get("keyring"), c.env, principal, body, {
-      selfHosts: c.get("selfHosts"),
-      waitUntil: c.get("waitUntil"),
-      session: c.get("session"),
-      requestId: c.get("requestId"),
-    });
     return c.json(result, 201);
   });
 
-  routes.get("/:id", requireScope("tickets:read"), async (c) => {
-    const principal = requirePrincipal(c);
-    const detail = await getTicketDetail(c.env.DB, c.get("keyring"), principal, c.req.param("id"));
+  routes.get("/:id", canRead, async (c) => {
+    const detail = await getTicketDetail(
+      c.env.DB,
+      c.get("keyring"),
+      requirePrincipal(c),
+      c.req.param("id"),
+      { before: c.req.query("before") },
+    );
     return c.json(detail, 200);
   });
 
-  routes.patch("/:id", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
-    );
-    const body = await parseJson(c, updateTicketSchema);
+  routes.patch("/:id", canWrite, limited, async (c) => {
     const ticket = await updateTicket(
       c.env.DB,
       c.get("keyring"),
       c.env,
-      principal,
+      requirePrincipal(c),
       c.req.param("id"),
-      body,
-      {
-        selfHosts: c.get("selfHosts"),
-        waitUntil: c.get("waitUntil"),
-        session: c.get("session"),
-        requestId: c.get("requestId"),
-      },
+      await parseJson(c, updateTicketSchema),
+      mutationContext(c),
     );
     return c.json({ ticket }, 200);
   });
 
-  routes.post("/:id/snooze", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
-    );
-    const body = await parseJson(c, snoozeTicketSchema);
+  routes.post("/:id/snooze", canWrite, limited, async (c) => {
     const ticket = await snoozeTicket(
       c.env.DB,
       c.get("keyring"),
-      principal,
+      requirePrincipal(c),
       c.req.param("id"),
-      body,
-      {
-        selfHosts: c.get("selfHosts"),
-        waitUntil: c.get("waitUntil"),
-        session: c.get("session"),
-        requestId: c.get("requestId"),
-      },
+      await parseJson(c, snoozeTicketSchema),
+      mutationContext(c),
     );
     return c.json({ ticket }, 200);
   });
 
-  routes.delete("/:id/snooze", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
-    );
-
-    let version: number | undefined;
-    const rawVersionQuery = c.req.query("version");
-    if (rawVersionQuery !== undefined && rawVersionQuery.length > 0) {
-      const parsed = Number(rawVersionQuery);
-      if (!Number.isInteger(parsed) || parsed < 1) {
-        throw new ValidationError("version query parameter must be a positive integer.");
-      }
-      version = parsed;
-    } else {
-      const contentLength = c.req.header("content-length");
-      if (contentLength && Number(contentLength) > 0) {
-        const parsedBody = await parseJson(c, wakeTicketBodySchema);
-        version = parsedBody.version;
-      }
-    }
-
+  routes.delete("/:id/snooze", canWrite, limited, async (c) => {
     const result = await wakeTicket(
       c.env.DB,
       c.get("keyring"),
-      principal,
+      requirePrincipal(c),
       c.req.param("id"),
-      { version },
-      {
-        selfHosts: c.get("selfHosts"),
-        waitUntil: c.get("waitUntil"),
-        session: c.get("session"),
-        requestId: c.get("requestId"),
-      },
+      { version: await parseWakeVersion(c) },
+      mutationContext(c),
     );
     return c.json(result, 200);
   });
 
-  routes.post("/:id/messages", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
-    );
-    const body = await parseJson(c, addMessageSchema);
+  routes.post("/:id/messages", canWrite, limited, async (c) => {
     const result = await addTicketMessage(
       c.env.DB,
       c.get("keyring"),
       c.env,
-      principal,
+      requirePrincipal(c),
       c.req.param("id"),
-      body,
-      {
-        selfHosts: c.get("selfHosts"),
-        waitUntil: c.get("waitUntil"),
-        session: c.get("session"),
-        requestId: c.get("requestId"),
-      },
+      await parseJson(c, addMessageSchema),
+      mutationContext(c),
     );
     return c.json(result, result.duplicate ? 200 : 201);
   });
 
-  routes.post("/:id/tags", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
-    );
-    const body = await parseJson(c, addTagSchema);
+  routes.post("/:id/tags", canWrite, limited, async (c) => {
     const ticketId = c.req.param("id");
-    const tag = await addTicketTag(c.env.DB, c.get("keyring"), c.env, principal, ticketId, body, {
-      selfHosts: c.get("selfHosts"),
-      waitUntil: c.get("waitUntil"),
-      session: c.get("session"),
-      requestId: c.get("requestId"),
-    });
+    const tag = await addTicketTag(
+      c.env.DB,
+      c.get("keyring"),
+      c.env,
+      requirePrincipal(c),
+      ticketId,
+      await parseJson(c, addTagSchema),
+      mutationContext(c),
+    );
     return c.json({ ticketId, tag }, 200);
   });
 
-  routes.delete("/:id/tags/:tagId", requireScope("tickets:write"), async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `write:${principal.organizationId}:${principal.userId}`,
-    );
+  routes.delete("/:id/tags/:tagId", canWrite, limited, async (c) => {
     const result = await removeTicketTag(
       c.env.DB,
       c.get("keyring"),
       c.env,
-      principal,
+      requirePrincipal(c),
       c.req.param("id"),
       c.req.param("tagId"),
-      {
-        selfHosts: c.get("selfHosts"),
-        waitUntil: c.get("waitUntil"),
-        session: c.get("session"),
-        requestId: c.get("requestId"),
-      },
+      mutationContext(c),
     );
     return c.json({ ok: true, ...result }, 200);
   });

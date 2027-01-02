@@ -3,7 +3,6 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import {
-  addExternalLinkAttrs,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_PLAIN_TEXT_MAX_INPUT_BYTES,
   DEFAULT_PLAIN_TEXT_MAX_OUTPUT_CHARS,
@@ -70,13 +69,6 @@ describe("Tier 2 HTML Sanitizer & Plain-Text Extractor — ReDoS Resistance & O(
         plain = extractPlainText(input);
       }, 3);
       expect(extMs, `extractPlainText(${name}) took ${extMs.toFixed(2)} ms`).toBeLessThan(150);
-
-      const linkMs = measureMedianMs(() => {
-        addExternalLinkAttrs(sanitized);
-      }, 3);
-      expect(linkMs, `addExternalLinkAttrs(${name}) took ${linkMs.toFixed(2)} ms`).toBeLessThan(
-        150,
-      );
 
       expect(typeof sanitized).toBe("string");
       expect(typeof plain).toBe("string");

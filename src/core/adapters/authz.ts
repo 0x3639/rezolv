@@ -6,7 +6,6 @@ import type { ApiScope, InboxLattice, Principal } from "../../shared/types";
 import authzKernel from "../generated/authz.mjs";
 import type {
   AuthHeaderCheck,
-  AuthSessionEvent,
   AuthSessionState,
   AuthTokenClaimOutcome,
   AuthTokenState,
@@ -100,14 +99,6 @@ export type SessionState =
     }
   | { readonly state: "invalidated"; readonly gen: number };
 
-export const SESSION_EVENTS = [
-  "password_reset",
-  "member_disabled",
-  "user_disabled",
-  "logout",
-] as const;
-export type SessionEvent = (typeof SESSION_EVENTS)[number];
-
 const authzRoleSchema = z.enum(AUTHZ_ROLES);
 const authzOpSchema = z.enum(AUTHZ_OPS);
 
@@ -184,8 +175,6 @@ const sessionStateSchema: z.ZodType<SessionState> = z.discriminatedUnion("state"
     .strict(),
   z.object({ state: z.literal("invalidated"), gen: u32Schema }).strict(),
 ]);
-
-const sessionEventSchema = z.enum(SESSION_EVENTS);
 
 function toBendRole(role: AuthzRole): BendAuthzRole {
   switch (role) {
@@ -299,31 +288,6 @@ function toBendSessionState(st: SessionState): AuthSessionState {
     };
   }
   return { $: "SessionInvalidated", gen: st.gen };
-}
-
-function fromBendSessionState(st: AuthSessionState): SessionState {
-  if (st.$ === "SessionActive") {
-    return {
-      state: "active",
-      gen: st.gen,
-      userDisabled: st.user_disabled,
-      memberDisabled: st.member_disabled,
-    };
-  }
-  return { state: "invalidated", gen: st.gen };
-}
-
-function toBendSessionEvent(ev: SessionEvent): AuthSessionEvent {
-  switch (ev) {
-    case "password_reset":
-      return { $: "EvPasswordReset" };
-    case "member_disabled":
-      return { $: "EvMemberDisabled" };
-    case "user_disabled":
-      return { $: "EvUserDisabled" };
-    case "logout":
-      return { $: "EvLogout" };
-  }
 }
 
 function fromBendDualAuth(check: AuthHeaderCheck): DualAuthResult {
@@ -483,14 +447,6 @@ export function claimSingleUseToken(
   const validNow = parseStrict(u32Schema, nowSeconds, "authz.nowSeconds");
   return fromBendTokenClaimOutcome(
     authzKernel.claim_single_use_token(toBendTokenState(validState), validNow),
-  );
-}
-
-export function stepSession(state: SessionState, event: SessionEvent): SessionState {
-  const validState = parseStrict(sessionStateSchema, state, "authz.sessionState");
-  const validEvent = parseStrict(sessionEventSchema, event, "authz.sessionEvent");
-  return fromBendSessionState(
-    authzKernel.step_session(toBendSessionState(validState), toBendSessionEvent(validEvent)),
   );
 }
 

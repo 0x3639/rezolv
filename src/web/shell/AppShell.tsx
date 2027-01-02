@@ -1,35 +1,46 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useEffect, useState, type ReactElement } from "react";
+import { Suspense, useEffect, useState, type ReactElement } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
 import { useChords } from "../hooks/useChords";
-import { cn } from "../lib";
-import { CommandPalette } from "./CommandPalette";
+import { useIdlePreload } from "../hooks/useIdlePreload";
+import { cn } from "../lib/cn";
+import { lazyNamed } from "../lib/lazyNamed";
+import { useToast } from "../providers/ToastProvider";
 import { MobileNav } from "./MobileNav";
 import { NavRail } from "./NavRail";
+import { ariaCurrentPage } from "./navigation";
 import { SetupBanner } from "./SetupBanner";
 
-export function AppShell(): ReactElement {
-  const location = useLocation();
-  const navigate = useNavigate();
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+const loadCommandPalette = () => import("./CommandPalette");
+const CommandPalette = lazyNamed(loadCommandPalette, "CommandPalette");
 
-  const isInboxRoute = location.pathname === "/inbox" || location.pathname.startsWith("/inbox/");
+export function AppShell(): ReactElement {
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const toast = useToast();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // null until first opened: the palette is neither loaded nor mounted before that.
+  const [paletteOpen, setPaletteOpen] = useState<boolean | null>(null);
+
+  useIdlePreload(loadCommandPalette);
+
+  // Loaded before it is mounted: a download that fails while mounting would take down the shell.
+  const openPalette = () =>
+    void loadCommandPalette().then(
+      () => setPaletteOpen(true),
+      () => toast.error("Could not load the command palette. Please try again."),
+    );
 
   useChords({
     enabled: !mobileMenuOpen,
-    onNavigate: (path) => {
-      navigate(path);
-    },
-    onOpenCommandPalette: () => {
-      setCommandPaletteOpen(true);
-    },
+    onNavigate: (path) => void navigate(path),
+    onOpenCommandPalette: openPalette,
   });
 
   useEffect(() => {
-    if (!mobileMenuOpen || typeof window === "undefined") {
+    if (!mobileMenuOpen) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -38,9 +49,7 @@ export function AppShell(): ReactElement {
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
+    return () => window.removeEventListener("keydown", handleKeyDown);
   }, [mobileMenuOpen]);
 
   return (
@@ -55,14 +64,16 @@ export function AppShell(): ReactElement {
       ) : null}
 
       <NavRail
-        id="app-nav-rail"
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenCommandPalette={openPalette}
       />
 
       <main
-        className={cn("rail-page workspace", isInboxRoute && "workspace--locked")}
+        className={cn(
+          "rail-page workspace",
+          ariaCurrentPage(pathname, "/inbox") && "workspace--locked",
+        )}
         inert={mobileMenuOpen || undefined}
       >
         <div className="workspace-banner-slot">
@@ -75,7 +86,11 @@ export function AppShell(): ReactElement {
 
       <MobileNav mobileMenuOpen={mobileMenuOpen} onOpenMenu={() => setMobileMenuOpen(true)} />
 
-      <CommandPalette open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen} />
+      {paletteOpen !== null ? (
+        <Suspense fallback={null}>
+          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

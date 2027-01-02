@@ -59,13 +59,6 @@ export const u16Schema = z
 
 export const nonEmptyStringSchema = z.string().min(1);
 
-export function boundedArraySchema<T extends z.ZodTypeAny>(
-  itemSchema: T,
-  maxLength: number,
-): z.ZodArray<T> {
-  return z.array(itemSchema).max(maxLength);
-}
-
 export function parseStrict<T>(schema: z.ZodType<T>, input: unknown, context: string): T {
   const result = schema.safeParse(input);
   if (!result.success) {
@@ -77,13 +70,6 @@ export function parseStrict<T>(schema: z.ZodType<T>, input: unknown, context: st
     throw new AdapterValidationError(`Invalid ${context} input.`, { context, issues });
   }
   return result.data;
-}
-
-export function assertU32(value: number, label = "value"): number {
-  if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
-    throw new AdapterValidationError(`${label} must be an integer in 0..${U32_MAX}.`, { label });
-  }
-  return value;
 }
 
 export function assertNat(value: number, label = "value"): number {

@@ -1,274 +1,163 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Search, UserPlus, Users } from "lucide-react";
-import { useEffect, useMemo, useState, type FormEvent, type ReactElement } from "react";
-import { Avatar, Button, EmptyState, ErrorState, SkeletonLines } from "../components/ui";
-import { api, ApiError, formatRelativeTime } from "../lib";
-import { useAuth, useToast } from "../providers";
-import type { CustomerRecord, PaginatedResponse } from "../types/api";
-import { CustomerDetailSheet } from "./CustomerDetailSheet";
+import { UserPlus, Users } from "lucide-react";
+import { useState, type FormEvent, type ReactElement } from "react";
+import {
+  Avatar,
+  Button,
+  DataTable,
+  EmptyState,
+  Field,
+  LoadMore,
+  Page,
+  QueryView,
+  SearchInput,
+  TextField,
+} from "../components/ui";
+import { useAppMutation } from "../hooks/useAppMutation";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { usePagedList } from "../hooks/usePagedList";
+import { useWorkspace } from "../hooks/useWorkspace";
+import { api, formatRelativeTime } from "../lib";
+import { useToast } from "../providers/ToastProvider";
+import type { CustomerRecord } from "../types/api";
+import { CustomerDetailSheet, getIdentityOwnerId } from "./CustomerDetailSheet";
 
-export function CustomersPage(): ReactElement {
-  const { session } = useAuth();
-  const orgId = session?.organization.id ?? "workspace";
-  const queryClient = useQueryClient();
+const EMPTY_FORM = { name: "", email: "", company: "" };
+
+function CreateCustomerForm({
+  onOpenCustomer,
+}: {
+  readonly onOpenCustomer: (customerId: string) => void;
+}): ReactElement {
   const toast = useToast();
+  const [form, setForm] = useState(EMPTY_FORM);
 
-  // Inline Create Customer bar state
-  const [createName, setCreateName] = useState("");
-  const [createEmail, setCreateEmail] = useState("");
-  const [createCompany, setCreateCompany] = useState("");
-
-  // Single debounced (250ms) search driving useInfiniteQuery
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-
-  // Selected customer for Radix Sheet
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput.trim());
-    }, 250);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [searchInput]);
-
-  const customersQuery = useInfiniteQuery({
-    queryKey: ["customers-list", orgId, debouncedQuery],
-    initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam, signal }) => {
-      const params = new URLSearchParams();
-      if (debouncedQuery.length > 0) {
-        params.set("search", debouncedQuery);
-      }
-      if (pageParam) {
-        params.set("cursor", pageParam);
-      }
-      const qs = params.toString();
-      return api<PaginatedResponse<CustomerRecord>>(`/api/customers${qs ? `?${qs}` : ""}`, {
-        signal,
-      });
-    },
-    getNextPageParam: (lastPage) =>
-      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
-  });
-
-  const customers = useMemo(() => {
-    const seen = new Set<string>();
-    const merged: CustomerRecord[] = [];
-    for (const page of customersQuery.data?.pages ?? []) {
-      for (const item of page.items) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          merged.push(item);
-        }
-      }
-    }
-    return merged;
-  }, [customersQuery.data]);
-
-  const createCustomerMutation = useMutation({
+  const create = useAppMutation({
     mutationFn: () =>
       api<{ customer: CustomerRecord }>("/api/customers", {
         method: "POST",
         body: {
-          name: createName.trim(),
-          email: createEmail.trim(),
-          company: createCompany.trim() || null,
+          name: form.name.trim(),
+          email: form.email.trim(),
+          company: form.company.trim() || null,
         },
       }),
-    onSuccess: async (res) => {
-      setCreateName("");
-      setCreateEmail("");
-      setCreateCompany("");
-      toast.success(`Created customer ${res.customer.name}.`);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["customers-list"] }),
-        queryClient.invalidateQueries({ queryKey: ["customers"] }),
-      ]);
-      setSelectedCustomerId(res.customer.id);
+    onSuccess: ({ customer }) => {
+      setForm(EMPTY_FORM);
+      onOpenCustomer(customer.id);
     },
-    onError: (err: unknown) => {
-      if (
-        err instanceof ApiError &&
-        err.status === 409 &&
-        err.code === "identity_in_use" &&
-        typeof err.details?.ownerCustomerId === "string"
-      ) {
-        toast.error("A customer with that email already exists. Opening their profile.");
-        setSelectedCustomerId(err.details.ownerCustomerId);
-        return;
+    onError: (error) => {
+      const ownerId = getIdentityOwnerId(error);
+      if (!ownerId) {
+        return false;
       }
-      toast.error(err instanceof Error ? err.message : "Failed to create customer.");
+      toast.error("A customer with that email already exists. Opening their profile.");
+      onOpenCustomer(ownerId);
+      return true;
     },
+    invalidate: [["customers-list"], ["customers"]],
+    success: ({ customer }) => `Created customer ${customer.name}.`,
+    errorFallback: "Failed to create customer.",
   });
 
-  const handleCreateSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const field = (name: keyof typeof EMPTY_FORM) => ({
+    id: `new-customer-${name}`,
+    value: form[name],
+    onChange: (value: string) => setForm((prev) => ({ ...prev, [name]: value })),
+  });
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!createName.trim() || !createEmail.trim() || createCustomerMutation.isPending) {
-      return;
+    if (form.name.trim() && form.email.trim() && !create.isPending) {
+      create.mutate();
     }
-    createCustomerMutation.mutate();
   };
 
   return (
-    <div className="standard-page">
-      <header className="page-header">
-        <div className="page-header-copy">
-          <h1 className="page-title">Customers</h1>
-          <p className="page-subtitle">
-            Manage customer profiles, email identities, ticket history, and privacy requests.
-          </p>
-        </div>
-      </header>
-
-      {/* Inline Create Customer bar */}
-      <form
-        onSubmit={handleCreateSubmit}
-        className="card card--surface"
-        aria-label="Create customer"
-      >
-        <div className="form-grid" style={{ alignItems: "end" }}>
-          <div className="field">
-            <label className="field-label" htmlFor="new-customer-name">
-              Name
-            </label>
-            <input
-              id="new-customer-name"
-              className="input"
-              placeholder="Jane Doe"
-              value={createName}
-              onChange={(e) => setCreateName(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="new-customer-email">
-              Email
-            </label>
-            <input
-              id="new-customer-email"
-              type="email"
-              className="input"
-              placeholder="jane@example.com"
-              value={createEmail}
-              onChange={(e) => setCreateEmail(e.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="new-customer-company">
-              Company
-            </label>
-            <input
-              id="new-customer-company"
-              className="input"
-              placeholder="Optional"
-              value={createCompany}
-              onChange={(e) => setCreateCompany(e.target.value)}
-            />
-          </div>
-          <div>
-            <Button
-              type="submit"
-              variant="primary"
-              fullWidth
-              loading={createCustomerMutation.isPending}
-            >
-              <UserPlus size={15} aria-hidden="true" />
-              Add customer
-            </Button>
-          </div>
-        </div>
-      </form>
-
-      {/* Search bar */}
-      <div className="field" style={{ maxWidth: "430px" }}>
-        <label className="field-label" htmlFor="customers-search-input">
-          Search customers
-        </label>
-        <div style={{ position: "relative" }}>
-          <Search
-            size={15}
-            aria-hidden="true"
-            style={{
-              position: "absolute",
-              left: "12px",
-              top: "50%",
-              transform: "translateY(-50%)",
-              color: "var(--fg-muted)",
-              pointerEvents: "none",
-            }}
-          />
-          <input
-            id="customers-search-input"
-            type="search"
-            className="input"
-            style={{ paddingLeft: "36px" }}
-            placeholder="Search by name or email…"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-          />
+    <form onSubmit={handleSubmit} className="card card--surface" aria-label="Create customer">
+      <div className="form-grid" style={{ alignItems: "end" }}>
+        <TextField label="Name" placeholder="Jane Doe" required {...field("name")} />
+        <TextField
+          label="Email"
+          type="email"
+          placeholder="jane@example.com"
+          required
+          {...field("email")}
+        />
+        <TextField label="Company" placeholder="Optional" {...field("company")} />
+        <div>
+          <Button type="submit" variant="primary" fullWidth loading={create.isPending}>
+            <UserPlus size={15} aria-hidden="true" />
+            Add customer
+          </Button>
         </div>
       </div>
+    </form>
+  );
+}
 
-      {/* Directory list */}
-      {customersQuery.isPending ? (
-        <div className="card" aria-busy="true" aria-label="Loading customers">
-          <SkeletonLines lines={6} />
-        </div>
-      ) : customersQuery.isError ? (
-        <ErrorState
-          title="Could not load customers"
-          error={customersQuery.error}
-          onRetry={() => {
-            void customersQuery.refetch();
-          }}
+export function CustomersPage(): ReactElement {
+  const { orgId } = useWorkspace();
+  const [searchInput, setSearchInput] = useState("");
+  const search = useDebouncedValue(searchInput.trim());
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+
+  const list = usePagedList<CustomerRecord>({
+    queryKey: ["customers-list", orgId],
+    path: "/api/customers",
+    params: { search },
+  });
+
+  return (
+    <Page
+      title="Customers"
+      subtitle="Manage customer profiles, email identities, ticket history, and privacy requests."
+    >
+      <CreateCustomerForm onOpenCustomer={setSelectedCustomerId} />
+
+      <Field
+        id="customers-search-input"
+        label="Search customers"
+        fieldStyle={{ maxWidth: "430px" }}
+      >
+        <SearchInput
+          id="customers-search-input"
+          placeholder="Search by name or email…"
+          value={searchInput}
+          onChange={setSearchInput}
         />
-      ) : customers.length === 0 ? (
-        <EmptyState
-          icon={<Users size={24} />}
-          title={debouncedQuery ? "No matching customers" : "No customers yet"}
-          description={
-            debouncedQuery
-              ? `No customers matched "${debouncedQuery}".`
-              : "Add a customer above or wait for inbound support emails to create records."
-          }
-        />
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Customer</th>
-                  <th scope="col">Email</th>
-                  <th scope="col">Company</th>
-                  <th scope="col">Last contacted</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
+      </Field>
+
+      <QueryView
+        query={list}
+        errorTitle="Could not load customers"
+        loadingLabel="Loading customers"
+      >
+        {(customers) =>
+          customers.length === 0 ? (
+            <EmptyState
+              icon={<Users size={24} />}
+              title={search ? "No matching customers" : "No customers yet"}
+              description={
+                search
+                  ? `No customers matched "${search}".`
+                  : "Add a customer above or wait for inbound support emails to create records."
+              }
+            />
+          ) : (
+            <div className="stack">
+              <DataTable columns={["Customer", "Email", "Company", "Last contacted", "Actions"]}>
                 {customers.map((customer) => (
                   <tr key={customer.id}>
                     <td>
-                      <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                      <div className="row" style={{ flexWrap: "nowrap", gap: "10px" }}>
                         <Avatar name={customer.name} variant="customer" size="sm" />
                         <button
                           type="button"
+                          className="strong"
                           onClick={() => setSelectedCustomerId(customer.id)}
-                          style={{
-                            fontWeight: 700,
-                            color: "var(--link-fg)",
-                            textAlign: "left",
-                            background: "transparent",
-                            border: 0,
-                            padding: 0,
-                          }}
+                          style={{ color: "var(--link-fg)", textAlign: "left" }}
                         >
                           {customer.name}
                         </button>
@@ -276,9 +165,7 @@ export function CustomersPage(): ReactElement {
                     </td>
                     <td>{customer.email}</td>
                     <td>{customer.company ?? "—"}</td>
-                    <td
-                      style={{ fontVariantNumeric: "tabular-nums", color: "var(--fg-secondary)" }}
-                    >
+                    <td className="tabular-nums" style={{ color: "var(--fg-secondary)" }}>
                       {customer.lastContactedAt
                         ? formatRelativeTime(customer.lastContactedAt)
                         : "—"}
@@ -294,42 +181,24 @@ export function CustomersPage(): ReactElement {
                     </td>
                   </tr>
                 ))}
-              </tbody>
-            </table>
-          </div>
-
-          {customersQuery.hasNextPage ? (
-            <div style={{ display: "flex", justifyContent: "center" }}>
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={customersQuery.isFetchingNextPage}
-                onClick={() => {
-                  void customersQuery.fetchNextPage();
-                }}
-              >
-                Load more
-              </Button>
+              </DataTable>
+              <LoadMore list={list} />
             </div>
-          ) : null}
-        </div>
-      )}
+          )
+        }
+      </QueryView>
 
       {selectedCustomerId !== null ? (
         <CustomerDetailSheet
           key={selectedCustomerId}
           customerId={selectedCustomerId}
           open
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) {
-              setSelectedCustomerId(null);
-            }
+          onOpenChange={(open) => {
+            if (!open) setSelectedCustomerId(null);
           }}
-          onSelectCustomer={(nextId) => setSelectedCustomerId(nextId)}
+          onSelectCustomer={setSelectedCustomerId}
         />
       ) : null}
-    </div>
+    </Page>
   );
 }
-
-export default CustomersPage;

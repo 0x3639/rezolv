@@ -74,67 +74,30 @@ export const securityHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, ne
   c.res = res;
 };
 
-export interface SameOriginCheckResult {
-  readonly ok: boolean;
-  readonly reason?: string;
-}
-
 /**
- * Pure check for strict scheme + hostname + port `Origin` verification (Spec 02 §2.4.3).
+ * Strict scheme + hostname + port `Origin` verification (Spec 02 §2.4.3).
  * Loopback dev-proxy cross-port matching is permitted ONLY when `APP_ENV === "development"`
  * and both the `Origin` and request URL are loopback hosts.
  */
-export function verifySameOrigin(
-  request: Request,
-  env: Pick<Env, "APP_URL" | "APP_ENV">,
-): SameOriginCheckResult {
-  const rawOrigin = request.headers.get("origin");
-  if (!rawOrigin || rawOrigin.trim().length === 0) {
-    return { ok: false, reason: "missing_origin" };
-  }
-
-  let parsedOrigin: URL;
-  try {
-    parsedOrigin = new URL(rawOrigin);
-  } catch {
-    return { ok: false, reason: "malformed_origin" };
-  }
-
-  if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
-    return { ok: false, reason: "disallowed_origin_scheme" };
-  }
-
-  let requestUrl: URL;
-  try {
-    requestUrl = new URL(request.url);
-  } catch {
-    return { ok: false, reason: "malformed_request_url" };
+function isSameOrigin(request: Request, env: Pick<Env, "APP_URL" | "APP_ENV">): boolean {
+  const origin = URL.parse(request.headers.get("origin") ?? "");
+  const requestUrl = new URL(request.url);
+  if (!origin || (origin.protocol !== "https:" && origin.protocol !== "http:")) {
+    return false;
   }
 
   // Loopback dev proxy matching (e.g. Vite :5173 -> Wrangler :8787) ONLY in development.
   if (
     env.APP_ENV === "development" &&
-    isLoopbackHostname(parsedOrigin.hostname) &&
+    isLoopbackHostname(origin.hostname) &&
     isLoopbackHostname(requestUrl.hostname)
   ) {
-    return { ok: true };
+    return true;
   }
 
-  let expectedOrigin = requestUrl.origin;
-  if (env.APP_URL && env.APP_URL.trim().length > 0) {
-    try {
-      const appOrigin = new URL(env.APP_URL).origin;
-      expectedOrigin = appOrigin;
-    } catch {
-      return { ok: false, reason: "invalid_app_url" };
-    }
-  }
-
-  if (parsedOrigin.origin !== expectedOrigin || parsedOrigin.origin !== requestUrl.origin) {
-    return { ok: false, reason: "origin_mismatch" };
-  }
-
-  return { ok: true };
+  const appUrl = env.APP_URL?.trim();
+  const expectedOrigin = appUrl ? URL.parse(appUrl)?.origin : requestUrl.origin;
+  return origin.origin === expectedOrigin && origin.origin === requestUrl.origin;
 }
 
 /**
@@ -142,8 +105,7 @@ export function verifySameOrigin(
  * Fails closed with `403 invalid_origin` on missing, malformed, or mismatched `Origin`.
  */
 export function assertSameOrigin(request: Request, env: Pick<Env, "APP_URL" | "APP_ENV">): void {
-  const result = verifySameOrigin(request, env);
-  if (!result.ok) {
+  if (!isSameOrigin(request, env)) {
     throw new ForbiddenError("Origin verification failed.", ERROR_CODES.INVALID_ORIGIN);
   }
 }

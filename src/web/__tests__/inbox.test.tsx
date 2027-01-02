@@ -290,8 +290,8 @@ describe("useDraft", () => {
     });
 
     const { result, rerender } = renderHook(
-      ({ ticketId }: { ticketId: string | null }) => useDraft({ ticketId, debounceMs: 700 }),
-      { initialProps: { ticketId: "tkt_1" as string | null } },
+      ({ ticketId }: { ticketId: string }) => useDraft({ ticketId }),
+      { initialProps: { ticketId: "tkt_1" } },
     );
 
     // Let initial GET finish
@@ -384,7 +384,7 @@ describe("useDraft", () => {
       return jsonResponse({ ok: true });
     });
 
-    const { result } = renderHook(() => useDraft({ ticketId: "tkt_1", debounceMs: 700 }));
+    const { result } = renderHook(() => useDraft({ ticketId: "tkt_1" }));
 
     await act(async () => {
       await Promise.resolve();
@@ -401,10 +401,9 @@ describe("useDraft", () => {
 
     expect(sentRevisions).toEqual([0, 4]);
     expect(result.current.status).toBe("saved");
-    expect(result.current.revision).toBe(5);
   });
 
-  it("guards clear(targetTicketId) so clearing an old ticket never wipes a newly selected ticket", async () => {
+  it("keeps clear() bound to its own ticket so a late clear never wipes a newly selected ticket", async () => {
     const deletedUrls: string[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -431,7 +430,7 @@ describe("useDraft", () => {
     });
 
     const { result, rerender } = renderHook(
-      ({ ticketId }: { ticketId: string }) => useDraft({ ticketId, debounceMs: 700 }),
+      ({ ticketId }: { ticketId: string }) => useDraft({ ticketId }),
       { initialProps: { ticketId: "tkt_1" } },
     );
 
@@ -439,6 +438,7 @@ describe("useDraft", () => {
       await Promise.resolve();
     });
 
+    const clearFirstTicket = result.current.clear;
     rerender({ ticketId: "tkt_2" });
     await act(async () => {
       await Promise.resolve();
@@ -450,7 +450,7 @@ describe("useDraft", () => {
 
     // Clear tkt_1 AFTER switching to tkt_2
     await act(async () => {
-      await result.current.clear("tkt_1");
+      await clearFirstTicket("Draft for ticket 1");
     });
 
     expect(deletedUrls).toEqual(["/api/operations/tickets/tkt_1/draft"]);
@@ -489,8 +489,7 @@ describe("useDraft", () => {
       return jsonResponse({ ok: true });
     });
 
-    const { result } = renderHook(() => useDraft({ ticketId: "tkt_1", debounceMs: 700 }));
-    expect(result.current.isHydrating).toBe(true);
+    const { result } = renderHook(() => useDraft({ ticketId: "tkt_1" }));
 
     // User starts typing BEFORE GET /draft resolves
     act(() => {
@@ -533,7 +532,6 @@ describe("useDraft", () => {
       },
     ]);
     expect(result.current.status).toBe("saved");
-    expect(result.current.revision).toBe(4);
   });
 });
 
@@ -858,7 +856,7 @@ describe("Composer", () => {
           201,
         );
       }
-      if (method === "PUT" && url === "/api/attachments/upload/tok_1") {
+      if (method === "PUT" && url === "/api/attachments/upload/tok_1?filename=report.pdf") {
         capturedUploadSignal = init?.signal ?? undefined;
         return uploadPutGate.promise;
       }

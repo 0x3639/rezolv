@@ -18,6 +18,7 @@ export const OUTBOUND_MAIL_QUEUE_NAME = "rezolv-mail-outbound";
 export const MAINTENANCE_QUEUE_NAME = "rezolv-maintenance";
 export const DEFAULT_EMAIL_EVENTS_QUEUE_NAME = "rezolv-email-events";
 
+const DLQ_SUFFIX = "-dlq";
 const QUEUE_RETRY_DELAY_SECONDS = 60;
 const MAX_QUEUE_RETRY_DELAY_SECONDS = 43_200; // Cloudflare Queues 12h max delaySeconds
 const MAX_MAINTENANCE_ATTEMPTS = 10;
@@ -41,26 +42,77 @@ function createQueueWaitUntil(ctx: ExecutionContext, queueName: string): Request
   };
 }
 
-function clampQueueRetryDelaySeconds(delaySeconds: number | undefined): number {
-  if (typeof delaySeconds !== "number" || !Number.isFinite(delaySeconds)) {
-    return QUEUE_RETRY_DELAY_SECONDS;
-  }
-  return Math.max(1, Math.min(MAX_QUEUE_RETRY_DELAY_SECONDS, Math.ceil(delaySeconds)));
+function asRecord(value: unknown): Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null ? { ...value } : {};
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
+/** Returns the first non-empty string among the named fields of a queue message body. */
+function readId(body: unknown, ...keys: readonly string[]): string | null {
+  const record = asRecord(body);
+  const values = keys.map((key) => record[key]);
+  return values.find((v): v is string => typeof v === "string" && v.trim() !== "")?.trim() ?? null;
 }
 
-function readNonEmptyString(obj: Record<string, unknown> | null, key: string): string | null {
-  if (!obj) {
+/** What the consumer does with a message: `null` acks it, a number retries it after that delay. */
+type RetryDelaySeconds = number | null;
+
+/**
+ * Runs `handle` for every message on its own: a body without an id is acked with a warning, and an
+ * error only retries the message that caused it.
+ */
+async function consumeMessages(
+  batch: MessageBatch<unknown>,
+  kind: "inbound" | "outbound" | "maintenance",
+  idKeys: readonly string[],
+  handle: (id: string, msg: Message<unknown>) => Promise<RetryDelaySeconds>,
+): Promise<void> {
+  for (const msg of batch.messages) {
+    const id = readId(msg.body, ...idKeys);
+    let retryDelay: RetryDelaySeconds = null;
+    if (id === null) {
+      console.warn(
+        sanitizeLogPayload({
+          event: `${kind}_queue_invalid_payload`,
+          queue: batch.queue,
+          queueMessageId: msg.id,
+        }),
+      );
+    } else {
+      try {
+        retryDelay = await handle(id, msg);
+      } catch (error: unknown) {
+        retryDelay = QUEUE_RETRY_DELAY_SECONDS;
+        console.error(
+          sanitizeLogPayload({
+            event: `${kind}_queue_processing_error`,
+            queue: batch.queue,
+            entityId: id,
+            error,
+          }),
+        );
+      }
+    }
+    if (retryDelay === null) {
+      msg.ack();
+    } else {
+      msg.retry({ delaySeconds: Math.max(1, Math.ceil(retryDelay)) });
+    }
+  }
+}
+
+/**
+ * Honours the backoff stored in D1. A delay beyond the 12 h limit of Cloudflare Queues is acked:
+ * the cron outbox sweeper enqueues the row again when it is due.
+ */
+function toRetryDelay(result: {
+  readonly outcome: string;
+  readonly retryDelaySeconds?: number;
+}): RetryDelaySeconds {
+  if (!["deferred", "retry_scheduled", "leased_by_other"].includes(result.outcome)) {
     return null;
   }
-  const val = obj[key];
-  return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+  const delay = result.retryDelaySeconds ?? QUEUE_RETRY_DELAY_SECONDS;
+  return delay < MAX_QUEUE_RETRY_DELAY_SECONDS ? delay : null;
 }
 
 function resolveDlqKindAndReference(
@@ -68,35 +120,18 @@ function resolveDlqKindAndReference(
   msg: Message<unknown>,
   emailEventsQueueName: string,
 ): { readonly kind: string; readonly reference: string } {
-  const body = asRecord(msg.body);
-  const nestedPayload = body ? asRecord(body.payload) : null;
-
-  let kind = "unknown";
-  let rawRef: string | null = null;
-  const dynamicEmailEventsDlq = `${emailEventsQueueName}-dlq`;
-
-  if (queueName === `${INBOUND_MAIL_QUEUE_NAME}-dlq`) {
-    kind = "inbound";
-    rawRef = readNonEmptyString(body, "eventId");
-  } else if (queueName === `${OUTBOUND_MAIL_QUEUE_NAME}-dlq`) {
-    kind = "outbound";
-    rawRef = readNonEmptyString(body, "jobId");
-  } else if (
-    queueName === `${DEFAULT_EMAIL_EVENTS_QUEUE_NAME}-dlq` ||
-    queueName === dynamicEmailEventsDlq
-  ) {
-    kind = "email_event";
-    rawRef =
-      readNonEmptyString(nestedPayload, "eventId") ??
-      readNonEmptyString(nestedPayload, "messageId") ??
-      readNonEmptyString(body, "eventId");
-  } else if (queueName === `${MAINTENANCE_QUEUE_NAME}-dlq`) {
-    kind = "maintenance";
-    rawRef = readNonEmptyString(body, "taskId") ?? readNonEmptyString(body, "id");
-  }
-
-  const safeRef = redactSensitiveText(rawRef ?? msg.id).slice(0, 256);
-  return { kind, reference: safeRef.length > 0 ? safeRef : msg.id };
+  const { body } = msg;
+  const { payload } = asRecord(body);
+  const emailEventRef = readId(payload, "eventId", "messageId") ?? readId(body, "eventId");
+  const kinds: ReadonlyMap<string, readonly [kind: string, reference: string | null]> = new Map([
+    [INBOUND_MAIL_QUEUE_NAME, ["inbound", readId(body, "eventId")]],
+    [OUTBOUND_MAIL_QUEUE_NAME, ["outbound", readId(body, "jobId")]],
+    [DEFAULT_EMAIL_EVENTS_QUEUE_NAME, ["email_event", emailEventRef]],
+    [emailEventsQueueName, ["email_event", emailEventRef]],
+    [MAINTENANCE_QUEUE_NAME, ["maintenance", readId(body, "taskId", "id")]],
+  ]);
+  const [kind, rawRef] = kinds.get(queueName.slice(0, -DLQ_SUFFIX.length)) ?? ["unknown", null];
+  return { kind, reference: redactSensitiveText(rawRef ?? msg.id).slice(0, 256) || msg.id };
 }
 
 async function handleDlqBatch(
@@ -140,139 +175,89 @@ async function handleInboundMailQueueBatch(
 ): Promise<void> {
   const keyring = createKeyring(env);
   const selfHosts = await loadSelfHosts(env.DB, env);
-
-  for (const msg of batch.messages) {
-    const body = asRecord(msg.body);
-    const eventId = readNonEmptyString(body, "eventId");
-    if (!eventId) {
-      console.warn(
-        sanitizeLogPayload({
-          event: "inbound_queue_invalid_payload",
-          queue: batch.queue,
-          queueMessageId: msg.id,
-        }),
-      );
-      msg.ack();
-      continue;
-    }
-
-    try {
-      const res = await processInboundMailEvent(env, env.DB, keyring, eventId, {
-        selfHosts,
-        waitUntil,
-      });
-      if (res.outcome === "retry_scheduled" || res.outcome === "leased_by_other") {
-        msg.retry({ delaySeconds: QUEUE_RETRY_DELAY_SECONDS });
-      } else {
-        msg.ack();
-      }
-    } catch (err: unknown) {
-      console.error(
-        sanitizeLogPayload({
-          event: "inbound_queue_processing_error",
-          queue: batch.queue,
-          eventId,
-          error: err,
-        }),
-      );
-      msg.retry({ delaySeconds: QUEUE_RETRY_DELAY_SECONDS });
-    }
-  }
-}
-
-interface OutboundQueueOutcomeShape {
-  readonly outcome?: string;
-  readonly status?: string;
-  readonly nextAttemptAt?: number;
-  readonly retryDelaySeconds?: number;
+  // Messages sent by older versions may still carry an unused `generation`.
+  await consumeMessages(batch, "inbound", ["eventId"], async (eventId) =>
+    toRetryDelay(
+      await processInboundMailEvent(env, env.DB, keyring, eventId, { selfHosts, waitUntil }),
+    ),
+  );
 }
 
 async function handleOutboundMailQueueBatch(batch: MessageBatch<unknown>, env: Env): Promise<void> {
   const keyring = createKeyring(env);
   const selfHosts = await loadSelfHosts(env.DB, env);
+  await consumeMessages(batch, "outbound", ["jobId"], async (jobId, msg) => {
+    const { generation } = asRecord(msg.body);
+    const expectedGeneration = Number.isSafeInteger(generation) ? Number(generation) : undefined;
+    return toRetryDelay(
+      await processOutboundMailJob(env, env.DB, keyring, jobId, { expectedGeneration, selfHosts }),
+    );
+  });
+}
 
-  for (const msg of batch.messages) {
-    const body = asRecord(msg.body);
-    const jobId = readNonEmptyString(body, "jobId");
-    if (!jobId) {
-      console.warn(
-        sanitizeLogPayload({
-          event: "outbound_queue_invalid_payload",
-          queue: batch.queue,
-          queueMessageId: msg.id,
-        }),
-      );
-      msg.ack();
-      continue;
-    }
-
-    const expectedGeneration =
-      body && typeof body.generation === "number" && Number.isSafeInteger(body.generation)
-        ? body.generation
-        : undefined;
-
-    try {
-      const res = (await processOutboundMailJob(env, env.DB, keyring, jobId, {
-        expectedGeneration,
-        selfHosts,
-      })) as OutboundQueueOutcomeShape;
-
-      const state = res.status ?? res.outcome;
-      const rawDelay = res.retryDelaySeconds;
-
-      // M4: Honor backoff schedule (`deferred` / `retry_scheduled` / `retryable`) without burning attempts.
-      if (state === "deferred") {
-        const exceedsQueueMaxDelay =
-          (typeof rawDelay === "number" && rawDelay > MAX_QUEUE_RETRY_DELAY_SECONDS) ||
-          (typeof res.nextAttemptAt === "number" &&
-            res.nextAttemptAt - Date.now() > MAX_QUEUE_RETRY_DELAY_SECONDS * 1_000);
-        if (exceedsQueueMaxDelay) {
-          // Exceeds Cloudflare Queues 12h delay ceiling; ack cleanly and let cron outbox sweeper re-enqueue when due.
-          msg.ack();
-        } else {
-          msg.retry({ delaySeconds: clampQueueRetryDelaySeconds(rawDelay) });
-        }
-      } else if (
-        state === "retry_scheduled" ||
-        state === "retryable" ||
-        state === "leased_by_other"
-      ) {
-        msg.retry({ delaySeconds: clampQueueRetryDelaySeconds(rawDelay) });
-      } else {
-        msg.ack();
-      }
-    } catch (err: unknown) {
-      console.error(
-        sanitizeLogPayload({
-          event: "outbound_queue_processing_error",
-          queue: batch.queue,
-          jobId,
-          error: err,
-        }),
-      );
-      msg.retry({ delaySeconds: QUEUE_RETRY_DELAY_SECONDS });
-    }
+/** Multi-batch continuation: a fresh message does not use up the `max_retries` of the queue. */
+async function enqueueMaintenanceContinuation(
+  d1: D1Database,
+  queue: Queue,
+  task: MaintenanceTaskRow,
+  nowMs: number,
+  delaySeconds: number,
+): Promise<void> {
+  try {
+    await queue.send(
+      {
+        taskId: task.id,
+        kind: task.kind,
+        organizationId: task.organization_id,
+        generation: task.generation,
+      },
+      { delaySeconds },
+    );
+    await d1
+      .prepare(
+        `UPDATE maintenance_tasks
+       SET dispatch_until = ?, updated_at = ?
+       WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(nowMs + MAINTENANCE_DISPATCH_LEASE_MS, nowMs, task.id)
+      .run();
+  } catch (error: unknown) {
+    console.error(
+      sanitizeLogPayload({
+        event: "maintenance_continuation_enqueue_failed",
+        taskId: task.id,
+        kind: task.kind,
+        error,
+      }),
+    );
   }
+}
+
+/** Releases a task whose batch failed; returns `true` when it has no attempts left. */
+async function releaseFailedMaintenanceTask(
+  d1: D1Database,
+  taskId: string,
+  nowMs: number,
+): Promise<boolean> {
+  const updated = await d1
+    .prepare(
+      `UPDATE maintenance_tasks
+       SET lease_until = 0,
+           attempts = attempts + 1,
+           status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
+           next_attempt_at = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'pending'
+       RETURNING status`,
+    )
+    .bind(MAX_MAINTENANCE_ATTEMPTS, nowMs + QUEUE_RETRY_DELAY_SECONDS * 1_000, nowMs, taskId)
+    .first<{ status: string }>();
+  return updated?.status === "failed";
 }
 
 async function handleMaintenanceQueueBatch(batch: MessageBatch<unknown>, env: Env): Promise<void> {
   const keyring = createKeyring(env);
-
-  for (const msg of batch.messages) {
-    const body = asRecord(msg.body);
-    const taskId = readNonEmptyString(body, "taskId") ?? readNonEmptyString(body, "id");
-    if (!taskId) {
-      console.warn(
-        sanitizeLogPayload({
-          event: "maintenance_queue_invalid_payload",
-          queue: batch.queue,
-          queueMessageId: msg.id,
-        }),
-      );
-      msg.ack();
-      continue;
-    }
-
+  await consumeMessages(batch, "maintenance", ["taskId", "id"], async (taskId) => {
     const nowMs = Date.now();
     try {
       const claimed = await env.DB.prepare(
@@ -285,23 +270,13 @@ async function handleMaintenanceQueueBatch(batch: MessageBatch<unknown>, env: En
       )
         .bind(nowMs + MAINTENANCE_LEASE_MS, nowMs, taskId, nowMs)
         .first<MaintenanceTaskRow>();
-
       if (!claimed) {
-        const existing = await env.DB.prepare(
-          `SELECT id, status, lease_until
-           FROM maintenance_tasks
-           WHERE id = ?
-           LIMIT 1`,
+        const leased = await env.DB.prepare(
+          "SELECT 1 FROM maintenance_tasks WHERE id = ? AND status NOT IN ('completed', 'failed')",
         )
           .bind(taskId)
-          .first<{ id: string; status: string; lease_until: number }>();
-
-        if (!existing || existing.status === "completed" || existing.status === "failed") {
-          msg.ack();
-        } else {
-          msg.retry({ delaySeconds: QUEUE_RETRY_DELAY_SECONDS });
-        }
-        continue;
+          .first();
+        return leased ? QUEUE_RETRY_DELAY_SECONDS : null;
       }
 
       const result = await processMaintenanceTask(
@@ -312,69 +287,32 @@ async function handleMaintenanceQueueBatch(batch: MessageBatch<unknown>, env: En
         claimed,
         nowMs,
       );
-
       if (result.status === "pending" && env.MAINTENANCE_QUEUE) {
-        // Multi-batch continuation: enqueue a fresh message rather than burning Queue `max_retries`.
-        try {
-          await env.MAINTENANCE_QUEUE.send({
-            taskId: claimed.id,
-            kind: claimed.kind,
-            organizationId: claimed.organization_id,
-            generation: claimed.generation,
-          });
-          await env.DB.prepare(
-            `UPDATE maintenance_tasks
-             SET dispatch_until = ?, updated_at = ?
-             WHERE id = ? AND status = 'pending'`,
-          )
-            .bind(nowMs + MAINTENANCE_DISPATCH_LEASE_MS, nowMs, claimed.id)
-            .run();
-        } catch (enqueueErr: unknown) {
-          console.error(
-            sanitizeLogPayload({
-              event: "maintenance_continuation_enqueue_failed",
-              taskId: claimed.id,
-              kind: claimed.kind,
-              error: enqueueErr,
-            }),
-          );
-        }
+        // An erasure that got nowhere waits for mail another worker is storing.
+        const isWaiting =
+          claimed.kind === "erasure" && result.processed + result.deletedObjects === 0;
+        await enqueueMaintenanceContinuation(
+          env.DB,
+          env.MAINTENANCE_QUEUE,
+          claimed,
+          nowMs,
+          isWaiting ? QUEUE_RETRY_DELAY_SECONDS : 0,
+        );
       }
-
-      msg.ack();
+      return null;
     } catch (err: unknown) {
-      console.error(
-        sanitizeLogPayload({
-          event: "maintenance_queue_processing_error",
-          queue: batch.queue,
-          taskId,
-          error: err,
-        }),
+      const exhausted = await releaseFailedMaintenanceTask(env.DB, taskId, nowMs).catch(
+        () => false,
       );
-      try {
-        const updated = await env.DB.prepare(
-          `UPDATE maintenance_tasks
-           SET lease_until = 0,
-               attempts = attempts + 1,
-               status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
-               next_attempt_at = ?,
-               updated_at = ?
-           WHERE id = ? AND status = 'pending'
-           RETURNING status`,
-        )
-          .bind(MAX_MAINTENANCE_ATTEMPTS, nowMs + QUEUE_RETRY_DELAY_SECONDS * 1_000, nowMs, taskId)
-          .first<{ status: string }>();
-
-        if (updated?.status === "failed") {
-          msg.ack();
-          continue;
-        }
-      } catch {
-        // Best-effort lease release; still retry message below.
+      if (exhausted) {
+        console.error(
+          sanitizeLogPayload({ event: "maintenance_task_exhausted", taskId, error: err }),
+        );
+        return null;
       }
-      msg.retry({ delaySeconds: QUEUE_RETRY_DELAY_SECONDS });
+      throw err;
     }
-  }
+  });
 }
 
 /**
@@ -394,7 +332,7 @@ export async function routeQueueBatch(
   const queueName = batch.queue;
   const emailEventsQueue = env.EMAIL_EVENTS_QUEUE_NAME?.trim() || DEFAULT_EMAIL_EVENTS_QUEUE_NAME;
 
-  if (queueName.endsWith("-dlq")) {
+  if (queueName.endsWith(DLQ_SUFFIX)) {
     await handleDlqBatch(batch, env.DB, emailEventsQueue);
     return;
   }

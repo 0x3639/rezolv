@@ -1,131 +1,180 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useQuery } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Link } from "react-router";
-import { Badge, Button, ErrorState, SkeletonLines, type BadgeTone } from "../../components/ui";
-import { api, formatDateTime, queryKeys } from "../../lib";
-import { useAuth } from "../../providers";
+import { Badge, Banner, Button, QueryError, SkeletonLines } from "../../components/ui";
+import { useReadiness } from "../../hooks/useWorkspaceData";
+import { formatDateTime, type LabelMeta } from "../../lib";
+import { useAuth } from "../../providers/AuthProvider";
 import type {
   DeploymentReadinessReport,
   ReadinessCheck,
   ReadinessCheckStatus,
 } from "../../types/api";
+import { RefreshButton } from "../../components/ui/QueryView";
 
-const STATUS_BADGE: Readonly<
-  Record<ReadinessCheckStatus, { readonly tone: BadgeTone; readonly label: string }>
-> = {
+const STATUS_BADGE: Readonly<Record<ReadinessCheckStatus, LabelMeta>> = {
   ready: { tone: "green", label: "Ready" },
   degraded: { tone: "amber", label: "Degraded" },
   failed: { tone: "red", label: "Blocking" },
   advisory: { tone: "neutral", label: "Advisory" },
 };
 
-function renderCheckList(checks: readonly ReadinessCheck[]): ReactElement {
+const OVERALL_BADGE: Readonly<Record<DeploymentReadinessReport["overallStatus"], LabelMeta>> = {
+  ready: { tone: "green", label: "Ready" },
+  degraded: { tone: "amber", label: "Degraded" },
+  failed: { tone: "red", label: "Action Required" },
+};
+
+function CheckItem({ check }: { readonly check: ReadinessCheck }): ReactElement {
+  const badge = STATUS_BADGE[check.status];
+  const details = Object.entries(check.details ?? {});
   return (
-    <ul
-      style={{
-        listStyle: "none",
-        margin: 0,
-        padding: 0,
-        display: "flex",
-        flexDirection: "column",
-        gap: "10px",
-      }}
-    >
-      {checks.map((check) => {
-        const badge = STATUS_BADGE[check.status];
-        const detailEntries = check.details ? Object.entries(check.details) : [];
-        return (
-          <li
-            key={check.id}
-            className="card"
-            style={{ display: "flex", flexDirection: "column", gap: "6px" }}
-          >
-            <div
+    <li className="card stack" style={{ gap: "6px" }}>
+      <div className="row row--between">
+        <strong style={{ fontSize: "var(--text-row-title)" }}>{check.title}</strong>
+        <Badge tone={badge.tone}>{badge.label}</Badge>
+      </div>
+      <p className="body-copy" style={{ margin: 0 }}>
+        {check.message}
+      </p>
+      {details.length > 0 ? (
+        <div
+          className="row"
+          style={{
+            gap: "6px",
+            marginTop: "2px",
+            fontSize: "var(--text-mono)",
+            color: "var(--fg-muted)",
+          }}
+        >
+          {details.map(([key, value]) => (
+            <code
+              key={key}
               style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-                flexWrap: "wrap",
+                padding: "2px 6px",
+                borderRadius: "var(--radius-sm)",
+                backgroundColor: "var(--bg-surface-sunken)",
+                border: "1px solid var(--border-subtle)",
               }}
             >
-              <strong style={{ fontSize: "var(--text-row-title)" }}>{check.title}</strong>
-              <Badge tone={badge.tone}>{badge.label}</Badge>
-            </div>
-            <p style={{ margin: 0, fontSize: "var(--text-ui)", color: "var(--fg-secondary)" }}>
-              {check.message}
-            </p>
-            {detailEntries.length > 0 ? (
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: "6px",
-                  marginTop: "2px",
-                  fontSize: "var(--text-mono)",
-                  color: "var(--fg-muted)",
-                }}
-              >
-                {detailEntries.map(([key, value]) => (
-                  <code
-                    key={key}
-                    style={{
-                      padding: "2px 6px",
-                      borderRadius: "var(--radius-sm)",
-                      backgroundColor: "var(--bg-surface-sunken)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    {key}: {typeof value === "string" ? value : JSON.stringify(value)}
-                  </code>
-                ))}
-              </div>
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
+              {key}: {typeof value === "string" ? value : JSON.stringify(value)}
+            </code>
+          ))}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+function CheckGroup({
+  id,
+  title,
+  checks,
+  empty = null,
+}: {
+  readonly id: string;
+  readonly title: string;
+  readonly checks: readonly ReadinessCheck[];
+  readonly empty?: ReactNode;
+}): ReactElement {
+  const headingId = `setup-${id}-heading`;
+  return (
+    <section aria-labelledby={headingId} className="stack">
+      <h2 id={headingId} className="card-title">
+        {title} ({checks.length})
+      </h2>
+      {checks.length === 0 ? (
+        empty
+      ) : (
+        <ul className="stack" style={{ listStyle: "none", margin: 0, padding: 0, gap: "10px" }}>
+          {checks.map((check) => (
+            <CheckItem key={check.id} check={check} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+const INBOX_LINK = <Link to="/inbox">Go to Inbox</Link>;
+
+function ReadinessDetails({
+  report,
+}: {
+  readonly report: DeploymentReadinessReport;
+}): ReactElement {
+  const withStatus = (...statuses: ReadinessCheckStatus[]): readonly ReadinessCheck[] =>
+    report.checks.filter((check) => statuses.includes(check.status));
+  const passing = withStatus("ready");
+
+  return (
+    <>
+      <div className="kpi-grid kpi-grid--three">
+        <div className="kpi-card">
+          <span className="kpi-label">Mail Provider</span>
+          <span className="kpi-value" style={{ fontSize: "1.125rem" }}>
+            {report.provider ?? "Unconfigured"}
+          </span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Active Inboxes</span>
+          <span className="kpi-value">{report.activeInboxCount}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Last Checked</span>
+          <span className="kpi-value" style={{ fontSize: "1rem" }}>
+            {formatDateTime(report.checkedAt)}
+          </span>
+        </div>
+      </div>
+
+      <CheckGroup
+        id="blocking"
+        title="Blocking checks"
+        checks={withStatus("failed", "degraded")}
+        empty={
+          <Banner tone="green" role="status">
+            All blocking deployment checks passed.
+          </Banner>
+        }
+      />
+      <CheckGroup
+        id="advisory"
+        title="Advisory checks"
+        checks={withStatus("advisory")}
+        empty={<Banner tone="neutral">No advisory notices for this deployment.</Banner>}
+      />
+      {passing.length > 0 ? (
+        <CheckGroup id="passing" title="Passing checks" checks={passing} />
+      ) : null}
+
+      <div className="form-actions">
+        <Button asChild variant="ghost">
+          <Link to="/settings">Open Settings</Link>
+        </Button>
+        <Button asChild variant="primary">
+          {INBOX_LINK}
+        </Button>
+      </div>
+    </>
   );
 }
 
 export function SetupPage(): ReactElement {
   const { session } = useAuth();
-  const orgId = session?.organization.id ?? "";
-
-  const readinessQuery = useQuery({
-    queryKey: queryKeys.readiness(orgId),
-    queryFn: ({ signal }) =>
-      api<DeploymentReadinessReport>("/api/operations/readiness", { signal }),
-    enabled: Boolean(orgId),
-  });
-
-  const report = readinessQuery.data;
-  const checks = report?.checks ?? [];
-  const blockingChecks = checks.filter(
-    (check) => check.status === "failed" || check.status === "degraded",
-  );
-  const advisoryChecks = checks.filter((check) => check.status === "advisory");
-  const passingChecks = checks.filter((check) => check.status === "ready");
-
-  const overallBadge: { readonly tone: BadgeTone; readonly label: string } | null = report
-    ? report.overallStatus === "ready"
-      ? { tone: "green", label: "Ready" }
-      : report.overallStatus === "degraded"
-        ? { tone: "amber", label: "Degraded" }
-        : { tone: "red", label: "Action Required" }
-    : null;
+  const query = useReadiness(session?.organization.id);
+  const report = query.data;
+  const overall = report ? OVERALL_BADGE[report.overallStatus] : null;
 
   return (
     <div className="standard-page">
       <header className="page-header">
         <div className="page-header-copy">
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <div className="row" style={{ gap: "10px" }}>
             <h1 className="page-title">Deployment Setup</h1>
-            {overallBadge ? <Badge tone={overallBadge.tone}>{overallBadge.label}</Badge> : null}
+            {overall ? <Badge tone={overall.tone}>{overall.label}</Badge> : null}
           </div>
           <p className="page-subtitle">
             Verify encryption keys, Cloudflare Email Routing / HTTP mail transport, and DNS
@@ -134,111 +183,30 @@ export function SetupPage(): ReactElement {
         </div>
 
         <div className="page-header-actions">
-          <Button
-            variant="ghost"
-            size="sm"
-            loading={readinessQuery.isFetching}
-            onClick={() => void readinessQuery.refetch()}
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-            Refresh
-          </Button>
+          <RefreshButton query={query} />
           <Button asChild variant="primary">
-            <Link to="/inbox">Go to Inbox</Link>
+            {INBOX_LINK}
           </Button>
         </div>
       </header>
 
-      {readinessQuery.isLoading ? (
-        <div className="card" aria-label="Loading deployment readiness">
-          <SkeletonLines lines={6} />
-        </div>
-      ) : readinessQuery.isError || !report ? (
-        <ErrorState
+      {report ? (
+        <ReadinessDetails report={report} />
+      ) : query.isError ? (
+        <QueryError
           title="Could not load deployment readiness"
-          error={readinessQuery.error}
-          onRetry={() => void readinessQuery.refetch()}
+          query={query}
           retryLabel="Retry"
           action={
             <Button asChild variant="primary" size="sm">
-              <Link to="/inbox">Go to Inbox</Link>
+              {INBOX_LINK}
             </Button>
           }
         />
       ) : (
-        <>
-          <div className="kpi-grid kpi-grid--three">
-            <div className="kpi-card">
-              <span className="kpi-label">Mail Provider</span>
-              <span className="kpi-value" style={{ fontSize: "1.125rem" }}>
-                {report.provider ?? "Unconfigured"}
-              </span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Active Inboxes</span>
-              <span className="kpi-value">{report.activeInboxCount}</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Last Checked</span>
-              <span className="kpi-value" style={{ fontSize: "1rem" }}>
-                {formatDateTime(report.checkedAt)}
-              </span>
-            </div>
-          </div>
-
-          <section
-            aria-labelledby="setup-blocking-heading"
-            style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-          >
-            <h2 id="setup-blocking-heading" className="card-title">
-              Blocking checks ({blockingChecks.length})
-            </h2>
-            {blockingChecks.length === 0 ? (
-              <div className="banner banner--green" role="status">
-                <span>All blocking deployment checks passed.</span>
-              </div>
-            ) : (
-              renderCheckList(blockingChecks)
-            )}
-          </section>
-
-          <section
-            aria-labelledby="setup-advisory-heading"
-            style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-          >
-            <h2 id="setup-advisory-heading" className="card-title">
-              Advisory checks ({advisoryChecks.length})
-            </h2>
-            {advisoryChecks.length === 0 ? (
-              <div className="banner banner--neutral">
-                <span>No advisory notices for this deployment.</span>
-              </div>
-            ) : (
-              renderCheckList(advisoryChecks)
-            )}
-          </section>
-
-          {passingChecks.length > 0 ? (
-            <section
-              aria-labelledby="setup-passing-heading"
-              style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-            >
-              <h2 id="setup-passing-heading" className="card-title">
-                Passing checks ({passingChecks.length})
-              </h2>
-              {renderCheckList(passingChecks)}
-            </section>
-          ) : null}
-
-          <div className="form-actions">
-            <Button asChild variant="ghost">
-              <Link to="/settings">Open Settings</Link>
-            </Button>
-            <Button asChild variant="primary">
-              <Link to="/inbox">Go to Inbox</Link>
-            </Button>
-          </div>
-        </>
+        <div className="card" aria-label="Loading deployment readiness">
+          <SkeletonLines lines={6} />
+        </div>
       )}
     </div>
   );

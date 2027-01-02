@@ -24,144 +24,77 @@ export const TERMINAL_REASONS = [
 ] as const;
 export type TerminalReason = (typeof TERMINAL_REASONS)[number];
 
-export type DeliveryJobStatus =
-  | { readonly status: "queued" }
-  | { readonly status: "leased"; readonly gen: number; readonly sendAttempted: boolean }
-  | { readonly status: "send_uncertain"; readonly gen: number }
-  | { readonly status: "retry_wait"; readonly attempts: number }
-  | { readonly status: "sent" }
-  | { readonly status: "failed_terminal"; readonly reason: TerminalReason };
+const jobStatusSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("queued") }),
+  z.strictObject({ status: z.literal("leased"), gen: u32Schema, sendAttempted: z.boolean() }),
+  z.strictObject({ status: z.literal("send_uncertain"), gen: u32Schema }),
+  z.strictObject({ status: z.literal("retry_wait"), attempts: u32Schema }),
+  z.strictObject({ status: z.literal("sent") }),
+  z.strictObject({ status: z.literal("failed_terminal"), reason: z.enum(TERMINAL_REASONS) }),
+]);
+export type DeliveryJobStatus = Readonly<z.infer<typeof jobStatusSchema>>;
+
+const deliveryEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("acquire_and_precheck"),
+    reqGen: u32Schema,
+    isComplained: z.boolean(),
+    isSuppressed: z.boolean(),
+    wantsCsat: z.boolean(),
+  }),
+  z.strictObject({ type: z.literal("mark_send_attempted"), reqGen: u32Schema }),
+  z.strictObject({ type: z.literal("provider_ack"), reqGen: u32Schema }),
+  z.strictObject({
+    type: z.literal("provider_pre_send_throttle"),
+    reqGen: u32Schema,
+    retriesLeft: z.boolean(),
+  }),
+  z.strictObject({
+    type: z.literal("provider_transient_err"),
+    reqGen: u32Schema,
+    provider: z.enum(PROVIDER_IDEMPOTENCIES),
+    retriesLeft: z.boolean(),
+  }),
+  z.strictObject({ type: z.literal("provider_permanent_err"), reqGen: u32Schema }),
+  z.strictObject({
+    type: z.literal("lease_expired"),
+    provider: z.enum(PROVIDER_IDEMPOTENCIES),
+    retriesLeft: z.boolean(),
+  }),
+  z.strictObject({ type: z.literal("staging_failed") }),
+  z.strictObject({ type: z.literal("operator_manual_retry"), ackDuplicateRisk: z.boolean() }),
+]);
+export type DeliveryEvent = Readonly<z.infer<typeof deliveryEventSchema>>;
 
 export type DeliveryOutboundEffect =
   | { readonly type: "none" }
-  | { readonly type: "dispatch_to_provider"; readonly gen: number }
-  | { readonly type: "claim_csat_and_dispatch"; readonly gen: number }
-  | { readonly type: "alert_operator_uncertain"; readonly gen: number };
-
-export type DeliveryEvent =
   | {
-      readonly type: "acquire_and_precheck";
-      readonly reqGen: number;
-      readonly isComplained: boolean;
-      readonly isSuppressed: boolean;
-      readonly wantsCsat: boolean;
-    }
-  | { readonly type: "mark_send_attempted"; readonly reqGen: number }
-  | { readonly type: "provider_ack"; readonly reqGen: number }
-  | {
-      readonly type: "provider_pre_send_throttle";
-      readonly reqGen: number;
-      readonly retriesLeft: boolean;
-    }
-  | {
-      readonly type: "provider_transient_err";
-      readonly reqGen: number;
-      readonly provider: ProviderIdempotency;
-      readonly retriesLeft: boolean;
-    }
-  | { readonly type: "provider_permanent_err"; readonly reqGen: number }
-  | {
-      readonly type: "lease_expired";
-      readonly provider: ProviderIdempotency;
-      readonly retriesLeft: boolean;
-    }
-  | { readonly type: "staging_failed" }
-  | { readonly type: "operator_manual_retry"; readonly ackDuplicateRisk: boolean };
+      readonly type:
+        "dispatch_to_provider" | "claim_csat_and_dispatch" | "alert_operator_uncertain";
+      readonly gen: number;
+    };
 
 export interface DeliveryStepResult {
   readonly next: DeliveryJobStatus;
   readonly effect: DeliveryOutboundEffect;
 }
 
-const providerIdempotencySchema = z.enum(PROVIDER_IDEMPOTENCIES);
-const terminalReasonSchema = z.enum(TERMINAL_REASONS);
+const TERMINAL_REASON_TAGS = {
+  staging_failed: "ReasonStagingFailed",
+  suppressed: "ReasonSuppressed",
+  complained: "ReasonComplained",
+  permanent_provider_error: "ReasonPermanentProviderError",
+  max_retries_exhausted: "ReasonMaxRetriesExhausted",
+} as const satisfies Record<TerminalReason, BendTerminalReason["$"]>;
 
-const jobStatusSchema: z.ZodType<DeliveryJobStatus> = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("queued") }).strict(),
-  z
-    .object({
-      status: z.literal("leased"),
-      gen: u32Schema,
-      sendAttempted: z.boolean(),
-    })
-    .strict(),
-  z.object({ status: z.literal("send_uncertain"), gen: u32Schema }).strict(),
-  z.object({ status: z.literal("retry_wait"), attempts: u32Schema }).strict(),
-  z.object({ status: z.literal("sent") }).strict(),
-  z.object({ status: z.literal("failed_terminal"), reason: terminalReasonSchema }).strict(),
-]);
-
-const deliveryEventSchema: z.ZodType<DeliveryEvent> = z.discriminatedUnion("type", [
-  z
-    .object({
-      type: z.literal("acquire_and_precheck"),
-      reqGen: u32Schema,
-      isComplained: z.boolean(),
-      isSuppressed: z.boolean(),
-      wantsCsat: z.boolean(),
-    })
-    .strict(),
-  z.object({ type: z.literal("mark_send_attempted"), reqGen: u32Schema }).strict(),
-  z.object({ type: z.literal("provider_ack"), reqGen: u32Schema }).strict(),
-  z
-    .object({
-      type: z.literal("provider_pre_send_throttle"),
-      reqGen: u32Schema,
-      retriesLeft: z.boolean(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal("provider_transient_err"),
-      reqGen: u32Schema,
-      provider: providerIdempotencySchema,
-      retriesLeft: z.boolean(),
-    })
-    .strict(),
-  z.object({ type: z.literal("provider_permanent_err"), reqGen: u32Schema }).strict(),
-  z
-    .object({
-      type: z.literal("lease_expired"),
-      provider: providerIdempotencySchema,
-      retriesLeft: z.boolean(),
-    })
-    .strict(),
-  z.object({ type: z.literal("staging_failed") }).strict(),
-  z.object({ type: z.literal("operator_manual_retry"), ackDuplicateRisk: z.boolean() }).strict(),
-]);
+const EFFECT_TYPES = {
+  DispatchToProvider: "dispatch_to_provider",
+  ClaimCsatAndDispatch: "claim_csat_and_dispatch",
+  AlertOperatorUncertain: "alert_operator_uncertain",
+} as const satisfies Partial<Record<BendOutboundEffect["$"], string>>;
 
 function toBendProvider(provider: ProviderIdempotency): BendProviderIdempotency {
-  return provider === "idempotent" ? { $: "ProviderIdempotent" } : { $: "ProviderNonIdempotent" };
-}
-
-function toBendTerminalReason(reason: TerminalReason): BendTerminalReason {
-  switch (reason) {
-    case "staging_failed":
-      return { $: "ReasonStagingFailed" };
-    case "suppressed":
-      return { $: "ReasonSuppressed" };
-    case "complained":
-      return { $: "ReasonComplained" };
-    case "permanent_provider_error":
-      return { $: "ReasonPermanentProviderError" };
-    case "max_retries_exhausted":
-      return { $: "ReasonMaxRetriesExhausted" };
-  }
-}
-
-function fromBendTerminalReason(reason: BendTerminalReason): TerminalReason {
-  switch (reason.$) {
-    case "ReasonStagingFailed":
-      return "staging_failed";
-    case "ReasonSuppressed":
-      return "suppressed";
-    case "ReasonComplained":
-      return "complained";
-    case "ReasonPermanentProviderError":
-      return "permanent_provider_error";
-    case "ReasonMaxRetriesExhausted":
-      return "max_retries_exhausted";
-  }
+  return { $: provider === "idempotent" ? "ProviderIdempotent" : "ProviderNonIdempotent" };
 }
 
 function toBendJobStatus(status: DeliveryJobStatus): BendJobStatus {
@@ -177,7 +110,7 @@ function toBendJobStatus(status: DeliveryJobStatus): BendJobStatus {
     case "sent":
       return { $: "Sent" };
     case "failed_terminal":
-      return { $: "FailedTerminal", reason: toBendTerminalReason(status.reason) };
+      return { $: "FailedTerminal", reason: { $: TERMINAL_REASON_TAGS[status.reason] } };
   }
 }
 
@@ -194,7 +127,10 @@ function fromBendJobStatus(status: BendJobStatus): DeliveryJobStatus {
     case "Sent":
       return { status: "sent" };
     case "FailedTerminal":
-      return { status: "failed_terminal", reason: fromBendTerminalReason(status.reason) };
+      return {
+        status: "failed_terminal",
+        reason: TERMINAL_REASONS.find((r) => TERMINAL_REASON_TAGS[r] === status.reason.$)!,
+      };
   }
 }
 
@@ -240,19 +176,6 @@ function toBendDeliveryEvent(event: DeliveryEvent): BendDeliveryEvent {
   }
 }
 
-function fromBendOutboundEffect(effect: BendOutboundEffect): DeliveryOutboundEffect {
-  switch (effect.$) {
-    case "NoEffect":
-      return { type: "none" };
-    case "DispatchToProvider":
-      return { type: "dispatch_to_provider", gen: effect.gen };
-    case "ClaimCsatAndDispatch":
-      return { type: "claim_csat_and_dispatch", gen: effect.gen };
-    case "AlertOperatorUncertain":
-      return { type: "alert_operator_uncertain", gen: effect.gen };
-  }
-}
-
 export function stepMailDelivery(
   state: DeliveryJobStatus,
   event: DeliveryEvent,
@@ -263,8 +186,12 @@ export function stepMailDelivery(
     toBendJobStatus(validState),
     toBendDeliveryEvent(validEvent),
   );
+  const { effect } = out;
   return {
     next: fromBendJobStatus(out.next),
-    effect: fromBendOutboundEffect(out.effect),
+    effect:
+      effect.$ === "NoEffect"
+        ? { type: "none" }
+        : { type: EFFECT_TYPES[effect.$], gen: effect.gen },
   };
 }

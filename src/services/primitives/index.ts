@@ -17,9 +17,7 @@ export {
   loadOrgBusinessHours,
   orgBusinessHoursSettingSchema,
   refreshTicketTargets,
-  resolveMatchingSlaPolicy,
   type ComputedSlaTargets,
-  type ComputeSlaTargetsOptions,
   type OrgBusinessHoursSetting,
   type RefreshTicketTargetsInput,
   type SlaPolicyRecord,
@@ -65,15 +63,11 @@ export {
 
 export {
   CSAT_UNSENT_SENTINEL,
-  ensureCsatSurvey,
   isOrgSatisfactionEnabled,
   markCsatSurveySent,
   reserveCsatSurveyForSend,
   rollbackUnsentCsatSurvey,
   SATISFACTION_SETTING_KEY,
   type CsatRatingUrls,
-  type CsatSurveyClaimResult,
-  type EnsureCsatSurveyInput,
-  type OrgSatisfactionSetting,
   type ReserveCsatSurveyResult,
 } from "./csat-claim";

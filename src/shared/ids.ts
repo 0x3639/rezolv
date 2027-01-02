@@ -43,33 +43,6 @@ export const ID_PREFIXES = {
 export type IdEntity = keyof typeof ID_PREFIXES;
 export type IdPrefix = (typeof ID_PREFIXES)[IdEntity];
 
-const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-function encodeBase64Url(bytes: Uint8Array): string {
-  let out = "";
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out +=
-      BASE64URL_ALPHABET[(n >> 18) & 63]! +
-      BASE64URL_ALPHABET[(n >> 12) & 63]! +
-      BASE64URL_ALPHABET[(n >> 6) & 63]! +
-      BASE64URL_ALPHABET[n & 63]!;
-  }
-  const rem = bytes.length - i;
-  if (rem === 1) {
-    const n = bytes[i]! << 16;
-    out += BASE64URL_ALPHABET[(n >> 18) & 63]! + BASE64URL_ALPHABET[(n >> 12) & 63]!;
-  } else if (rem === 2) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-    out +=
-      BASE64URL_ALPHABET[(n >> 18) & 63]! +
-      BASE64URL_ALPHABET[(n >> 12) & 63]! +
-      BASE64URL_ALPHABET[(n >> 6) & 63]!;
-  }
-  return out;
-}
-
 /**
  * Generates an opaque, URL-safe, cryptographically random ID carrying the canonical entity prefix.
  * Uses 16 random bytes (128 bits of entropy) encoded as 22 unpadded base64url characters.
@@ -77,7 +50,8 @@ function encodeBase64Url(bytes: Uint8Array): string {
 export function generateId(prefix: IdPrefix): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
-  return `${prefix}${encodeBase64Url(bytes)}`;
+  const base64 = btoa(String.fromCharCode(...bytes));
+  return `${prefix}${base64.replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")}`;
 }
 
 const OPAQUE_SUFFIX_RE = /^[A-Za-z0-9_-]{8,64}$/;

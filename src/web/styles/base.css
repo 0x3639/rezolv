@@ -80,7 +80,6 @@
     line-height: 1.65;
   }
 
-  .thread-body--plain,
   .kb-prose--plain {
     white-space: pre-wrap;
   }

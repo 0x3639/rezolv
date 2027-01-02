@@ -71,15 +71,23 @@ export function isUniqueConstraintError(err: unknown, columnOrConstraint?: strin
 }
 
 /**
- * Returns `true` when `err` represents a SQLite/D1 `FOREIGN KEY` constraint violation.
+ * D1 batches cannot branch, so a guarded write yields NULL for a NOT NULL column when its
+ * precondition no longer holds. That aborts and rolls back the whole batch, which this detects.
  */
-export function isForeignKeyConstraintError(err: unknown): boolean {
-  const message = collectErrorMessages(err);
-  return /FOREIGN KEY\s+constraint\s+failed|SQLITE_CONSTRAINT_FOREIGNKEY/i.test(message);
+export function isGuardAbort(err: unknown): boolean {
+  return /NOT NULL constraint failed/i.test(collectErrorMessages(err));
+}
+
+/**
+ * Rows of one `d1.batch()` result; a batch of mixed statements cannot be typed as a whole.
+ */
+export function resultRows<T>(result: D1Result | undefined): readonly T[] {
+  return (result?.results ?? []) as T[];
 }
 
 /**
  * Reads the affected row count (`meta.changes` or `changes`) from a D1 / Drizzle write result.
+ * D1 includes cascaded child rows, so a `DELETE` on a parent table needs `RETURNING` instead.
  */
 export function getChangedRowCount(result: D1ChangesResult | null | undefined): number {
   if (!result) {
@@ -114,24 +122,4 @@ export function assertSingleRowChanged(
       "Expected exactly one row to be updated; resource may have changed concurrently.",
     );
   }
-}
-
-/**
- * Asserts that a D1 / Drizzle write mutated at least one row (`meta.changes >= 1`) and returns the count.
- */
-export function assertAtLeastOneRowChanged(
-  result: D1ChangesResult | null | undefined,
-  error?: AppError | (() => AppError),
-): number {
-  const changes = getChangedRowCount(result);
-  if (changes < 1) {
-    if (typeof error === "function") {
-      throw error();
-    }
-    if (error instanceof AppError) {
-      throw error;
-    }
-    throw new ConflictError(ERROR_CODES.CONFLICT, "No rows were affected by the write.");
-  }
-  return changes;
 }

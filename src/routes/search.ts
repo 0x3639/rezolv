@@ -38,17 +38,8 @@ export function createSearchRoutes(authGuard: MiddlewareHandler<AppEnv>): Hono<A
       limit,
       principal.inboxes,
     );
-
     const items = await getTicketsByIds(c.env.DB, keyring, principal, ticketIds);
-
-    return c.json(
-      {
-        mode,
-        items,
-        total: items.length,
-      },
-      200,
-    );
+    return c.json({ mode, items, total: items.length }, 200);
   });
 
   return routes;

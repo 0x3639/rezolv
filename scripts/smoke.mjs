@@ -1,349 +1,211 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
+import { parseArgs } from "node:util";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
-const VALID_DEPLOYMENT_MODES = new Set(["single_tenant", "invite_only", "multi_tenant"]);
-const VALID_SEARCH_MODES = new Set(["blind_tokens", "metadata_only", "plaintext_fts"]);
+const VALID_DEPLOYMENT_MODES = ["single_tenant", "invite_only", "multi_tenant"];
+const VALID_SEARCH_MODES = ["blind_tokens", "metadata_only", "plaintext_fts"];
+const REQUIRED_CSP_DIRECTIVES = [
+  "script-src 'self'",
+  "frame-ancestors 'none'",
+  "object-src 'none'",
+];
 
-function parseArgs(argv) {
-  let baseUrl = process.env.SMOKE_BASE_URL || "";
-  let readyToken = process.env.READY_PROBE_TOKEN || "";
-  let timeoutMs = DEFAULT_TIMEOUT_MS;
+function fail(message) {
+  console.error(`[smoke] FAIL: ${message}`);
+  process.exit(1);
+}
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--url" && argv[i + 1]) {
-      baseUrl = argv[++i];
-    } else if (arg.startsWith("--url=")) {
-      baseUrl = arg.slice("--url=".length);
-    } else if (arg === "--ready-token" && argv[i + 1]) {
-      readyToken = argv[++i];
-    } else if (arg.startsWith("--ready-token=")) {
-      readyToken = arg.slice("--ready-token=".length);
-    } else if (arg === "--timeout-ms" && argv[i + 1]) {
-      timeoutMs = Number.parseInt(argv[++i], 10);
-    } else if (arg.startsWith("--timeout-ms=")) {
-      timeoutMs = Number.parseInt(arg.slice("--timeout-ms=".length), 10);
-    } else if (arg === "--help" || arg === "-h") {
-      console.log(
-        "Usage: node scripts/smoke.mjs --url <baseUrl> [--ready-token <token>] [--timeout-ms <ms>]",
-      );
-      process.exit(0);
-    } else if (!arg.startsWith("-") && !baseUrl) {
-      baseUrl = arg;
-    } else {
-      console.error(`[smoke] Unknown argument: ${arg}`);
-      process.exit(1);
-    }
-  }
-
-  if (!baseUrl) {
-    console.error(
-      "[smoke] FAIL: Target base URL is required. Pass --url <baseUrl> or set SMOKE_BASE_URL.",
-    );
-    process.exit(1);
-  }
-
-  let parsed;
+function readOptions() {
+  let parsedArgs;
   try {
-    parsed = new URL(baseUrl);
-  } catch {
-    console.error(`[smoke] FAIL: Invalid base URL "${baseUrl}".`);
-    process.exit(1);
+    parsedArgs = parseArgs({
+      allowPositionals: true,
+      options: {
+        url: { type: "string" },
+        "ready-token": { type: "string" },
+        "timeout-ms": { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (err) {
+    fail(err.message);
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    console.error(`[smoke] FAIL: Unsupported URL protocol "${parsed.protocol}".`);
-    process.exit(1);
+  const { values, positionals } = parsedArgs;
+  if (values.help) {
+    console.log(
+      "Usage: node scripts/smoke.mjs --url <baseUrl> [--ready-token <token>] [--timeout-ms <ms>]",
+    );
+    process.exit(0);
   }
 
+  const baseUrl = values.url || process.env.SMOKE_BASE_URL || positionals.shift();
+  if (positionals.length > 0) {
+    fail(`Unknown argument: ${positionals[0]}`);
+  }
+  if (!baseUrl) {
+    fail("Target base URL is required. Pass --url <baseUrl> or set SMOKE_BASE_URL.");
+  }
+  if (!URL.canParse(baseUrl)) {
+    fail(`Invalid base URL "${baseUrl}".`);
+  }
+  const url = new URL(baseUrl);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    fail(`Unsupported URL protocol "${url.protocol}".`);
+  }
+
+  const timeoutMs = Number.parseInt(values["timeout-ms"] ?? String(DEFAULT_TIMEOUT_MS), 10);
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1000) {
-    console.error(`[smoke] FAIL: Invalid --timeout-ms value (${timeoutMs}).`);
-    process.exit(1);
+    fail(`Invalid --timeout-ms value (${timeoutMs}).`);
   }
 
   return {
-    baseUrl: parsed.origin + parsed.pathname.replace(/\/+$/, ""),
-    readyToken: readyToken.trim(),
+    baseUrl: url.origin + url.pathname.replace(/\/+$/, ""),
+    readyToken: (values["ready-token"] ?? process.env.READY_PROBE_TOKEN ?? "").trim(),
     timeoutMs,
   };
 }
 
-function assertSecurityHeaders(endpoint, headers, { requireRequestId, requireNoStore }) {
-  const errors = [];
-
-  const csp = headers.get("content-security-policy") ?? "";
+function checkSecurityHeaders(headers, error) {
+  const csp = headers.get("content-security-policy");
   if (!csp) {
-    errors.push(`${endpoint}: missing Content-Security-Policy header`);
+    error("missing Content-Security-Policy header");
   } else {
-    if (!csp.includes("script-src 'self'")) {
-      errors.push(`${endpoint}: Content-Security-Policy missing "script-src 'self'"`);
-    }
-    if (!csp.includes("frame-ancestors 'none'")) {
-      errors.push(`${endpoint}: Content-Security-Policy missing "frame-ancestors 'none'"`);
-    }
-    if (!csp.includes("object-src 'none'")) {
-      errors.push(`${endpoint}: Content-Security-Policy missing "object-src 'none'"`);
+    for (const directive of REQUIRED_CSP_DIRECTIVES) {
+      if (!csp.includes(directive)) {
+        error(`Content-Security-Policy missing "${directive}"`);
+      }
     }
   }
-
-  const xcto = headers.get("x-content-type-options");
-  if (xcto !== "nosniff") {
-    errors.push(
-      `${endpoint}: expected X-Content-Type-Options="nosniff", got ${JSON.stringify(xcto)}`,
-    );
-  }
-
-  const xfo = headers.get("x-frame-options");
-  if (xfo !== "DENY") {
-    errors.push(`${endpoint}: expected X-Frame-Options="DENY", got ${JSON.stringify(xfo)}`);
-  }
-
-  if (requireRequestId) {
-    const requestId = headers.get("x-request-id");
-    if (!requestId || requestId.trim().length === 0) {
-      errors.push(`${endpoint}: missing X-Request-Id header`);
+  for (const [name, expected] of [
+    ["X-Content-Type-Options", "nosniff"],
+    ["X-Frame-Options", "DENY"],
+  ]) {
+    const actual = headers.get(name);
+    if (actual !== expected) {
+      error(`expected ${name}="${expected}", got ${JSON.stringify(actual)}`);
     }
   }
-
-  if (requireNoStore) {
-    const cacheControl = headers.get("cache-control") ?? "";
-    if (!cacheControl.toLowerCase().includes("no-store")) {
-      errors.push(
-        `${endpoint}: expected Cache-Control to include "no-store", got ${JSON.stringify(cacheControl)}`,
-      );
-    }
-  }
-
-  return errors;
 }
 
-function assertNoInlineScripts(html) {
-  const errors = [];
-  const scriptMatches = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-  for (const [, attrs, body] of scriptMatches) {
-    if (!/\bsrc\s*=/.test(attrs) || body.trim().length > 0) {
-      errors.push("GET /: SPA HTML contains an inline <script> tag, violating strict CSP.");
-      break;
-    }
+function checkApiHeaders(headers, error) {
+  if (!headers.get("x-request-id")?.trim()) {
+    error("missing X-Request-Id header");
   }
-  if (!html.includes('<script src="/theme-init.js"></script>')) {
-    errors.push('GET /: SPA HTML is missing external <script src="/theme-init.js"></script>.');
+  const cacheControl = headers.get("cache-control") ?? "";
+  if (!cacheControl.toLowerCase().includes("no-store")) {
+    error(`expected Cache-Control to include "no-store", got ${JSON.stringify(cacheControl)}`);
   }
-  return errors;
 }
 
-async function fetchEndpoint(baseUrl, pathName, options, timeoutMs) {
-  const url = `${baseUrl}${pathName}`;
-  const startedAt = Date.now();
-  const response = await fetch(url, {
-    method: "GET",
-    redirect: "manual",
-    signal: AbortSignal.timeout(timeoutMs),
-    ...options,
-  });
-  const text = await response.text();
-  return {
-    response,
-    text,
-    latencyMs: Date.now() - startedAt,
+/** Adds the header and JSON checks that every API endpoint needs to a check of its body. */
+function apiCheck(checkBody) {
+  return ({ headers, text, error }) => {
+    checkApiHeaders(headers, error);
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch (err) {
+      error(`response body is not valid JSON (${err.message})`);
+      return "invalid JSON";
+    }
+    return checkBody(body, error, text.slice(0, 200));
   };
 }
 
-function parseJsonSafe(endpoint, text) {
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch (err) {
-    return {
-      ok: false,
-      error: `${endpoint}: response body is not valid JSON (${err instanceof Error ? err.message : String(err)})`,
-    };
+function checkHealth(body, error, excerpt) {
+  if (body?.ok !== true) {
+    error(`expected JSON { ok: true }, got ${excerpt}`);
   }
+  return `ok=${body?.ok} service=${body?.service ?? "n/a"}`;
+}
+
+function checkReady(body, error, excerpt) {
+  if (body?.ready !== true) {
+    error(`expected JSON { ready: true }, got ${excerpt}`);
+  }
+  if (!Array.isArray(body?.missingMigrations)) {
+    return `ready=${body?.ready}`;
+  }
+  if (body.missingMigrations.length > 0) {
+    error(`missing migrations reported: ${body.missingMigrations.join(", ")}`);
+  }
+  return `ready=${body.ready} migrations=${body.migrationsApplied}/${body.migrationsExpected}`;
+}
+
+function checkAuthConfig(body, error) {
+  if (!VALID_DEPLOYMENT_MODES.includes(body?.deploymentMode)) {
+    error(`unexpected deploymentMode=${JSON.stringify(body?.deploymentMode)}`);
+  }
+  for (const flag of ["bootstrapped", "allowSignups"]) {
+    if (typeof body?.[flag] !== "boolean") {
+      error(`expected boolean ${flag}`);
+    }
+  }
+  if (!VALID_SEARCH_MODES.includes(body?.searchEncryptionMode)) {
+    error(`unexpected searchEncryptionMode=${JSON.stringify(body?.searchEncryptionMode)}`);
+  }
+  return `mode=${body?.deploymentMode} bootstrapped=${body?.bootstrapped} search=${body?.searchEncryptionMode}`;
+}
+
+function checkSpaShell({ headers, text, error }) {
+  const contentType = headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("text/html")) {
+    error(`expected Content-Type text/html, got ${JSON.stringify(contentType)}`);
+  }
+  const scripts = [...text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  const inline = scripts.filter(
+    ([, attrs, body]) => !/\bsrc\s*=/.test(attrs) || body.trim().length > 0,
+  );
+  if (inline.length > 0) {
+    error("SPA HTML contains an inline <script> tag, violating strict CSP.");
+  }
+  if (!text.includes('<script src="/theme-init.js"></script>')) {
+    error('SPA HTML is missing external <script src="/theme-init.js"></script>.');
+  }
+  return `html=${text.length}B inlineScripts=${inline.length}`;
 }
 
 async function main() {
-  const { baseUrl, readyToken, timeoutMs } = parseArgs(process.argv.slice(2));
-  const failures = [];
-  const results = [];
-
-  // 1. GET /api/health
-  {
-    const endpoint = "GET /api/health";
-    const { response, text, latencyMs } = await fetchEndpoint(
-      baseUrl,
-      "/api/health",
-      { headers: { Accept: "application/json" } },
-      timeoutMs,
-    );
-    const errs = [];
-    if (response.status !== 200) {
-      errs.push(`${endpoint}: expected HTTP 200, got ${response.status}`);
-    }
-    errs.push(
-      ...assertSecurityHeaders(endpoint, response.headers, {
-        requireRequestId: true,
-        requireNoStore: true,
-      }),
-    );
-    const json = parseJsonSafe(endpoint, text);
-    if (!json.ok) {
-      errs.push(json.error);
-    } else if (json.value?.ok !== true) {
-      errs.push(`${endpoint}: expected JSON { ok: true }, got ${text.slice(0, 200)}`);
-    }
-    failures.push(...errs);
-    results.push({
-      endpoint,
-      status: response.status,
-      latencyMs,
-      detail: json.ok
-        ? `ok=${json.value?.ok} service=${json.value?.service ?? "n/a"}`
-        : "invalid JSON",
-      passed: errs.length === 0,
-    });
-  }
-
-  // 2. GET /api/ready
-  {
-    const endpoint = "GET /api/ready";
-    const headers = { Accept: "application/json" };
-    if (readyToken) {
-      headers.Authorization = `Bearer ${readyToken}`;
-    }
-    const { response, text, latencyMs } = await fetchEndpoint(
-      baseUrl,
-      "/api/ready",
-      { headers },
-      timeoutMs,
-    );
-    const errs = [];
-    if (response.status !== 200) {
-      errs.push(`${endpoint}: expected HTTP 200, got ${response.status}`);
-    }
-    errs.push(
-      ...assertSecurityHeaders(endpoint, response.headers, {
-        requireRequestId: true,
-        requireNoStore: true,
-      }),
-    );
-    const json = parseJsonSafe(endpoint, text);
-    let detail = "invalid JSON";
-    if (!json.ok) {
-      errs.push(json.error);
-    } else {
-      if (json.value?.ready !== true) {
-        errs.push(`${endpoint}: expected JSON { ready: true }, got ${text.slice(0, 200)}`);
-      }
-      if (Array.isArray(json.value?.missingMigrations)) {
-        if (json.value.missingMigrations.length > 0) {
-          errs.push(
-            `${endpoint}: missing migrations reported: ${json.value.missingMigrations.join(", ")}`,
-          );
-        }
-        detail = `ready=${json.value.ready} migrations=${json.value.migrationsApplied}/${json.value.migrationsExpected}`;
-      } else {
-        detail = `ready=${json.value?.ready}`;
-      }
-    }
-    failures.push(...errs);
-    results.push({
-      endpoint,
-      status: response.status,
-      latencyMs,
-      detail,
-      passed: errs.length === 0,
-    });
-  }
-
-  // 3. GET /api/auth/config
-  {
-    const endpoint = "GET /api/auth/config";
-    const { response, text, latencyMs } = await fetchEndpoint(
-      baseUrl,
-      "/api/auth/config",
-      { headers: { Accept: "application/json" } },
-      timeoutMs,
-    );
-    const errs = [];
-    if (response.status !== 200) {
-      errs.push(`${endpoint}: expected HTTP 200, got ${response.status}`);
-    }
-    errs.push(
-      ...assertSecurityHeaders(endpoint, response.headers, {
-        requireRequestId: true,
-        requireNoStore: true,
-      }),
-    );
-    const json = parseJsonSafe(endpoint, text);
-    let detail = "invalid JSON";
-    if (!json.ok) {
-      errs.push(json.error);
-    } else {
-      const cfg = json.value;
-      if (!VALID_DEPLOYMENT_MODES.has(cfg?.deploymentMode)) {
-        errs.push(`${endpoint}: unexpected deploymentMode=${JSON.stringify(cfg?.deploymentMode)}`);
-      }
-      if (typeof cfg?.bootstrapped !== "boolean") {
-        errs.push(`${endpoint}: expected boolean bootstrapped`);
-      }
-      if (typeof cfg?.allowSignups !== "boolean") {
-        errs.push(`${endpoint}: expected boolean allowSignups`);
-      }
-      if (!VALID_SEARCH_MODES.has(cfg?.searchEncryptionMode)) {
-        errs.push(
-          `${endpoint}: unexpected searchEncryptionMode=${JSON.stringify(cfg?.searchEncryptionMode)}`,
-        );
-      }
-      detail = `mode=${cfg?.deploymentMode} bootstrapped=${cfg?.bootstrapped} search=${cfg?.searchEncryptionMode}`;
-    }
-    failures.push(...errs);
-    results.push({
-      endpoint,
-      status: response.status,
-      latencyMs,
-      detail,
-      passed: errs.length === 0,
-    });
-  }
-
-  // 4. GET / (SPA HTML shell)
-  {
-    const endpoint = "GET /";
-    const { response, text, latencyMs } = await fetchEndpoint(
-      baseUrl,
-      "/",
-      { headers: { Accept: "text/html" } },
-      timeoutMs,
-    );
-    const errs = [];
-    if (response.status !== 200) {
-      errs.push(`${endpoint}: expected HTTP 200, got ${response.status}`);
-    }
-    const contentType = response.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("text/html")) {
-      errs.push(`${endpoint}: expected Content-Type text/html, got ${JSON.stringify(contentType)}`);
-    }
-    errs.push(
-      ...assertSecurityHeaders(endpoint, response.headers, {
-        requireRequestId: false,
-        requireNoStore: false,
-      }),
-    );
-    errs.push(...assertNoInlineScripts(text));
-    failures.push(...errs);
-    results.push({
-      endpoint,
-      status: response.status,
-      latencyMs,
-      detail: `html=${text.length}B inlineScripts=0`,
-      passed: errs.length === 0,
-    });
-  }
+  const { baseUrl, readyToken, timeoutMs } = readOptions();
+  const json = { Accept: "application/json" };
+  const probes = [
+    { path: "/api/health", headers: json, check: apiCheck(checkHealth) },
+    {
+      path: "/api/ready",
+      headers: readyToken ? { ...json, Authorization: `Bearer ${readyToken}` } : json,
+      check: apiCheck(checkReady),
+    },
+    { path: "/api/auth/config", headers: json, check: apiCheck(checkAuthConfig) },
+    { path: "/", headers: { Accept: "text/html" }, check: checkSpaShell },
+  ];
 
   console.log(`\n[smoke] Target: ${baseUrl}`);
-  for (const row of results) {
-    const tag = row.passed ? "PASS" : "FAIL";
+  const failures = [];
+  for (const { path, headers, check } of probes) {
+    const endpoint = `GET ${path}`;
+    const errors = [];
+    const error = (message) => errors.push(`${endpoint}: ${message}`);
+
+    const startedAt = Date.now();
+    const response = await fetch(`${baseUrl}${path}`, {
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await response.text();
+    const latencyMs = Date.now() - startedAt;
+
+    if (response.status !== 200) {
+      error(`expected HTTP 200, got ${response.status}`);
+    }
+    checkSecurityHeaders(response.headers, error);
+    const detail = check({ headers: response.headers, text, error });
+
+    failures.push(...errors);
+    const tag = errors.length === 0 ? "PASS" : "FAIL";
     console.log(
-      `  [${tag}] ${row.endpoint.padEnd(22)} HTTP ${String(row.status).padEnd(4)} ${String(row.latencyMs).padStart(4)}ms  (${row.detail})`,
+      `  [${tag}] ${endpoint.padEnd(22)} HTTP ${String(response.status).padEnd(4)} ${String(latencyMs).padStart(4)}ms  (${detail})`,
     );
   }
   console.log("");
@@ -361,7 +223,4 @@ async function main() {
   );
 }
 
-main().catch((err) => {
-  console.error(`[smoke] FAIL: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+main().catch((err) => fail(err instanceof Error ? err.message : String(err)));

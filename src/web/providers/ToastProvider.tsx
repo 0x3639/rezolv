@@ -15,104 +15,57 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
-export type ToastTone = "info" | "success" | "error";
+type ToastTone = "info" | "success" | "error";
 
-export interface ToastOptions {
-  readonly message: string;
-  readonly tone?: ToastTone;
-  /** Auto-dismiss duration in ms. Pass `0` to disable auto-dismiss. */
-  readonly durationMs?: number;
-}
-
-export interface ToastItem {
-  readonly id: string;
+interface ToastItem {
+  readonly id: number;
   readonly message: string;
   readonly tone: ToastTone;
   readonly durationMs: number;
 }
 
-export interface ToastContextValue {
-  readonly toasts: readonly ToastItem[];
-  readonly toast: (options: ToastOptions) => string;
-  readonly info: (message: string, durationMs?: number) => string;
-  readonly success: (message: string, durationMs?: number) => string;
-  readonly error: (message: string, durationMs?: number) => string;
-  readonly dismiss: (id: string) => void;
-  readonly clearAll: () => void;
+interface ToastApi {
+  readonly info: (message: string, durationMs?: number) => void;
+  readonly success: (message: string, durationMs?: number) => void;
+  readonly error: (message: string, durationMs?: number) => void;
 }
 
-export const MAX_VISIBLE_TOASTS = 4;
-const DEFAULT_INFO_DURATION_MS = 5_000;
+const MAX_VISIBLE_TOASTS = 4;
+const DEFAULT_DURATION_MS = 5_000;
 const DEFAULT_ERROR_DURATION_MS = 7_000;
 
-const ToastContext = createContext<ToastContextValue | null>(null);
+const ToastContext = createContext<ToastApi | null>(null);
 
 interface ToastRowProps {
   readonly item: ToastItem;
-  readonly onDismiss: (id: string) => void;
+  readonly onDismiss: (id: number) => void;
 }
 
 function ToastRow({ item, onDismiss }: ToastRowProps): ReactElement {
-  const remainingRef = useRef<number>(item.durationMs);
-  const startedAtRef = useRef<number | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pausedRef = useRef<boolean>(false);
-
-  const clearTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const scheduleTimer = useCallback(() => {
-    if (item.durationMs <= 0 || pausedRef.current) {
-      return;
-    }
-    clearTimer();
-    const wait = Math.max(0, remainingRef.current);
-    startedAtRef.current = Date.now();
-    timerRef.current = setTimeout(() => {
-      onDismiss(item.id);
-    }, wait);
-  }, [clearTimer, item.durationMs, item.id, onDismiss]);
-
-  const pauseTimer = useCallback(() => {
-    if (pausedRef.current || item.durationMs <= 0) {
-      return;
-    }
-    pausedRef.current = true;
-    if (startedAtRef.current !== null) {
-      const elapsed = Date.now() - startedAtRef.current;
-      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
-      startedAtRef.current = null;
-    }
-    clearTimer();
-  }, [clearTimer, item.durationMs]);
-
-  const resumeTimer = useCallback(() => {
-    if (!pausedRef.current || item.durationMs <= 0) {
-      return;
-    }
-    pausedRef.current = false;
-    scheduleTimer();
-  }, [item.durationMs, scheduleTimer]);
+  const [paused, setPaused] = useState(false);
+  const remainingMsRef = useRef(item.durationMs);
 
   useEffect(() => {
-    scheduleTimer();
-    return clearTimer;
-  }, [clearTimer, scheduleTimer]);
+    if (paused) {
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setTimeout(() => onDismiss(item.id), remainingMsRef.current);
+    return () => {
+      clearTimeout(timer);
+      remainingMsRef.current -= Date.now() - startedAt;
+    };
+  }, [item.id, onDismiss, paused]);
 
   return (
     <div
       className={`toast toast-${item.tone}`}
-      data-toast-id={item.id}
-      onMouseEnter={pauseTimer}
-      onMouseLeave={resumeTimer}
-      onFocus={pauseTimer}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          resumeTimer();
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setPaused(false);
         }
       }}
     >
@@ -129,95 +82,52 @@ function ToastRow({ item, onDismiss }: ToastRowProps): ReactElement {
   );
 }
 
-export interface ToastProviderProps {
-  readonly children: ReactNode;
-}
-
-export function ToastProvider({ children }: ToastProviderProps): ReactElement {
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+export function ToastProvider({ children }: { readonly children: ReactNode }): ReactElement {
+  const [toasts, setToasts] = useState<readonly ToastItem[]>([]);
   const nextIdRef = useRef(0);
 
-  const dismiss = useCallback((id: string) => {
+  const dismiss = useCallback((id: number) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const clearAll = useCallback(() => {
-    setToasts([]);
-  }, []);
-
-  const toast = useCallback((options: ToastOptions): string => {
-    const id = `toast-${++nextIdRef.current}`;
-    const tone: ToastTone = options.tone ?? "info";
-    const durationMs =
-      options.durationMs !== undefined
-        ? options.durationMs
-        : tone === "error"
-          ? DEFAULT_ERROR_DURATION_MS
-          : DEFAULT_INFO_DURATION_MS;
-
-    const nextItem: ToastItem = {
-      id,
-      message: options.message,
-      tone,
-      durationMs,
+  // Consumers get the functions only, so a toast appearing does not re-render every page using it.
+  const toastApi = useMemo<ToastApi>(() => {
+    const show = (tone: ToastTone, message: string, durationMs: number): void => {
+      const item = { id: ++nextIdRef.current, tone, message, durationMs };
+      setToasts((prev) => [...prev, item].slice(-MAX_VISIBLE_TOASTS));
     };
-
-    setToasts((prev) => {
-      const updated = [...prev, nextItem];
-      return updated.length > MAX_VISIBLE_TOASTS
-        ? updated.slice(updated.length - MAX_VISIBLE_TOASTS)
-        : updated;
-    });
-    return id;
+    return {
+      info: (message, durationMs = DEFAULT_DURATION_MS) => show("info", message, durationMs),
+      success: (message, durationMs = DEFAULT_DURATION_MS) => show("success", message, durationMs),
+      error: (message, durationMs = DEFAULT_ERROR_DURATION_MS) =>
+        show("error", message, durationMs),
+    };
   }, []);
 
-  const info = useCallback(
-    (message: string, durationMs?: number) => toast({ message, tone: "info", durationMs }),
-    [toast],
-  );
-
-  const success = useCallback(
-    (message: string, durationMs?: number) => toast({ message, tone: "success", durationMs }),
-    [toast],
-  );
-
-  const error = useCallback(
-    (message: string, durationMs?: number) => toast({ message, tone: "error", durationMs }),
-    [toast],
-  );
-
-  const value = useMemo<ToastContextValue>(
-    () => ({ toasts, toast, info, success, error, dismiss, clearAll }),
-    [toasts, toast, info, success, error, dismiss, clearAll],
-  );
-
-  const politeToasts = toasts.filter((t) => t.tone !== "error");
-  const assertiveToasts = toasts.filter((t) => t.tone === "error");
-
-  const viewport = (
-    <div className="toast-viewport" data-testid="toast-viewport">
-      <div className="toast-region" role="status" aria-live="polite" aria-atomic="false">
-        {politeToasts.map((item) => (
-          <ToastRow key={item.id} item={item} onDismiss={dismiss} />
-        ))}
-      </div>
-      <div className="toast-region" role="alert" aria-live="assertive" aria-atomic="false">
-        {assertiveToasts.map((item) => (
-          <ToastRow key={item.id} item={item} onDismiss={dismiss} />
-        ))}
-      </div>
-    </div>
-  );
+  const renderToasts = (isError: boolean): ReactElement[] =>
+    toasts
+      .filter((item) => (item.tone === "error") === isError)
+      .map((item) => <ToastRow key={item.id} item={item} onDismiss={dismiss} />);
 
   return (
-    <ToastContext.Provider value={value}>
+    <ToastContext.Provider value={toastApi}>
       {children}
-      {typeof document !== "undefined" ? createPortal(viewport, document.body) : null}
+      {createPortal(
+        <div className="toast-viewport" data-testid="toast-viewport">
+          <div className="toast-region" role="status" aria-live="polite" aria-atomic="false">
+            {renderToasts(false)}
+          </div>
+          <div className="toast-region" role="alert" aria-live="assertive" aria-atomic="false">
+            {renderToasts(true)}
+          </div>
+        </div>,
+        document.body,
+      )}
     </ToastContext.Provider>
   );
 }
 
-export function useToast(): ToastContextValue {
+export function useToast(): ToastApi {
   const ctx = useContext(ToastContext);
   if (!ctx) {
     throw new Error("useToast must be used within a ToastProvider.");

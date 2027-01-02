@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useEffect, useRef } from "react";
+import { useEffect, useEffectEvent } from "react";
 import {
   isEditableTarget,
   isKeyboardEventConsumed,
   isModalDialogOpen,
+  isSingleKeySuppressed,
   markKeyboardEventConsumed,
 } from "./useChords";
 
-export interface UseInboxShortcutsOptions {
-  readonly enabled?: boolean;
+interface UseInboxShortcutsOptions {
   readonly ticketIds: readonly string[];
   readonly selectedTicketId: string | null;
   readonly onSelectTicket: (ticketId: string) => void;
@@ -22,20 +22,24 @@ export interface UseInboxShortcutsOptions {
   readonly onSend?: () => void;
 }
 
+/** Typing in a field that is not part of the reply composer, e.g. ticket search. */
+function isEditingOutsideComposer(target: EventTarget | null): boolean {
+  return isEditableTarget(target) && (target as HTMLElement).closest(".composer") === null;
+}
+
 /**
  * Shared Inbox keyboard triage shortcuts (Spec 03 §2.3):
  * - `/` focus ticket search input
- * - `j` / `k` move down / up in ticket ledger (`j` selects index 0 when none selected!)
+ * - `j` / `k` move down / up in the ticket ledger, starting at the first ticket
  * - `r` switch composer to Reply & focus
  * - `p` switch composer to Internal Note & focus
  * - `z` open Snooze popover for active ticket
  * - `Escape` close active panel/popover or return to mobile list
  * - `Cmd/Ctrl + Enter` submit active composer message
  *
- * Strictly honors `isEditableTarget`, `isModalDialogOpen`, and `isKeyboardEventConsumed` (`WeakSet`).
+ * None of them act behind an open dialog, and only the last two act while typing.
  */
 export function useInboxShortcuts({
-  enabled = true,
   ticketIds,
   selectedTicketId,
   onSelectTicket,
@@ -46,170 +50,62 @@ export function useInboxShortcuts({
   onEscape,
   onSend,
 }: UseInboxShortcutsOptions): void {
-  const latestRef = useRef({
-    ticketIds,
-    selectedTicketId,
-    onSelectTicket,
-    onFocusSearch,
-    onReply,
-    onInternalNote,
-    onSnooze,
-    onEscape,
-    onSend,
+  const moveSelection = (offset: 1 | -1) => {
+    const index = selectedTicketId ? ticketIds.indexOf(selectedTicketId) : -1;
+    const nextIndex =
+      index === -1 ? 0 : Math.max(0, Math.min(index + offset, ticketIds.length - 1));
+    const target = ticketIds[nextIndex];
+    return target ? () => onSelectTicket(target) : undefined;
+  };
+
+  const resolveAction = useEffectEvent((event: KeyboardEvent): (() => void) | undefined => {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key === "Enter") {
+      return selectedTicketId && !isModalDialogOpen() && !isEditingOutsideComposer(event.target)
+        ? onSend
+        : undefined;
+    }
+    if (event.key === "Escape") {
+      return isModalDialogOpen() ? undefined : onEscape;
+    }
+    if (isSingleKeySuppressed(event)) {
+      return undefined;
+    }
+    switch (event.key.toLowerCase()) {
+      case "/":
+        return onFocusSearch;
+      case "j":
+        return moveSelection(1);
+      case "k":
+        return moveSelection(-1);
+      case "r":
+        return selectedTicketId ? onReply : undefined;
+      case "p":
+        return selectedTicketId ? onInternalNote : undefined;
+      case "z":
+        return selectedTicketId ? onSnooze : undefined;
+      default:
+        return undefined;
+    }
   });
 
   useEffect(() => {
-    latestRef.current = {
-      ticketIds,
-      selectedTicketId,
-      onSelectTicket,
-      onFocusSearch,
-      onReply,
-      onInternalNote,
-      onSnooze,
-      onEscape,
-      onSend,
-    };
-  }, [
-    ticketIds,
-    selectedTicketId,
-    onSelectTicket,
-    onFocusSearch,
-    onReply,
-    onInternalNote,
-    onSnooze,
-    onEscape,
-    onSend,
-  ]);
-
-  useEffect(() => {
-    if (!enabled || typeof window === "undefined") {
-      return;
-    }
-
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isKeyboardEventConsumed(event)) {
         return;
       }
-
-      const current = latestRef.current;
-
-      // Cmd/Ctrl + Enter sends the active composer reply even when focus is inside the editor,
-      // unless a modal dialog is open above the workspace.
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key === "Enter") {
-        if (isModalDialogOpen() || !current.selectedTicketId || !current.onSend) {
-          return;
-        }
+      const action = resolveAction(event);
+      if (!action) {
+        return;
+      }
+      // Escape keeps its native behaviour, such as clearing a search field.
+      if (event.key !== "Escape") {
         event.preventDefault();
-        markKeyboardEventConsumed(event);
-        current.onSend();
-        return;
       }
-
-      if (event.key === "Escape") {
-        if (isModalDialogOpen()) {
-          return;
-        }
-        if (current.onEscape) {
-          markKeyboardEventConsumed(event);
-          current.onEscape();
-        }
-        return;
-      }
-
-      // Suppress all single-key triage shortcuts when modifiers are held, focus is editable,
-      // or any modal/alertdialog is mounted.
-      if (
-        event.metaKey ||
-        event.ctrlKey ||
-        event.altKey ||
-        isEditableTarget(event.target) ||
-        isModalDialogOpen()
-      ) {
-        return;
-      }
-
-      if (event.key === "/") {
-        if (!current.onFocusSearch) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        current.onFocusSearch();
-        return;
-      }
-
-      const lower = event.key.toLowerCase();
-
-      if (lower === "j") {
-        if (current.ticketIds.length === 0) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        const currentIndex = current.selectedTicketId
-          ? current.ticketIds.indexOf(current.selectedTicketId)
-          : -1;
-        // When no ticket is selected (index === -1), `j` selects index 0 (first ticket)
-        const nextIndex =
-          currentIndex === -1 ? 0 : Math.min(currentIndex + 1, current.ticketIds.length - 1);
-        const target = current.ticketIds[nextIndex];
-        if (target) {
-          current.onSelectTicket(target);
-        }
-        return;
-      }
-
-      if (lower === "k") {
-        if (current.ticketIds.length === 0) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        const currentIndex = current.selectedTicketId
-          ? current.ticketIds.indexOf(current.selectedTicketId)
-          : -1;
-        const nextIndex = currentIndex <= 0 ? 0 : currentIndex - 1;
-        const target = current.ticketIds[nextIndex];
-        if (target) {
-          current.onSelectTicket(target);
-        }
-        return;
-      }
-
-      if (lower === "r") {
-        if (!current.selectedTicketId || !current.onReply) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        current.onReply();
-        return;
-      }
-
-      if (lower === "p") {
-        if (!current.selectedTicketId || !current.onInternalNote) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        current.onInternalNote();
-        return;
-      }
-
-      if (lower === "z") {
-        if (!current.selectedTicketId || !current.onSnooze) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        current.onSnooze();
-      }
+      markKeyboardEventConsumed(event);
+      action();
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [enabled]);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 }

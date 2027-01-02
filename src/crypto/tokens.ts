@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
+import * as z from "zod";
 import { ValidationError } from "../shared/errors";
+import { tryParseJson } from "../shared/json";
 import { CSAT_RATINGS, type CsatRating } from "../shared/types";
 import {
   concatBytes,
@@ -26,7 +28,6 @@ const CSRF_TOKEN_BYTES = 32; // 256 bits -> 43 base64url chars
 const ONE_TIME_TOKEN_BYTES = 32; // 256 bits -> 43 base64url chars
 const API_KEY_RANDOM_BYTES = 24; // 192 bits -> exact 32 base64url chars
 const API_KEY_DISPLAY_SUFFIX_CHARS = 4;
-const HMAC_SHA256_BYTES = 32;
 const REPLY_TO_TAG_BYTES = 10; // 80 bits -> exact 16 lowercase base32 chars
 
 const API_KEY_REGEX = /^rzv_live_[A-Za-z0-9_-]{32}$/;
@@ -34,6 +35,7 @@ const SAFE_TOKEN_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 const POSITIVE_INT_REGEX = /^[1-9][0-9]{0,14}$/;
 const NON_NEGATIVE_INT_REGEX = /^(?:0|[1-9][0-9]{0,14})$/;
 const REPLY_TO_TAG_REGEX = /^[a-z2-7]{16}$/;
+const CSAT_RATING_REGEX = /^[135]$/;
 const LOWER_HEX_64_REGEX = /^[0-9a-f]{64}$/;
 const MAX_WEBHOOK_V1_SIGNATURES = 8;
 
@@ -48,6 +50,32 @@ function randomBase64Url(byteLength: number): string {
 async function hmacSha256(key: CryptoKey, data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const mac = await crypto.subtle.sign("HMAC", key, toArrayBufferBytes(data));
   return new Uint8Array(mac);
+}
+
+/** Signs `input` and returns the signature as unpadded base64url. */
+async function sign(key: CryptoKey, input: string): Promise<string> {
+  return encodeBase64Url(await hmacSha256(key, utf8Encode(input)));
+}
+
+/** Checks a base64url signature over `input` in constant time. Undecodable signatures never match. */
+async function signatureMatches(
+  key: CryptoKey,
+  input: string,
+  signature: string,
+): Promise<boolean> {
+  try {
+    const presented = decodeBase64Url(signature);
+    return timingSafeEqualBytes(presented, await hmacSha256(key, utf8Encode(input)));
+  } catch (err: unknown) {
+    if (err instanceof RangeError) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+function isSafeTokenId(value: unknown): value is string {
+  return typeof value === "string" && SAFE_TOKEN_ID_REGEX.test(value);
 }
 
 function assertNonEmptyString(value: unknown, fieldName: string): string {
@@ -71,8 +99,7 @@ export function generateSessionToken(): string {
  */
 export async function hashSessionToken(keyring: Keyring, rawToken: string): Promise<string> {
   assertNonEmptyString(rawToken, "rawToken");
-  const key = await keyring.getSessionTokenKey();
-  return encodeBase64Url(await hmacSha256(key, utf8Encode(rawToken)));
+  return sign(await keyring.getSessionTokenKey(), rawToken);
 }
 
 /**
@@ -87,8 +114,7 @@ export function generateCsrfToken(): string {
  */
 export async function hashCsrfToken(keyring: Keyring, rawToken: string): Promise<string> {
   assertNonEmptyString(rawToken, "rawToken");
-  const key = await keyring.getCsrfTokenKey();
-  return encodeBase64Url(await hmacSha256(key, utf8Encode(rawToken)));
+  return sign(await keyring.getCsrfTokenKey(), rawToken);
 }
 
 /**
@@ -121,8 +147,7 @@ export function extractApiKeyPrefix(rawApiKey: string): string {
  */
 export async function hashApiKey(keyring: Keyring, rawApiKey: string): Promise<string> {
   assertNonEmptyString(rawApiKey, "rawApiKey");
-  const key = await keyring.getApiKeyHashKey();
-  return encodeBase64Url(await hmacSha256(key, utf8Encode(rawApiKey)));
+  return sign(await keyring.getApiKeyHashKey(), rawApiKey);
 }
 
 /**
@@ -147,8 +172,7 @@ export async function hashInviteOrResetToken(
     throw new ValidationError('Token purpose must be "invite" or "reset".');
   }
   assertNonEmptyString(rawToken, "rawToken");
-  const key = await keyring.getAuthTokenKey();
-  return encodeBase64Url(await hmacSha256(key, utf8Encode(`${purpose}:${rawToken}`)));
+  return sign(await keyring.getAuthTokenKey(), `${purpose}:${rawToken}`);
 }
 
 // --- Signed Attachment Upload Intent Tokens ---
@@ -164,6 +188,17 @@ export interface UploadIntentPayload {
 
 const UPLOAD_INTENT_TOKEN_VERSION = 1;
 
+const tokenField = z.string().min(1);
+const uploadIntentTupleSchema = z.tuple([
+  z.literal(UPLOAD_INTENT_TOKEN_VERSION),
+  tokenField,
+  tokenField,
+  tokenField,
+  tokenField,
+  tokenField,
+  z.int().positive(),
+]);
+
 /**
  * Signs an attachment upload intent token binding `intentId`, `organizationId`, `ticketId`,
  * `userId`, `objectKey`, and `expiresAt` (ms) using `uploadIntentKey`.
@@ -172,31 +207,23 @@ export async function signUploadIntentToken(
   keyring: Keyring,
   payload: UploadIntentPayload,
 ): Promise<string> {
-  assertNonEmptyString(payload.intentId, "intentId");
-  assertNonEmptyString(payload.organizationId, "organizationId");
-  assertNonEmptyString(payload.ticketId, "ticketId");
-  assertNonEmptyString(payload.userId, "userId");
-  assertNonEmptyString(payload.objectKey, "objectKey");
-  if (!Number.isSafeInteger(payload.expiresAt) || payload.expiresAt <= 0) {
-    throw new ValidationError("expiresAt must be a positive integer timestamp.");
+  const tuple = uploadIntentTupleSchema.safeParse([
+    UPLOAD_INTENT_TOKEN_VERSION,
+    payload.intentId,
+    payload.organizationId,
+    payload.ticketId,
+    payload.userId,
+    payload.objectKey,
+    payload.expiresAt,
+  ]);
+  if (!tuple.success) {
+    throw new ValidationError(
+      "Upload intent needs non-empty ids, an object key and a positive integer expiresAt.",
+    );
   }
 
-  const encodedPayload = encodeBase64Url(
-    utf8Encode(
-      JSON.stringify([
-        UPLOAD_INTENT_TOKEN_VERSION,
-        payload.intentId,
-        payload.organizationId,
-        payload.ticketId,
-        payload.userId,
-        payload.objectKey,
-        payload.expiresAt,
-      ]),
-    ),
-  );
-  const key = await keyring.getUploadIntentKey();
-  const sig = encodeBase64Url(await hmacSha256(key, utf8Encode(encodedPayload)));
-  return `${encodedPayload}.${sig}`;
+  const encodedPayload = encodeBase64Url(utf8Encode(JSON.stringify(tuple.data)));
+  return `${encodedPayload}.${await sign(await keyring.getUploadIntentKey(), encodedPayload)}`;
 }
 
 /**
@@ -211,82 +238,26 @@ export async function verifyUploadIntentToken(
   if (typeof token !== "string" || !Number.isFinite(nowMs)) {
     return null;
   }
-  const parts = token.split(".");
-  if (parts.length !== 2) {
+  const [encodedPayload = "", signature = "", ...rest] = token.split(".");
+  if (rest.length > 0 || encodedPayload.length === 0) {
     return null;
   }
-  const [encodedPayload, sigB64] = parts as [string, string];
-  if (encodedPayload.length === 0 || sigB64.length === 0) {
-    return null;
-  }
-
-  let presentedSig: Uint8Array<ArrayBuffer>;
-  try {
-    presentedSig = decodeBase64Url(sigB64);
-  } catch {
-    return null;
-  }
-  if (presentedSig.byteLength !== HMAC_SHA256_BYTES) {
+  if (!(await signatureMatches(await keyring.getUploadIntentKey(), encodedPayload, signature))) {
     return null;
   }
 
-  const key = await keyring.getUploadIntentKey();
-  const expectedSig = await hmacSha256(key, utf8Encode(encodedPayload));
-  if (!timingSafeEqualBytes(presentedSig, expectedSig)) {
+  // The signature is valid, so the payload is one this keyring encoded: decoding cannot throw.
+  const tuple = uploadIntentTupleSchema.safeParse(
+    tryParseJson(utf8Decode(decodeBase64Url(encodedPayload))),
+  );
+  if (!tuple.success) {
     return null;
   }
-
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(utf8Decode(decodeBase64Url(encodedPayload)));
-  } catch {
-    return null;
-  }
-
-  if (!Array.isArray(decoded) || decoded.length !== 7) {
-    return null;
-  }
-
-  const [version, intentId, organizationId, ticketId, userId, objectKey, expiresAt] = decoded as [
-    unknown,
-    unknown,
-    unknown,
-    unknown,
-    unknown,
-    unknown,
-    unknown,
-  ];
-  if (
-    version !== UPLOAD_INTENT_TOKEN_VERSION ||
-    typeof intentId !== "string" ||
-    intentId.length === 0 ||
-    typeof organizationId !== "string" ||
-    organizationId.length === 0 ||
-    typeof ticketId !== "string" ||
-    ticketId.length === 0 ||
-    typeof userId !== "string" ||
-    userId.length === 0 ||
-    typeof objectKey !== "string" ||
-    objectKey.length === 0 ||
-    typeof expiresAt !== "number" ||
-    !Number.isSafeInteger(expiresAt) ||
-    expiresAt <= 0
-  ) {
-    return null;
-  }
-
+  const [, intentId, organizationId, ticketId, userId, objectKey, expiresAt] = tuple.data;
   if (nowMs >= expiresAt) {
     return null;
   }
-
-  return {
-    intentId,
-    organizationId,
-    ticketId,
-    userId,
-    objectKey,
-    expiresAt,
-  };
+  return { intentId, organizationId, ticketId, userId, objectKey, expiresAt };
 }
 
 // --- Signed Expirable CSAT Tokens ---
@@ -310,10 +281,10 @@ export interface CsatTokenPayload {
  * with a default 30-day TTL and strict rating validation (`1 | 3 | 5`).
  */
 export async function signCsatToken(keyring: Keyring, input: SignCsatTokenInput): Promise<string> {
-  if (typeof input.ticketId !== "string" || !SAFE_TOKEN_ID_REGEX.test(input.ticketId)) {
+  if (!isSafeTokenId(input.ticketId)) {
     throw new ValidationError("CSAT ticketId must match safe identifier characters.");
   }
-  if (typeof input.rating !== "number" || !VALID_CSAT_RATINGS.has(input.rating)) {
+  if (!VALID_CSAT_RATINGS.has(input.rating)) {
     throw new ValidationError("CSAT rating must be one of 1, 3, or 5.");
   }
 
@@ -334,9 +305,7 @@ export async function signCsatToken(keyring: Keyring, input: SignCsatTokenInput)
   }
 
   const signingInput = `${input.ticketId}.${input.rating}.${expiresAtSec}`;
-  const key = await keyring.getCsatTokenKey();
-  const sig = encodeBase64Url(await hmacSha256(key, utf8Encode(signingInput)));
-  return `${signingInput}.${sig}`;
+  return `${signingInput}.${await sign(await keyring.getCsatTokenKey(), signingInput)}`;
 }
 
 /**
@@ -351,48 +320,26 @@ export async function verifyCsatToken(
   if (typeof token !== "string" || !Number.isFinite(nowSec)) {
     return null;
   }
-  const parts = token.split(".");
-  if (parts.length !== 4) {
+  const [ticketId = "", rating = "", expStr = "", signature = "", ...rest] = token.split(".");
+  if (
+    rest.length > 0 ||
+    !isSafeTokenId(ticketId) ||
+    !CSAT_RATING_REGEX.test(rating) ||
+    !POSITIVE_INT_REGEX.test(expStr)
+  ) {
     return null;
   }
-  const [ticketId, ratingStr, expStr, sigB64] = parts as [string, string, string, string];
-  if (!SAFE_TOKEN_ID_REGEX.test(ticketId)) {
-    return null;
-  }
-  if (ratingStr !== "1" && ratingStr !== "3" && ratingStr !== "5") {
-    return null;
-  }
-  if (!POSITIVE_INT_REGEX.test(expStr)) {
-    return null;
-  }
-
-  let presentedSig: Uint8Array<ArrayBuffer>;
-  try {
-    presentedSig = decodeBase64Url(sigB64);
-  } catch {
-    return null;
-  }
-  if (presentedSig.byteLength !== HMAC_SHA256_BYTES) {
+  const signingInput = `${ticketId}.${rating}.${expStr}`;
+  if (!(await signatureMatches(await keyring.getCsatTokenKey(), signingInput, signature))) {
     return null;
   }
 
-  const signingInput = `${ticketId}.${ratingStr}.${expStr}`;
-  const key = await keyring.getCsatTokenKey();
-  const expectedSig = await hmacSha256(key, utf8Encode(signingInput));
-  if (!timingSafeEqualBytes(presentedSig, expectedSig)) {
-    return null;
-  }
-
+  // POSITIVE_INT_REGEX caps the expiry at 15 digits, so it is always a safe integer.
   const expiresAtSec = Number(expStr);
-  if (!Number.isSafeInteger(expiresAtSec) || nowSec >= expiresAtSec) {
+  if (nowSec >= expiresAtSec) {
     return null;
   }
-
-  return {
-    ticketId,
-    rating: Number(ratingStr) as CsatRating,
-    expiresAtSec,
-  };
+  return { ticketId, rating: Number(rating) as CsatRating, expiresAtSec };
 }
 
 // --- Signed 80-Bit Base32 Inbound Reply-To Tags ---
@@ -406,12 +353,7 @@ export async function signReplyToTag(
   organizationId: string,
   ticketId: string,
 ): Promise<string> {
-  if (
-    typeof organizationId !== "string" ||
-    !SAFE_TOKEN_ID_REGEX.test(organizationId) ||
-    typeof ticketId !== "string" ||
-    !SAFE_TOKEN_ID_REGEX.test(ticketId)
-  ) {
+  if (!isSafeTokenId(organizationId) || !isSafeTokenId(ticketId)) {
     throw new ValidationError("Reply-To tag requires safe non-empty organizationId and ticketId.");
   }
   const key = await keyring.getReplyTokenKey();
@@ -428,13 +370,7 @@ export async function verifyReplyToTag(
   ticketId: string,
   tag: string,
 ): Promise<boolean> {
-  if (
-    typeof tag !== "string" ||
-    typeof organizationId !== "string" ||
-    !SAFE_TOKEN_ID_REGEX.test(organizationId) ||
-    typeof ticketId !== "string" ||
-    !SAFE_TOKEN_ID_REGEX.test(ticketId)
-  ) {
+  if (typeof tag !== "string" || !isSafeTokenId(organizationId) || !isSafeTokenId(ticketId)) {
     return false;
   }
   const expected = await signReplyToTag(keyring, organizationId, ticketId);
@@ -510,26 +446,18 @@ export async function verifyWebhookSignature(
   const v1Signatures: string[] = [];
 
   for (const segment of header.split(",")) {
-    const trimmed = segment.trim();
-    if (trimmed.length === 0) {
+    const [key, value = "", ...rest] = segment.trim().split("=");
+    if (rest.length > 0) {
       return false;
     }
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx <= 0) {
-      return false;
-    }
-    const key = trimmed.slice(0, eqIdx);
-    const val = trimmed.slice(eqIdx + 1);
-    if (key === "t") {
-      if (timestampStr !== null || !NON_NEGATIVE_INT_REGEX.test(val)) {
-        return false;
-      }
-      timestampStr = val;
-    } else if (key === "v1") {
-      if (!LOWER_HEX_64_REGEX.test(val) || v1Signatures.length >= MAX_WEBHOOK_V1_SIGNATURES) {
-        return false;
-      }
-      v1Signatures.push(val);
+    if (key === "t" && timestampStr === null && NON_NEGATIVE_INT_REGEX.test(value)) {
+      timestampStr = value;
+    } else if (
+      key === "v1" &&
+      v1Signatures.length < MAX_WEBHOOK_V1_SIGNATURES &&
+      LOWER_HEX_64_REGEX.test(value)
+    ) {
+      v1Signatures.push(value);
     } else {
       return false;
     }
@@ -538,24 +466,15 @@ export async function verifyWebhookSignature(
   if (timestampStr === null || v1Signatures.length === 0) {
     return false;
   }
-
   const timestampSec = Number(timestampStr);
-  if (!Number.isSafeInteger(timestampSec)) {
-    return false;
-  }
-
   if (Math.abs(nowSec - timestampSec) > toleranceSec) {
     return false;
   }
 
   const expectedMac = await computeWebhookMac(secretBytes, timestampSec, rawBody);
   let matched = false;
-  for (const sigHex of v1Signatures) {
-    const candidateMac = decodeHex(sigHex);
-    if (timingSafeEqualBytes(candidateMac, expectedMac)) {
-      matched = true;
-    }
+  for (const signature of v1Signatures) {
+    matched = timingSafeEqualBytes(decodeHex(signature), expectedMac) || matched;
   }
-
   return matched;
 }

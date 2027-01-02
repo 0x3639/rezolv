@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import type { Env } from "../../env";
 import { ERROR_CODES, ServiceMisconfiguredError } from "../../shared/errors";
+import type { MailProviderId } from "../../shared/types";
 import { LocalCaptureTransport } from "./capture";
 import { CloudflareEmailTransport } from "./cloudflare";
 import { CustomHttpTransport } from "./http-custom";
@@ -36,21 +37,16 @@ export interface ResolveMailTransportOptions {
   readonly cloudflareTimeoutMs?: number;
 }
 
-function normalizeSelfHostsList(
-  selfHosts: ReadonlySet<string> | readonly string[] | undefined,
-): string[] | undefined {
-  if (!selfHosts) {
-    return undefined;
-  }
-  return selfHosts instanceof Set ? Array.from(selfHosts) : [...selfHosts];
-}
+const REQUIRED_CONFIG: Readonly<Record<MailProviderId, string>> = {
+  capture: "D1",
+  cloudflare: "the EMAIL send_email binding",
+  "http-resend": "RESEND_API_KEY",
+  "http-postmark": "POSTMARK_SERVER_TOKEN",
+  "http-custom": "MAIL_HTTP_ENDPOINT or MAIL_HTTP_API_KEY",
+};
 
-function nonEmpty(value: string | undefined | null): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+function nonEmpty(value: string | undefined): string | undefined {
+  return value?.trim() || undefined;
 }
 
 /**
@@ -70,95 +66,66 @@ export function resolveMailTransport(
   d1: D1Database | null,
   opts: ResolveMailTransportOptions = {},
 ): OutgoingMailTransport | null {
-  const explicitProvider = nonEmpty(env.MAIL_PROVIDER)?.toLowerCase() ?? null;
+  const organizationId = opts.organizationId ?? null;
   const resendKey = nonEmpty(env.RESEND_API_KEY);
   const postmarkToken = nonEmpty(env.POSTMARK_SERVER_TOKEN);
-  const customEndpoint = nonEmpty(env.MAIL_HTTP_ENDPOINT);
-  const customApiKey = nonEmpty(env.MAIL_HTTP_API_KEY);
-  const customWebhookSecret = nonEmpty(env.MAIL_HTTP_WEBHOOK_SECRET) ?? undefined;
-  const selfHosts = normalizeSelfHostsList(opts.selfHosts);
+  const endpoint = nonEmpty(env.MAIL_HTTP_ENDPOINT);
+  const apiKey = nonEmpty(env.MAIL_HTTP_API_KEY);
 
-  const buildCustomTransport = (endpoint: string, apiKey: string): CustomHttpTransport =>
-    new CustomHttpTransport({
-      endpoint,
-      apiKey,
-      webhookSecret: customWebhookSecret,
-      selfHosts,
-      appUrl: env.APP_URL,
-      additionalSelfHosts: env.ADDITIONAL_SELF_HOSTS,
-      appEnv: env.APP_ENV,
-      allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === "true",
-      allowTestDomains: opts.allowTestDomains === true,
-      fetchFn: opts.fetchFn,
-      dohFetchFn: opts.dohFetchFn,
-    });
+  /** One builder per provider; `null` when its binding or credentials are absent. */
+  const builders: Readonly<Record<MailProviderId, () => OutgoingMailTransport | null>> = {
+    capture: () => new LocalCaptureTransport(d1, organizationId),
+    cloudflare: () =>
+      env.EMAIL ? new CloudflareEmailTransport(env.EMAIL, opts.cloudflareTimeoutMs) : null,
+    "http-resend": () =>
+      resendKey ? new ResendHttpTransport(resendKey, { fetchFn: opts.fetchFn }) : null,
+    "http-postmark": () =>
+      postmarkToken ? new PostmarkHttpTransport(postmarkToken, { fetchFn: opts.fetchFn }) : null,
+    "http-custom": () =>
+      endpoint && apiKey
+        ? new CustomHttpTransport({
+            endpoint,
+            apiKey,
+            webhookSecret: nonEmpty(env.MAIL_HTTP_WEBHOOK_SECRET),
+            selfHosts: opts.selfHosts ? [...opts.selfHosts] : undefined,
+            appUrl: env.APP_URL,
+            additionalSelfHosts: env.ADDITIONAL_SELF_HOSTS,
+            appEnv: env.APP_ENV,
+            allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === "true",
+            allowTestDomains: opts.allowTestDomains === true,
+            fetchFn: opts.fetchFn,
+            dohFetchFn: opts.dohFetchFn,
+          })
+        : null,
+  };
 
-  if (explicitProvider !== null) {
-    switch (explicitProvider) {
-      case "cloudflare": {
-        if (!env.EMAIL) {
-          throw new ServiceMisconfiguredError(
-            'MAIL_PROVIDER is set to "cloudflare" but the EMAIL send_email binding is missing.',
-            ERROR_CODES.PROVIDER_MISCONFIGURED,
-          );
-        }
-        return new CloudflareEmailTransport(env.EMAIL, opts.cloudflareTimeoutMs);
-      }
-      case "http-resend": {
-        if (!resendKey) {
-          throw new ServiceMisconfiguredError(
-            'MAIL_PROVIDER is set to "http-resend" but RESEND_API_KEY is missing.',
-            ERROR_CODES.PROVIDER_MISCONFIGURED,
-          );
-        }
-        return new ResendHttpTransport(resendKey, { fetchFn: opts.fetchFn });
-      }
-      case "http-postmark": {
-        if (!postmarkToken) {
-          throw new ServiceMisconfiguredError(
-            'MAIL_PROVIDER is set to "http-postmark" but POSTMARK_SERVER_TOKEN is missing.',
-            ERROR_CODES.PROVIDER_MISCONFIGURED,
-          );
-        }
-        return new PostmarkHttpTransport(postmarkToken, { fetchFn: opts.fetchFn });
-      }
-      case "http-custom": {
-        if (!customEndpoint || !customApiKey) {
-          throw new ServiceMisconfiguredError(
-            'MAIL_PROVIDER is set to "http-custom" but MAIL_HTTP_ENDPOINT or MAIL_HTTP_API_KEY is missing.',
-            ERROR_CODES.PROVIDER_MISCONFIGURED,
-          );
-        }
-        return buildCustomTransport(customEndpoint, customApiKey);
-      }
-      case "capture": {
-        return new LocalCaptureTransport(d1, opts.organizationId ?? null);
-      }
-      default: {
-        throw new ServiceMisconfiguredError(
-          `Unsupported MAIL_PROVIDER value: "${explicitProvider}".`,
-          ERROR_CODES.PROVIDER_MISCONFIGURED,
-        );
-      }
+  const explicit = nonEmpty(env.MAIL_PROVIDER)?.toLowerCase();
+  if (explicit !== undefined) {
+    if (!Object.hasOwn(builders, explicit)) {
+      throw new ServiceMisconfiguredError(
+        `Unsupported MAIL_PROVIDER value: "${explicit}".`,
+        ERROR_CODES.PROVIDER_MISCONFIGURED,
+      );
     }
+    const provider = explicit as MailProviderId;
+    const transport = builders[provider]();
+    if (!transport) {
+      throw new ServiceMisconfiguredError(
+        `MAIL_PROVIDER is set to "${provider}" but ${REQUIRED_CONFIG[provider]} is missing.`,
+        ERROR_CODES.PROVIDER_MISCONFIGURED,
+      );
+    }
+    return transport;
   }
 
   // Automatic fallback when MAIL_PROVIDER is unset
   if (nonEmpty(env.DEV_MAIL_MODE)?.toLowerCase() === "capture") {
-    return new LocalCaptureTransport(d1, opts.organizationId ?? null);
+    return builders.capture();
   }
-  if (env.EMAIL) {
-    return new CloudflareEmailTransport(env.EMAIL, opts.cloudflareTimeoutMs);
-  }
-  if (resendKey) {
-    return new ResendHttpTransport(resendKey, { fetchFn: opts.fetchFn });
-  }
-  if (postmarkToken) {
-    return new PostmarkHttpTransport(postmarkToken, { fetchFn: opts.fetchFn });
-  }
-  if (customEndpoint && customApiKey) {
-    return buildCustomTransport(customEndpoint, customApiKey);
-  }
-
-  return null;
+  return (
+    builders.cloudflare() ??
+    builders["http-resend"]() ??
+    builders["http-postmark"]() ??
+    builders["http-custom"]()
+  );
 }

@@ -22,7 +22,6 @@ import {
   assertSingleRowChanged,
   createDb,
   enableForeignKeys,
-  isForeignKeyConstraintError,
   isUniqueConstraintError,
   schema,
 } from "../../src/db/client";
@@ -37,13 +36,12 @@ import {
   CSRF_COOKIE_HOST,
   invalidateDeploymentHostsCache,
   NegativeAuthCache,
-  normalizeAuthzInboxId,
   parseCookies,
   requireDualAuth,
   requireMcpAuth,
-  requireOp,
   requirePrincipal,
   requireRole,
+  requireScope,
   requireSession,
   requireSessionAuth,
   resolveCookieConfig,
@@ -53,6 +51,7 @@ import {
   setSessionCookies,
   verifyTurnstile,
 } from "../../src/middleware";
+import { assertInboxAllowedOrNotFound } from "../../src/repos";
 import {
   applyAutomations,
   attemptWebhookDelivery,
@@ -60,7 +59,6 @@ import {
   computeTicketSlaTargets,
   CSAT_UNSENT_SENTINEL,
   emitWebhookEvent,
-  ensureCsatSurvey,
   markCsatSurveySent,
   recordActivity,
   refreshTicketTargets,
@@ -292,7 +290,6 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
       expect(isUniqueConstraintError(uniqueErr)).toBe(true);
       expect(isUniqueConstraintError(uniqueErr, "organizations.slug")).toBe(true);
       expect(isUniqueConstraintError(uniqueErr, "other_table.col")).toBe(false);
-      expect(isForeignKeyConstraintError(uniqueErr)).toBe(false);
 
       // FOREIGN KEY constraint error through raw D1
       let fkErr: unknown = null;
@@ -305,7 +302,7 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
       } catch (err) {
         fkErr = err;
       }
-      expect(isForeignKeyConstraintError(fkErr)).toBe(true);
+      expect(String(fkErr)).toContain("FOREIGN KEY constraint failed");
       expect(isUniqueConstraintError(fkErr)).toBe(false);
 
       // assertSingleRowChanged passes for 1 and throws ConflictError for 0 or 2
@@ -363,7 +360,7 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
             a.get("/api/boom", () => {
               throw new Error("secret_db_password=supersecret alice@example.org");
             });
-            a.get("/api/self-hosts-probe", (c) => {
+            a.post("/api/csat/self-hosts-probe", (c) => {
               return c.json({ selfHosts: Array.from(c.get("selfHosts")).sort() }, 200);
             });
           },
@@ -406,8 +403,8 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
 
       const hostsEnv: Env = { ...env, ADDITIONAL_SELF_HOSTS: "alt.rezolv.help." };
       const hostsRes = await testApp.request(
-        "https://rezolv.help/api/self-hosts-probe",
-        {},
+        "https://rezolv.help/api/csat/self-hosts-probe",
+        { method: "POST" },
         hostsEnv,
       );
       expect(hostsRes.status).toBe(200);
@@ -777,22 +774,15 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
             a.get(
               "/api/v1/inboxes/:inboxId/tickets",
               requireDualAuth,
-              requireOp("ticket_read", (c) => ({
-                organizationId: t.orgId,
-                inboxId: normalizeAuthzInboxId(c.req.param("inboxId")),
-                isInternalNote: false,
-              })),
-              (c) => c.json({ ok: true, method: requirePrincipal(c).authMethod }),
+              requireScope("tickets:read"),
+              (c) => {
+                const principal = requirePrincipal(c);
+                assertInboxAllowedOrNotFound(principal, c.req.param("inboxId"));
+                return c.json({ ok: true, method: principal.authMethod });
+              },
             );
-            a.get(
-              "/api/v1/reports",
-              requireDualAuth,
-              requireOp("report_read", () => ({
-                organizationId: t.orgId,
-                inboxId: t.inboxAId,
-                isInternalNote: false,
-              })),
-              (c) => c.json({ report: true }),
+            a.get("/api/v1/reports", requireDualAuth, requireScope("reports:read"), (c) =>
+              c.json({ report: true }),
             );
             a.post("/api/mcp", requireMcpAuth, (c) =>
               c.json({ mcp: true, apiKeyId: requirePrincipal(c).apiKeyId }),
@@ -1022,7 +1012,6 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
       cache.markInvalid("h2", 1_000);
       expect(cache.has("h1", 2_000)).toBe(true); // refreshes h1 -> h2 is now LRU
       cache.markInvalid("h3", 2_000); // evicts h2
-      expect(cache.size).toBe(2);
       expect(cache.has("h2", 2_000)).toBe(false);
       expect(cache.has("h1", 2_000)).toBe(true);
       expect(cache.has("h3", 2_000)).toBe(true);
@@ -1574,6 +1563,10 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
         snoozeStartedAt: null,
         snoozedTotalMs: 0,
         firstResponseAt: null,
+        firstResponseDueAt: null,
+        resolutionDueAt: null,
+        nextSlaDueAt: null,
+        slaState: "none" as const,
         slaBreachNotifiedAt: null,
         version: 1,
       };
@@ -1624,7 +1617,7 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
       expect(secondRun.appliedActions).toEqual([]);
     });
 
-    it("ensureCsatSurvey honors satisfaction setting, enforces idempotency on ticket_id, and mints verified 30-day rating URLs", async () => {
+    it("reserveCsatSurveyForSend honors satisfaction setting, enforces idempotency on ticket_id, and mints verified 30-day rating URLs", async () => {
       const t = await seedBaseTenant("csat");
       const keyring = createKeyring(env);
       const ticketId = generateId(ID_PREFIXES.ticket);
@@ -1651,7 +1644,7 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
         .run();
 
       // Disabled by default when `satisfaction` setting absent
-      const disabled = await ensureCsatSurvey(env.DB, keyring, {
+      const disabled = await reserveCsatSurveyForSend(env.DB, keyring, {
         organizationId: t.orgId,
         ticketId,
         customerId: t.customerId,
@@ -1661,11 +1654,12 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
       expect(disabled).toEqual({
         enabled: false,
         surveyId: null,
-        created: false,
+        createdNew: false,
+        alreadySent: false,
         alreadyConsumed: false,
         expiresAt: null,
         tokens: null,
-        ratingUrls: null,
+        urls: null,
       });
 
       // Enable satisfaction setting
@@ -1675,7 +1669,7 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
         .bind(t.orgId, JSON.stringify({ enabled: true }), t.now)
         .run();
 
-      const first = await ensureCsatSurvey(env.DB, keyring, {
+      const first = await reserveCsatSurveyForSend(env.DB, keyring, {
         organizationId: t.orgId,
         ticketId,
         customerId: t.customerId,
@@ -1683,11 +1677,11 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
         nowMs: t.now,
       });
       expect(first.enabled).toBe(true);
-      expect(first.created).toBe(true);
+      expect(first.createdNew).toBe(true);
       expect(first.surveyId).toMatch(/^csat_/);
-      expect(first.ratingUrls?.[1]).toBe(`https://rezolv.help/rate/${first.tokens?.[1]}`);
-      expect(first.ratingUrls?.[3]).toBe(`https://rezolv.help/rate/${first.tokens?.[3]}`);
-      expect(first.ratingUrls?.[5]).toBe(`https://rezolv.help/rate/${first.tokens?.[5]}`);
+      expect(first.urls?.[1]).toBe(`https://rezolv.help/rate/${first.tokens?.[1]}`);
+      expect(first.urls?.[3]).toBe(`https://rezolv.help/rate/${first.tokens?.[3]}`);
+      expect(first.urls?.[5]).toBe(`https://rezolv.help/rate/${first.tokens?.[5]}`);
 
       // Verify signed tokens for 1, 3, 5
       for (const rating of [1, 3, 5] as const) {
@@ -1703,15 +1697,15 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
         });
       }
 
-      // Second call is idempotent (same surveyId, created: false, zero duplicate rows)
-      const second = await ensureCsatSurvey(env.DB, keyring, {
+      // Second call is idempotent (same surveyId, createdNew: false, zero duplicate rows)
+      const second = await reserveCsatSurveyForSend(env.DB, keyring, {
         organizationId: t.orgId,
         ticketId,
         customerId: t.customerId,
         appUrl: "https://rezolv.help",
         nowMs: t.now + 5_000,
       });
-      expect(second.created).toBe(false);
+      expect(second.createdNew).toBe(false);
       expect(second.surveyId).toBe(first.surveyId);
       expect(second.expiresAt).toBe(first.expiresAt);
     });
@@ -2094,6 +2088,10 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
           snoozeStartedAt: null,
           snoozedTotalMs: 0,
           firstResponseAt: null,
+          firstResponseDueAt: null,
+          resolutionDueAt: null,
+          nextSlaDueAt: null,
+          slaState: "none" as const,
           slaBreachNotifiedAt: null,
           version: 1,
         },
@@ -2331,6 +2329,10 @@ describe("Phase 3a — DB Client, Security/Auth/Rate-Limit/Turnstile Middleware 
         snoozeStartedAt: null,
         snoozedTotalMs: 0,
         firstResponseAt: null,
+        firstResponseDueAt: null,
+        resolutionDueAt: null,
+        nextSlaDueAt: null,
+        slaState: "none" as const,
         slaBreachNotifiedAt: null,
         version: 1,
       };

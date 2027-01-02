@@ -3,45 +3,31 @@
 
 import { AlertCircle } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { cn } from "../../lib/cn";
+import { getErrorMessage } from "../../lib/api";
 import { Button } from "./Button";
 
-export interface ErrorStateProps {
-  readonly title?: string;
+interface ErrorStateProps {
+  readonly title: string;
   readonly description?: string;
   readonly error?: unknown;
   readonly onRetry?: () => void;
   readonly retryLabel?: string;
   readonly action?: ReactNode;
-  readonly className?: string;
-}
-
-function getErrorMessage(error: unknown): string | undefined {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-  if (typeof error === "string" && error.trim().length > 0) {
-    return error;
-  }
-  return undefined;
 }
 
 export function ErrorState({
-  title = "Something went wrong",
+  title,
   description,
   error,
   onRetry,
   retryLabel = "Try again",
   action,
-  className,
 }: ErrorStateProps): ReactElement {
-  const message = description ?? getErrorMessage(error) ?? "An unexpected error occurred.";
-
   return (
-    <div role="alert" className={cn("error-state", className)}>
+    <div role="alert" className="error-state">
       <AlertCircle size={20} aria-hidden="true" />
       <h2 className="error-state-title">{title}</h2>
-      <p className="error-state-description">{message}</p>
+      <p className="error-state-description">{description ?? getErrorMessage(error)}</p>
       {onRetry || action ? (
         <div className="form-actions">
           {onRetry ? (
@@ -54,4 +40,14 @@ export function ErrorState({
       ) : null}
     </div>
   );
+}
+
+/** `ErrorState` for a failed query, with Retry wired to refetch it. */
+export function QueryError({
+  query,
+  ...props
+}: Omit<ErrorStateProps, "error" | "onRetry"> & {
+  readonly query: { readonly error: unknown; readonly refetch: () => Promise<unknown> };
+}): ReactElement {
+  return <ErrorState {...props} error={query.error} onRetry={() => void query.refetch()} />;
 }

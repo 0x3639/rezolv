@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { assertMasterSecrets, resolveSearchEncryptionMode } from "../crypto";
-import type { Env } from "../env";
+import { resolveDeploymentMode, type Env } from "../env";
 import { DEFAULT_DOH_TIMEOUT_MS, DEFAULT_DOH_URL } from "../security";
-import type { DeploymentMode, MailProviderId } from "../shared/types";
+import type { MailProviderId } from "../shared/types";
 import { resolveMailTransport, type OutgoingMailTransport } from "./transports";
 import { extractDomainFromEmail } from "./utils";
 
@@ -32,16 +32,6 @@ export interface CheckDeploymentReadinessOptions {
   readonly nowMs?: number;
 }
 
-interface DohAnswer {
-  readonly type?: number;
-  readonly data?: string;
-}
-
-interface DohJsonResponse {
-  readonly Status?: number;
-  readonly Answer?: readonly DohAnswer[];
-}
-
 const MAX_DNS_CHECK_DOMAINS = 5;
 const defaultFetch: typeof fetch = (input, init) => fetch(input, init);
 
@@ -49,55 +39,143 @@ function unquoteTxtRecord(raw: string): string {
   return raw.replace(/^"+|"+$/g, "").replace(/"\s*"/g, "");
 }
 
+/** Values of the DNS records, or none when the lookup fails. */
 async function lookupDohRecords(
   name: string,
   recordType: "MX" | "TXT",
   fetchFn: typeof fetch,
   dohUrl: string,
   timeoutMs: number,
-): Promise<{ readonly ok: boolean; readonly values: string[]; readonly error?: string }> {
+): Promise<string[]> {
   try {
-    const url = `${dohUrl}?name=${encodeURIComponent(name)}&type=${recordType}`;
-    const res = await fetchFn(url, {
+    const res = await fetchFn(`${dohUrl}?name=${encodeURIComponent(name)}&type=${recordType}`, {
       method: "GET",
       headers: { Accept: "application/dns-json" },
       redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      return {
-        ok: false,
-        values: [],
-        error: `DoH returned unexpected redirect HTTP ${res.status}`,
-      };
-    }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      return { ok: false, values: [], error: `DoH returned HTTP ${res.status}` };
+      return [];
     }
-    const body = (await res.json()) as DohJsonResponse;
-    const answers = Array.isArray(body.Answer) ? body.Answer : [];
-    const expectedTypeCode = recordType === "MX" ? 15 : 16;
-    const values = answers
-      .filter(
-        (a) => (a.type === undefined || a.type === expectedTypeCode) && typeof a.data === "string",
-      )
-      .map((a) =>
-        recordType === "TXT" ? unquoteTxtRecord(a.data!) : a.data!.trim().toLowerCase(),
-      );
-    return { ok: true, values };
+    const { Answer: answers } = await res.json<{ Answer?: { type?: number; data?: unknown }[] }>();
+    const typeCode = recordType === "MX" ? 15 : 16;
+    return (Array.isArray(answers) ? answers : []).flatMap(({ type = typeCode, data }) => {
+      if (type !== typeCode || typeof data !== "string") {
+        return [];
+      }
+      return recordType === "TXT" ? unquoteTxtRecord(data) : data.trim().toLowerCase();
+    });
   } catch {
-    return { ok: false, values: [], error: "DoH lookup failed or timed out." };
+    return [];
   }
 }
 
-function resolveDeploymentMode(raw: string | undefined): DeploymentMode {
-  if (raw === "invite_only" || raw === "multi_tenant" || raw === "single_tenant") {
-    return raw;
-  }
-  return "single_tenant";
+interface DnsExpectation {
+  /** Part of the check id between `dns.` and the domain. */
+  readonly id: string;
+  readonly name: string;
+  readonly type: "MX" | "TXT";
+  readonly title: string;
+  readonly matches: (value: string) => boolean;
+  readonly presentMessage: string;
+  readonly missingMessage: string;
+  readonly missingStatus: ReadinessCheckStatus;
+  readonly showsFound?: boolean;
 }
+
+const contains =
+  (...parts: readonly string[]) =>
+  (value: string): boolean =>
+    parts.every((part) => value.toLowerCase().includes(part));
+
+function dmarcExpectation(domain: string, example = ""): DnsExpectation {
+  const name = `_dmarc.${domain}`;
+  return {
+    id: "dmarc",
+    name,
+    type: "TXT",
+    title: `DMARC policy (${name})`,
+    matches: contains("v=dmarc1"),
+    presentMessage: `DMARC policy found on ${name}.`,
+    missingMessage: `Advisory: publish a DMARC TXT record on ${name}${example}.`,
+    missingStatus: "advisory",
+  };
+}
+
+/** DNS records that each provider needs on a sending domain. */
+const DNS_EXPECTATIONS: Partial<
+  Record<MailProviderId, (domain: string) => readonly DnsExpectation[]>
+> = {
+  cloudflare: (domain) => [
+    {
+      id: "cloudflare.mx",
+      name: domain,
+      type: "MX",
+      title: `Inbound MX (${domain})`,
+      matches: contains(".mx.cloudflare.net"),
+      presentMessage: `Apex MX for ${domain} points to Cloudflare Email Routing (*.mx.cloudflare.net).`,
+      missingMessage: `Expected apex MX *.mx.cloudflare.net for ${domain}.`,
+      missingStatus: "degraded",
+      showsFound: true,
+    },
+    {
+      id: "cloudflare.spf",
+      name: `cf-bounce.${domain}`,
+      type: "TXT",
+      title: `Cloudflare Sending SPF (cf-bounce.${domain})`,
+      matches: contains("v=spf1", "include:_spf.mx.cloudflare.net"),
+      presentMessage: `cf-bounce.${domain} TXT includes _spf.mx.cloudflare.net.`,
+      missingMessage: `Missing Cloudflare Email Sending SPF record on cf-bounce.${domain}.`,
+      missingStatus: "degraded",
+    },
+    {
+      id: "cloudflare.bounce_mx",
+      name: `cf-bounce.${domain}`,
+      type: "MX",
+      title: `Cloudflare Sending Bounce MX (cf-bounce.${domain})`,
+      matches: () => true,
+      presentMessage: `cf-bounce.${domain} MX is configured.`,
+      missingMessage: `Missing Cloudflare Email Sending MX record on cf-bounce.${domain}.`,
+      missingStatus: "degraded",
+    },
+    {
+      id: "cloudflare.dkim",
+      name: `cf-bounce._domainkey.${domain}`,
+      type: "TXT",
+      title: `Cloudflare Sending DKIM (cf-bounce._domainkey.${domain})`,
+      matches: contains("v=dkim1"),
+      presentMessage: `cf-bounce._domainkey.${domain} DKIM TXT record is present.`,
+      missingMessage: `Missing DKIM TXT record on cf-bounce._domainkey.${domain}.`,
+      missingStatus: "degraded",
+    },
+    dmarcExpectation(domain, " (e.g. v=DMARC1; p=none;)"),
+  ],
+  "http-resend": (domain) => [
+    {
+      id: "resend.spf",
+      name: `send.${domain}`,
+      type: "TXT",
+      title: `Resend SPF (send.${domain})`,
+      matches: contains("v=spf1", "include:amazonses.com"),
+      presentMessage: `send.${domain} TXT includes amazonses.com.`,
+      missingMessage: `Missing Resend SPF record on send.${domain}.`,
+      missingStatus: "degraded",
+    },
+    {
+      id: "resend.dkim",
+      name: `resend._domainkey.${domain}`,
+      type: "TXT",
+      title: `Resend DKIM (resend._domainkey.${domain})`,
+      // Resend publishes the bare key ("p=...") without a version tag.
+      matches: contains("p="),
+      presentMessage: `resend._domainkey.${domain} DKIM TXT record is present.`,
+      missingMessage: `Missing Resend DKIM record on resend._domainkey.${domain}.`,
+      missingStatus: "degraded",
+    },
+    dmarcExpectation(domain),
+  ],
+};
 
 function parseAllowedInboxDomains(env: Partial<Env>): string[] {
   const raw = env.ALLOWED_INBOX_DOMAINS?.trim() ?? "";
@@ -161,48 +239,49 @@ export async function checkDeploymentReadiness(
 
   // 2. config.search_encryption_mode
   const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
-  if (searchMode === "plaintext_fts") {
-    checks.push({
-      id: "config.search_encryption_mode",
-      status: "degraded",
-      title: "Search encryption mode",
-      message:
-        'SEARCH_ENCRYPTION_MODE is set to "plaintext_fts": plaintext subject and body terms are indexed in FTS5.',
-      details: { mode: searchMode },
-    });
-  } else {
-    checks.push({
-      id: "config.search_encryption_mode",
-      status: "ready",
-      title: "Search encryption mode",
-      message: `Search indexing runs in encrypted "${searchMode}" mode (zero plaintext in FTS5).`,
-      details: { mode: searchMode },
-    });
-  }
+  const isPlaintextSearch = searchMode === "plaintext_fts";
+  checks.push({
+    id: "config.search_encryption_mode",
+    status: isPlaintextSearch ? "degraded" : "ready",
+    title: "Search encryption mode",
+    message: isPlaintextSearch
+      ? 'SEARCH_ENCRYPTION_MODE is set to "plaintext_fts": plaintext subject and body terms are indexed in FTS5.'
+      : `Search indexing runs in encrypted "${searchMode}" mode (zero plaintext in FTS5).`,
+    details: { mode: searchMode },
+  });
+
+  const [systemState, inboxes] = await Promise.all([
+    d1
+      .prepare("SELECT id FROM system_state WHERE id = 1")
+      .first()
+      .catch(() => null),
+    d1
+      .prepare(
+        `SELECT email_address
+         FROM inboxes
+         WHERE organization_id = ? AND disabled_at IS NULL
+         ORDER BY is_default DESC, created_at ASC
+         LIMIT 100`,
+      )
+      .bind(orgId)
+      .all<{ email_address: string }>(),
+  ]);
 
   // 3. config.deployment_mode + signup lock + ALLOWED_INBOX_DOMAINS
   const deploymentMode = resolveDeploymentMode(env.DEPLOYMENT_MODE);
   const allowedDomains = parseAllowedInboxDomains(env);
-  let bootstrapped = false;
-  try {
-    const stateRow = await d1
-      .prepare("SELECT id, bootstrapped_at FROM system_state WHERE id = 1 LIMIT 1")
-      .first<{ id: number; bootstrapped_at: number }>();
-    bootstrapped = stateRow !== null;
-  } catch {
-    bootstrapped = false;
-  }
-
+  const bootstrapped = systemState !== null;
   const signupLocked =
     deploymentMode === "single_tenant" ? bootstrapped : deploymentMode === "invite_only";
+  const modeSummary = `Mode "${deploymentMode}" (signup lock: ${signupLocked ? "locked" : "open"})`;
   checks.push({
     id: "config.deployment_mode",
     status: allowedDomains.length > 0 ? "ready" : "degraded",
     title: "Deployment mode & inbox domain allow-list",
     message:
       allowedDomains.length > 0
-        ? `Mode "${deploymentMode}" (signup lock: ${signupLocked ? "locked" : "open"}); allowed inbox domains: ${allowedDomains.join(", ")}.`
-        : `Mode "${deploymentMode}" (signup lock: ${signupLocked ? "locked" : "open"}), but ALLOWED_INBOX_DOMAINS is empty.`,
+        ? `${modeSummary}; allowed inbox domains: ${allowedDomains.join(", ")}.`
+        : `${modeSummary}, but ALLOWED_INBOX_DOMAINS is empty.`,
     details: {
       deploymentMode,
       bootstrapped,
@@ -212,92 +291,55 @@ export async function checkDeploymentReadiness(
   });
 
   // 4. Active outbound mail transport
-  let resolvedTransport: OutgoingMailTransport | null = null;
-  let transportMisconfiguredMessage: string | null = null;
+  let transport: OutgoingMailTransport | null = null;
+  let transportError = "No outbound mail provider is configured.";
   try {
-    resolvedTransport = resolveMailTransport(env, d1, { organizationId: orgId });
+    transport = resolveMailTransport(env, d1, { organizationId: orgId });
   } catch (err: unknown) {
-    transportMisconfiguredMessage =
-      err instanceof Error ? err.message : "Active MAIL_PROVIDER is misconfigured.";
+    transportError = err instanceof Error ? err.message : "Active MAIL_PROVIDER is misconfigured.";
   }
-
-  const provider: MailProviderId | null = resolvedTransport?.id ?? null;
-
-  if (transportMisconfiguredMessage !== null) {
-    checks.push({
-      id: "mail.transport",
-      status: "failed",
-      title: "Outbound mail transport",
-      message: transportMisconfiguredMessage,
-      details: { configuredProvider: env.MAIL_PROVIDER ?? null },
-    });
-  } else if (!resolvedTransport) {
-    checks.push({
-      id: "mail.transport",
-      status: "failed",
-      title: "Outbound mail transport",
-      message: "No outbound mail provider is configured.",
-      details: { provider: null },
-    });
-  } else {
-    checks.push({
-      id: "mail.transport",
-      status: "ready",
-      title: "Outbound mail transport",
-      message: `Active mail transport is "${resolvedTransport.id}".`,
-      details: {
-        provider: resolvedTransport.id,
-        supportsIdempotencyKey: resolvedTransport.supportsIdempotencyKey,
-        assignsMessageId: resolvedTransport.assignsMessageId,
-        maxRawAttachmentBytes: resolvedTransport.maxRawAttachmentBytes,
-      },
-    });
-  }
+  const provider = transport?.id ?? null;
+  checks.push({
+    id: "mail.transport",
+    title: "Outbound mail transport",
+    ...(transport
+      ? {
+          status: "ready",
+          message: `Active mail transport is "${transport.id}".`,
+          details: {
+            provider: transport.id,
+            supportsIdempotencyKey: transport.supportsIdempotencyKey,
+            assignsMessageId: transport.assignsMessageId,
+            maxRawAttachmentBytes: transport.maxRawAttachmentBytes,
+          },
+        }
+      : {
+          status: "failed",
+          message: transportError,
+          details: { configuredProvider: env.MAIL_PROVIDER ?? null },
+        }),
+  });
 
   // 5. SYSTEM_MAIL_FROM validation
   const systemMailFrom = env.SYSTEM_MAIL_FROM?.trim() ?? "";
   const systemMailDomain = extractDomainFromEmail(systemMailFrom);
-  const isProdOrCloudflare = env.APP_ENV === "production" || provider === "cloudflare";
-
-  if (systemMailFrom.length === 0 || !systemMailDomain) {
-    checks.push({
-      id: "mail.system_mail_from",
-      status: isProdOrCloudflare ? "failed" : "degraded",
-      title: "System mail sender (SYSTEM_MAIL_FROM)",
-      message: "SYSTEM_MAIL_FROM is unset or invalid.",
-      details: { configured: false },
-    });
-  } else if (systemMailDomain.endsWith(".workers.dev")) {
-    checks.push({
-      id: "mail.system_mail_from",
-      status: isProdOrCloudflare ? "failed" : "degraded",
-      title: "System mail sender (SYSTEM_MAIL_FROM)",
-      message: `SYSTEM_MAIL_FROM domain "${systemMailDomain}" uses *.workers.dev, which cannot send verified email in production.`,
-      details: { domain: systemMailDomain },
-    });
-  } else {
-    checks.push({
-      id: "mail.system_mail_from",
-      status: "ready",
-      title: "System mail sender (SYSTEM_MAIL_FROM)",
-      message: `SYSTEM_MAIL_FROM uses verified-domain candidate "${systemMailDomain}".`,
-      details: { domain: systemMailDomain },
-    });
-  }
+  const isOnWorkersDev = systemMailDomain?.endsWith(".workers.dev") ?? false;
+  const isSystemMailReady = systemMailDomain !== null && !isOnWorkersDev;
+  const needsSystemMail = env.APP_ENV === "production" || provider === "cloudflare";
+  checks.push({
+    id: "mail.system_mail_from",
+    status: isSystemMailReady ? "ready" : needsSystemMail ? "failed" : "degraded",
+    title: "System mail sender (SYSTEM_MAIL_FROM)",
+    message: isSystemMailReady
+      ? `SYSTEM_MAIL_FROM uses verified-domain candidate "${systemMailDomain}".`
+      : isOnWorkersDev
+        ? `SYSTEM_MAIL_FROM domain "${systemMailDomain}" uses *.workers.dev, which cannot send verified email in production.`
+        : "SYSTEM_MAIL_FROM is unset or invalid.",
+    details: systemMailDomain ? { domain: systemMailDomain } : { configured: false },
+  });
 
   // 6. Active inbox count
-  const inboxRows = await d1
-    .prepare(
-      `SELECT id, email_address
-       FROM inboxes
-       WHERE organization_id = ? AND disabled_at IS NULL
-       ORDER BY is_default DESC, created_at ASC
-       LIMIT 100`,
-    )
-    .bind(orgId)
-    .all<{ id: string; email_address: string }>();
-
-  const activeInboxCount = inboxRows.results.length;
+  const activeInboxCount = inboxes.results.length;
   checks.push({
     id: "mail.inboxes",
     status: activeInboxCount > 0 ? "ready" : "degraded",
@@ -310,94 +352,46 @@ export async function checkDeploymentReadiness(
   });
 
   // 7. Provider-aware DoH DNS checks
-  const domainSet = new Set<string>();
-  for (const row of inboxRows.results) {
-    const dom = extractDomainFromEmail(row.email_address);
-    if (dom && !dom.endsWith(".workers.dev")) {
-      domainSet.add(dom);
-    }
+  const domainsToCheck = [
+    ...new Set(
+      [...inboxes.results.map((row) => extractDomainFromEmail(row.email_address)), systemMailDomain]
+        .filter((domain) => domain !== null)
+        .filter((domain) => !domain.endsWith(".workers.dev")),
+    ),
+  ].slice(0, MAX_DNS_CHECK_DOMAINS);
+
+  for (const domain of domainsToCheck) {
+    const expected = DNS_EXPECTATIONS[provider ?? "capture"]?.(domain) ?? [];
+    checks.push(
+      ...(await Promise.all(
+        expected.map(async (record): Promise<ReadinessCheck> => {
+          const found = await lookupDohRecords(
+            record.name,
+            record.type,
+            fetchFn,
+            dohUrl,
+            dnsTimeoutMs,
+          );
+          const isPresent = found.some(record.matches);
+          return {
+            id: `dns.${record.id}.${domain}`,
+            status: isPresent ? "ready" : record.missingStatus,
+            title: record.title,
+            message: isPresent ? record.presentMessage : record.missingMessage,
+            details: {
+              domain,
+              record: record.name,
+              type: record.type,
+              ...(record.showsFound ? { found } : {}),
+            },
+          };
+        }),
+      )),
+    );
   }
-  if (systemMailDomain && !systemMailDomain.endsWith(".workers.dev")) {
-    domainSet.add(systemMailDomain);
-  }
-  const domainsToCheck = Array.from(domainSet).slice(0, MAX_DNS_CHECK_DOMAINS);
 
   if (provider === "cloudflare") {
     const eventsQueueName = env.EMAIL_EVENTS_QUEUE_NAME?.trim() || "rezolv-email-events";
-
-    for (const domain of domainsToCheck) {
-      const [apexMx, bounceSpf, bounceMx, bounceDkim, dmarc] = await Promise.all([
-        lookupDohRecords(domain, "MX", fetchFn, dohUrl, dnsTimeoutMs),
-        lookupDohRecords(`cf-bounce.${domain}`, "TXT", fetchFn, dohUrl, dnsTimeoutMs),
-        lookupDohRecords(`cf-bounce.${domain}`, "MX", fetchFn, dohUrl, dnsTimeoutMs),
-        lookupDohRecords(`cf-bounce._domainkey.${domain}`, "TXT", fetchFn, dohUrl, dnsTimeoutMs),
-        lookupDohRecords(`_dmarc.${domain}`, "TXT", fetchFn, dohUrl, dnsTimeoutMs),
-      ]);
-
-      const hasCloudflareMx =
-        apexMx.ok && apexMx.values.some((v) => v.includes(".mx.cloudflare.net"));
-      checks.push({
-        id: `dns.cloudflare.mx.${domain}`,
-        status: hasCloudflareMx ? "ready" : "degraded",
-        title: `Inbound MX (${domain})`,
-        message: hasCloudflareMx
-          ? `Apex MX for ${domain} points to Cloudflare Email Routing (*.mx.cloudflare.net).`
-          : `Expected apex MX *.mx.cloudflare.net for ${domain}.`,
-        details: { domain, record: domain, type: "MX", found: apexMx.values },
-      });
-
-      const hasBounceSpf =
-        bounceSpf.ok &&
-        bounceSpf.values.some(
-          (v) =>
-            v.toLowerCase().includes("v=spf1") &&
-            v.toLowerCase().includes("include:_spf.mx.cloudflare.net"),
-        );
-      checks.push({
-        id: `dns.cloudflare.spf.${domain}`,
-        status: hasBounceSpf ? "ready" : "degraded",
-        title: `Cloudflare Sending SPF (cf-bounce.${domain})`,
-        message: hasBounceSpf
-          ? `cf-bounce.${domain} TXT includes _spf.mx.cloudflare.net.`
-          : `Missing Cloudflare Email Sending SPF record on cf-bounce.${domain}.`,
-        details: { domain, record: `cf-bounce.${domain}`, type: "TXT" },
-      });
-
-      const hasBounceMx = bounceMx.ok && bounceMx.values.length > 0;
-      checks.push({
-        id: `dns.cloudflare.bounce_mx.${domain}`,
-        status: hasBounceMx ? "ready" : "degraded",
-        title: `Cloudflare Sending Bounce MX (cf-bounce.${domain})`,
-        message: hasBounceMx
-          ? `cf-bounce.${domain} MX is configured.`
-          : `Missing Cloudflare Email Sending MX record on cf-bounce.${domain}.`,
-        details: { domain, record: `cf-bounce.${domain}`, type: "MX" },
-      });
-
-      const hasBounceDkim =
-        bounceDkim.ok && bounceDkim.values.some((v) => v.toLowerCase().includes("v=dkim1"));
-      checks.push({
-        id: `dns.cloudflare.dkim.${domain}`,
-        status: hasBounceDkim ? "ready" : "degraded",
-        title: `Cloudflare Sending DKIM (cf-bounce._domainkey.${domain})`,
-        message: hasBounceDkim
-          ? `cf-bounce._domainkey.${domain} DKIM TXT record is present.`
-          : `Missing DKIM TXT record on cf-bounce._domainkey.${domain}.`,
-        details: { domain, record: `cf-bounce._domainkey.${domain}`, type: "TXT" },
-      });
-
-      const hasDmarc = dmarc.ok && dmarc.values.some((v) => v.toLowerCase().includes("v=dmarc1"));
-      checks.push({
-        id: `dns.dmarc.${domain}`,
-        status: hasDmarc ? "ready" : "advisory",
-        title: `DMARC policy (_dmarc.${domain})`,
-        message: hasDmarc
-          ? `DMARC policy found on _dmarc.${domain}.`
-          : `Advisory: publish a DMARC TXT record on _dmarc.${domain} (e.g. v=DMARC1; p=none;).`,
-        details: { domain, record: `_dmarc.${domain}`, type: "TXT" },
-      });
-    }
-
     const subscriptionCommands = domainsToCheck.map(
       (domain) =>
         `wrangler queues subscription create ${eventsQueueName} --source email.sending --zone-id <CLOUDFLARE_ZONE_ID> --domain ${domain} --events message.delivered,message.bounced,message.failed,message.rejected,message.complained,message.deferred`,
@@ -416,56 +410,6 @@ export async function checkDeploymentReadiness(
         commands: subscriptionCommands,
       },
     });
-  } else if (provider === "http-resend") {
-    for (const domain of domainsToCheck) {
-      const [sendSpf, resendDkim, dmarc] = await Promise.all([
-        lookupDohRecords(`send.${domain}`, "TXT", fetchFn, dohUrl, dnsTimeoutMs),
-        lookupDohRecords(`resend._domainkey.${domain}`, "TXT", fetchFn, dohUrl, dnsTimeoutMs),
-        lookupDohRecords(`_dmarc.${domain}`, "TXT", fetchFn, dohUrl, dnsTimeoutMs),
-      ]);
-
-      const hasResendSpf =
-        sendSpf.ok &&
-        sendSpf.values.some(
-          (v) =>
-            v.toLowerCase().includes("v=spf1") && v.toLowerCase().includes("include:amazonses.com"),
-        );
-      checks.push({
-        id: `dns.resend.spf.${domain}`,
-        status: hasResendSpf ? "ready" : "degraded",
-        title: `Resend SPF (send.${domain})`,
-        message: hasResendSpf
-          ? `send.${domain} TXT includes amazonses.com.`
-          : `Missing Resend SPF record on send.${domain}.`,
-        details: { domain, record: `send.${domain}`, type: "TXT" },
-      });
-
-      const hasResendDkim =
-        resendDkim.ok &&
-        resendDkim.values.some(
-          (v) => v.toLowerCase().includes("v=dkim1") || v.toLowerCase().includes("p="),
-        );
-      checks.push({
-        id: `dns.resend.dkim.${domain}`,
-        status: hasResendDkim ? "ready" : "degraded",
-        title: `Resend DKIM (resend._domainkey.${domain})`,
-        message: hasResendDkim
-          ? `resend._domainkey.${domain} DKIM TXT record is present.`
-          : `Missing Resend DKIM record on resend._domainkey.${domain}.`,
-        details: { domain, record: `resend._domainkey.${domain}`, type: "TXT" },
-      });
-
-      const hasDmarc = dmarc.ok && dmarc.values.some((v) => v.toLowerCase().includes("v=dmarc1"));
-      checks.push({
-        id: `dns.dmarc.${domain}`,
-        status: hasDmarc ? "ready" : "advisory",
-        title: `DMARC policy (_dmarc.${domain})`,
-        message: hasDmarc
-          ? `DMARC policy found on _dmarc.${domain}.`
-          : `Advisory: publish a DMARC TXT record on _dmarc.${domain}.`,
-        details: { domain, record: `_dmarc.${domain}`, type: "TXT" },
-      });
-    }
   } else if (provider === "http-postmark") {
     checks.push({
       id: "mail.postmark_webhook",
@@ -493,19 +437,9 @@ export async function checkDeploymentReadiness(
     });
   }
 
-  let overallStatus: "ready" | "degraded" | "failed" = "ready";
-  for (const check of checks) {
-    if (check.status === "failed") {
-      overallStatus = "failed";
-      break;
-    }
-    if (check.status === "degraded") {
-      overallStatus = "degraded";
-    }
-  }
-
+  const hasStatus = (status: ReadinessCheckStatus) => checks.some((c) => c.status === status);
   return {
-    overallStatus,
+    overallStatus: hasStatus("failed") ? "failed" : hasStatus("degraded") ? "degraded" : "ready",
     provider,
     activeInboxCount,
     checkedAt: nowMs,

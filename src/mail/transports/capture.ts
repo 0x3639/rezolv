@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { generateId, ID_PREFIXES } from "../../shared/ids";
-import { normalizeMessageId } from "../utils";
 import {
+  buildMailHeaders,
   CLOUDFLARE_MAX_RAW_ATTACHMENT_BYTES,
   OutgoingMailTransportError,
   precheckOutgoingMessage,
@@ -52,31 +52,9 @@ export class LocalCaptureTransport implements OutgoingMailTransport {
     const nowMs = Date.now();
     const organizationId = opts?.organizationId ?? this.defaultOrganizationId;
 
-    const capturedHeaders: Record<string, unknown> = {
-      ...(msg.headers ?? {}),
-    };
-    if (msg.messageId !== undefined) {
-      const normalized = normalizeMessageId(msg.messageId);
-      if (normalized) {
-        capturedHeaders["Message-ID"] = normalized;
-      }
-    }
+    const capturedHeaders: Record<string, unknown> = buildMailHeaders(msg);
     if (msg.replyTo !== undefined) {
       capturedHeaders["Reply-To"] = msg.replyTo;
-    }
-    if (msg.inReplyTo !== undefined) {
-      const normalized = normalizeMessageId(msg.inReplyTo);
-      if (normalized) {
-        capturedHeaders["In-Reply-To"] = normalized;
-      }
-    }
-    if (msg.references && msg.references.length > 0) {
-      const normalizedRefs = msg.references
-        .map((r) => normalizeMessageId(r))
-        .filter((r): r is string => r !== null);
-      if (normalizedRefs.length > 0) {
-        capturedHeaders["References"] = normalizedRefs.join(" ");
-      }
     }
     if (opts?.idempotencyKey) {
       capturedHeaders["Idempotency-Key"] = opts.idempotencyKey;

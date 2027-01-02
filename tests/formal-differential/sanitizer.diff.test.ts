@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import sanitizerOracle from "../../.bend-oracle/sanitizer.mjs";
 import {
-  addExternalLinkAttrs,
   ALLOWED_HTML_TAGS,
   DEFAULT_MAX_OUTPUT_BYTES,
   escapePlainText,
@@ -13,8 +12,8 @@ import {
   MAX_NESTING_DEPTH,
   MAX_TAG_BYTES,
   RAW_SKIP_HTML_TAGS,
-  renderArticle,
   sanitizeHtml,
+  scanAllowedHtml,
 } from "../../src/core/html-sanitizer";
 import { ValidationError } from "../../src/shared/errors";
 
@@ -328,24 +327,24 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
     expect(MAX_NESTING_DEPTH).toBe(32);
 
     // Explicit Review Gate #2 blocking invariants (G2-B1 & G2-B2)
-    expect(sanitizeHtml("Price is x<y and the rest")).toBe("Price is x&lt;y and the rest");
-    expect(sanitizeHtml("<p>Tom &amp; Jerry&nbsp;</p>")).toBe("<p>Tom &amp; Jerry&nbsp;</p>");
-    expect(sanitizeHtml("<p>a &lt; b</p>")).toBe("<p>a &lt; b</p>");
-    expect(sanitizeHtml('<a href="https://example.com?a=1&amp;b=2">ok</a>')).toBe(
+    expect(scanAllowedHtml("Price is x<y and the rest")).toBe("Price is x&lt;y and the rest");
+    expect(scanAllowedHtml("<p>Tom &amp; Jerry&nbsp;</p>")).toBe("<p>Tom &amp; Jerry&nbsp;</p>");
+    expect(scanAllowedHtml("<p>a &lt; b</p>")).toBe("<p>a &lt; b</p>");
+    expect(scanAllowedHtml('<a href="https://example.com?a=1&amp;b=2">ok</a>')).toBe(
       '<a href="https://example.com?a=1&amp;b=2" rel="noopener noreferrer" target="_blank">ok</a>',
     );
-    expect(sanitizeHtml("</blockquote></li></ul>")).toBe("");
-    expect(sanitizeHtml("<p><b>unclosed")).toBe("<p><b>unclosed</b></p>");
-    expect(sanitizeHtml("<!-- secret --><!DOCTYPE html><![CDATA[hidden]]><?pi x?><p>ok</p>")).toBe(
-      "<p>ok</p>",
-    );
-    expect(sanitizeHtml(`${"<b>".repeat(40)}deep`)).toBe(
+    expect(scanAllowedHtml("</blockquote></li></ul>")).toBe("");
+    expect(scanAllowedHtml("<p><b>unclosed")).toBe("<p><b>unclosed</b></p>");
+    expect(
+      scanAllowedHtml("<!-- secret --><!DOCTYPE html><![CDATA[hidden]]><?pi x?><p>ok</p>"),
+    ).toBe("<p>ok</p>");
+    expect(scanAllowedHtml(`${"<b>".repeat(40)}deep`)).toBe(
       `${"<b>".repeat(32)}deep${"</b>".repeat(32)}`,
     );
 
     // Tag buffer > 4,096 bytes aborts cleanly with &lt; fallback instead of truncating remaining text
     const overCapTag = `<p data-x="${"z".repeat(4_100)}">tail</p>`;
-    const overCapOut = sanitizeHtml(overCapTag);
+    const overCapOut = scanAllowedHtml(overCapTag);
     expect(overCapOut).toBe(sanitizerOracle.sanitize_html_str(overCapTag));
     expect(overCapOut.startsWith("&lt;p data-x=")).toBe(true);
     expect(overCapOut).toContain("tail");
@@ -364,22 +363,22 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
       `<a href="${" ".repeat(4_000)}https://e.test/ok">leading-spaces</a>`,
     ];
     for (const anchorHtml of longAnchorCases) {
-      const actual = sanitizeHtml(anchorHtml);
+      const actual = scanAllowedHtml(anchorHtml);
       const expected = sanitizerOracle.sanitize_html_str(anchorHtml);
       expect(actual).toBe(expected);
-      expect(sanitizeHtml(actual)).toBe(actual);
+      expect(scanAllowedHtml(actual)).toBe(actual);
       assertBalancedSafeTags(actual);
     }
-    expect(sanitizeHtml(`<a href="https://e.test/${"a".repeat(4_040)}">link</a>`)).toBe("link");
+    expect(scanAllowedHtml(`<a href="https://e.test/${"a".repeat(4_040)}">link</a>`)).toBe("link");
 
     // G2 Re-Check: extractPlainText never splits a UTF-16 surrogate pair at maxOutputChars
     expect(extractPlainText("a🔥", { maxOutputChars: 2 })).toBe("a");
     expect(extractPlainText("a🔥", { maxOutputChars: 3 })).toBe("a🔥");
 
     // Invalid maxOutput fails closed
-    expect(() => sanitizeHtml("<p>ok</p>", -1)).toThrow(ValidationError);
-    expect(() => sanitizeHtml("<p>ok</p>", 1.5)).toThrow(ValidationError);
-    expect(() => sanitizeHtml("<p>ok</p>", Number.NaN)).toThrow(ValidationError);
+    expect(() => scanAllowedHtml("<p>ok</p>", -1)).toThrow(ValidationError);
+    expect(() => scanAllowedHtml("<p>ok</p>", 1.5)).toThrow(ValidationError);
+    expect(() => scanAllowedHtml("<p>ok</p>", Number.NaN)).toThrow(ValidationError);
 
     const corpus: readonly string[] = [
       "",
@@ -435,15 +434,14 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
     ];
 
     for (const input of corpus) {
-      const actual = sanitizeHtml(input);
+      const actual = scanAllowedHtml(input);
       const expected = sanitizerOracle.sanitize_html_str(input);
-      expect(actual, `sanitizeHtml mismatch for ${JSON.stringify(input)}`).toBe(expected);
+      expect(actual, `scanAllowedHtml mismatch for ${JSON.stringify(input)}`).toBe(expected);
 
-      // Idempotence: sanitizeHtml(sanitizeHtml(x)) === sanitizeHtml(x)
-      expect(sanitizeHtml(actual), `idempotence mismatch for ${JSON.stringify(input)}`).toBe(
+      // Idempotence: scanAllowedHtml(scanAllowedHtml(x)) === scanAllowedHtml(x)
+      expect(scanAllowedHtml(actual), `idempotence mismatch for ${JSON.stringify(input)}`).toBe(
         actual,
       );
-      expect(addExternalLinkAttrs(actual)).toBe(actual);
 
       // Output must never emit raw-text skip tags or dangerous protocols inside anchor href
       expect(actual.toLowerCase()).not.toMatch(
@@ -458,11 +456,10 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
   it("matches .bend-oracle/sanitizer.mjs across 5,000 structured HTML/XSS/attribute/entity/raw-text fast-check inputs and is idempotent", () => {
     fc.assert(
       fc.property(structuredHtmlArb, (html) => {
-        const actual = sanitizeHtml(html);
+        const actual = scanAllowedHtml(html);
         const expected = sanitizerOracle.sanitize_html_str(html);
         expect(actual).toBe(expected);
-        expect(sanitizeHtml(actual)).toBe(actual);
-        expect(addExternalLinkAttrs(actual)).toBe(actual);
+        expect(scanAllowedHtml(actual)).toBe(actual);
         assertBalancedSafeTags(actual);
       }),
       fcParams(5_000),
@@ -484,10 +481,10 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
 
     fc.assert(
       fc.property(nearCapAnchorArb, (anchorHtml) => {
-        const actual = sanitizeHtml(anchorHtml);
+        const actual = scanAllowedHtml(anchorHtml);
         const expected = sanitizerOracle.sanitize_html_str(anchorHtml);
         expect(actual).toBe(expected);
-        expect(sanitizeHtml(actual)).toBe(actual);
+        expect(scanAllowedHtml(actual)).toBe(actual);
         assertBalancedSafeTags(actual);
       }),
       fcParams(150),
@@ -497,7 +494,7 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
   it("matches .bend-oracle/sanitizer.mjs sanitize_html_str_with_cap across 500 tight UTF-8 output budgets (0..128 bytes)", () => {
     fc.assert(
       fc.property(structuredHtmlArb, fc.integer({ min: 0, max: 128 }), (html, cap) => {
-        const actual = sanitizeHtml(html, cap);
+        const actual = scanAllowedHtml(html, cap);
         const expected = sanitizerOracle.sanitize_html_str_with_cap(html, cap);
         expect(actual).toBe(expected);
         expect(Buffer.byteLength(actual, "utf8")).toBeLessThanOrEqual(cap);
@@ -519,9 +516,9 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
 
     fc.assert(
       fc.property(mixedStringArb, (input) => {
-        const sanitized = sanitizeHtml(input);
+        const sanitized = scanAllowedHtml(input);
         expect(sanitized).toBe(sanitizerOracle.sanitize_html_str(input));
-        expect(sanitizeHtml(sanitized)).toBe(sanitized);
+        expect(scanAllowedHtml(sanitized)).toBe(sanitized);
         assertBalancedSafeTags(sanitized);
         expect(escapePlainText(input)).toBe(
           sanitizerOracle.render_article_str({ $: "PlainText" }, input),
@@ -582,34 +579,115 @@ describe("Tier 2 Formal Differential Verification — HTML Sanitizer vs Bend 2 O
   });
 
   it("matches .bend-oracle/sanitizer.mjs render_article_str across 2,000 PlainText vs SanitizedHtml fast-check inputs and prevents double-encoding", () => {
-    expect(renderArticle("plain", "a < b & c > d")).toBe("a &lt; b &amp; c &gt; d");
-    expect(renderArticle("PlainText", "a < b & c > d")).toBe("a &lt; b &amp; c &gt; d");
-    expect(renderArticle("PlainText", "a < b & c > d")).not.toContain("&amp;lt;");
-    expect(renderArticle("html", "<p>a &amp; b</p>")).toBe("<p>a &amp; b</p>");
-    expect(() => renderArticle("markdown" as unknown as "plain", "x")).toThrow(ValidationError);
+    expect(escapePlainText("a < b & c > d")).toBe("a &lt; b &amp; c &gt; d");
 
     fc.assert(
       fc.property(
-        fc.constantFrom("plain", "PlainText", "html", "SanitizedHtml") as fc.Arbitrary<
-          "plain" | "PlainText" | "html" | "SanitizedHtml"
-        >,
         fc.oneof(structuredHtmlArb, fc.string({ unit: "binary", minLength: 0, maxLength: 48 })),
-        (fmt, input) => {
-          const bendFmt =
-            fmt === "plain" || fmt === "PlainText"
-              ? ({ $: "PlainText" } as const)
-              : ({ $: "SanitizedHtml" } as const);
-          const actual = renderArticle(fmt, input);
-          const expected = sanitizerOracle.render_article_str(bendFmt, input);
-          expect(actual).toBe(expected);
-
-          if (bendFmt.$ === "PlainText") {
-            expect(actual).not.toContain("<");
-            expect(actual).not.toContain(">");
-          }
+        (input) => {
+          const plain = escapePlainText(input);
+          expect(plain).toBe(sanitizerOracle.render_article_str({ $: "PlainText" }, input));
+          expect(plain).not.toMatch(/[<>]/);
+          expect(scanAllowedHtml(input)).toBe(
+            sanitizerOracle.render_article_str({ $: "SanitizedHtml" }, input),
+          );
         },
       ),
       fcParams(2_000),
+    );
+  });
+});
+
+describe("sanitizeHtml — steps around the verified scanner", () => {
+  const ENTITY_NAMES = [
+    ...["eacute", "Eacute", "rsquo", "copy", "euro", "zwnj", "shy", "lang", "sect"],
+    ...["lt", "LT", "gt", "GT", "amp", "AMP", "quot", "QUOT", "apos", "nbsp"],
+    ...["lpar", "sol", "colon", "Tab", "NewLine", "equals", "num", "semi", "unknown"],
+    ...["#60", "#x3c", "#X3C", "#38", "#x26", "#34", "#39", "#x6a", "#106"],
+  ] as const;
+  const entityArb = fc
+    .tuple(
+      fc.constantFrom("&", "&amp;", "&#38;", "&#x26;", "&amp;amp;"),
+      fc.constantFrom(...ENTITY_NAMES),
+      fc.constantFrom(";", ";", ";", ""),
+    )
+    .map(([amp, name, end]) => `${amp}${name}${end}`);
+  const entityHtmlArb = fc
+    .array(fc.oneof(htmlFragmentArb, entityArb, entityArb), { minLength: 0, maxLength: 12 })
+    .map((parts) => parts.join(""));
+
+  it("decodes text entities but never one that stands for markup, in any encoding", () => {
+    expect(sanitizeHtml("<p>Caf&eacute; &copy; 2026 &mdash; it&rsquo;s &euro;5 &Eacute;</p>")).toBe(
+      "<p>Caf\u00e9 \u00a9 2026 \u2014 it\u2019s \u20ac5 \u00c9</p>",
+    );
+    const markup = "&lt;script&gt; &#60;b&#62; &#x3c;i&#x3E; &quot;&apos;&amp;&nbsp;";
+    expect(sanitizeHtml(markup)).toBe(markup);
+    for (const doubleEncoded of [
+      "&amp;eacute;",
+      "&#38;eacute;",
+      "&#x26;eacute;",
+      "&amp;lt;b&gt;",
+    ]) {
+      expect(sanitizeHtml(doubleEncoded)).toBe(doubleEncoded);
+    }
+    // Names of ASCII punctuation are not in the table: they stay literal text.
+    expect(sanitizeHtml("&LT;b&GT; &Tab;&colon;")).toBe("&amp;LT;b&amp;GT; &amp;Tab;&amp;colon;");
+    for (const href of [
+      "java&shy;script:alert(1)",
+      "javascript&colon;alert(1)",
+      "&zwnj;javascript:alert(1)",
+      "&eacute;https://e.test",
+    ]) {
+      expect(sanitizeHtml(`<a href="${href}">x</a>`)).toBe("<a>x</a>");
+    }
+    expect(sanitizeHtml('<a href="https://e.test/?q=caf&eacute;&amp;copy=1">x</a>')).toBe(
+      '<a href="https://e.test/?q=caf\u00e9&amp;copy=1" rel="noopener noreferrer" target="_blank">x</a>',
+    );
+  });
+
+  it("keeps blocks apart that the allow-list drops", () => {
+    for (const [html, expected] of [
+      ["<div>A</div><div>B</div>", "A<br>B"],
+      ["<div><div>A</div></div>\n<div><b>B</b></div>", "A\n<br><b>B</b>"],
+      ["<div>A</div><div><br></div><div>B</div>", "A<br><br>B"],
+      ["<h1>T</h1><p>x</p><div>y</div>z", "T<p>x</p>y<br>z"],
+      ["<table><tr><td>A</td><td>B</td></tr><tr><td>C</td></tr></table>", "A B<br>C"],
+      ["<div></div>A<div></div>", "A"],
+      ["<span>A</span><span>B</span>", "AB"],
+    ] as const) {
+      expect(sanitizeHtml(html)).toBe(expected);
+      expect(extractPlainText(sanitizeHtml(html))).toBe(extractPlainText(html));
+    }
+  });
+
+  it("adds nothing to the verified output but text entities and separators, over 5,000 fast-check inputs", () => {
+    fc.assert(
+      fc.property(entityHtmlArb, (html) => {
+        const actual = sanitizeHtml(html);
+        assertBalancedSafeTags(actual);
+        expect(sanitizeHtml(actual)).toBe(actual);
+        // The verified scanner finds nothing to change in the result...
+        expect(sanitizerOracle.sanitize_html_str(actual)).toBe(actual);
+        // ...and its markup is the same with and without the extra steps.
+        const markup = (out: string): string[] =>
+          (out.match(/<[^>]*>/g) ?? []).filter((tag) => tag !== "<br>");
+        const verified = markup(sanitizerOracle.sanitize_html_str(html));
+        expect(markup(actual).map((tag) => tag.replace(/ .*/, ""))).toEqual(
+          verified.map((tag) => tag.replace(/ .*/, "")),
+        );
+      }),
+      fcParams(5_000),
+    );
+  });
+
+  it("respects tight output budgets", () => {
+    fc.assert(
+      fc.property(entityHtmlArb, fc.integer({ min: 0, max: 128 }), (html, cap) => {
+        const actual = sanitizeHtml(html, cap);
+        expect(Buffer.byteLength(actual, "utf8")).toBeLessThanOrEqual(cap);
+        assertBalancedSafeTags(actual);
+      }),
+      fcParams(500),
     );
   });
 });

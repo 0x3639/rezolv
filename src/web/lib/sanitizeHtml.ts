@@ -2,9 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
 import DOMPurify from "dompurify";
-import type { BodyFormat } from "../types/api";
 
-export const ALLOWED_HTML_TAGS = [
+const ALLOWED_HTML_TAGS = [
   "p",
   "br",
   "strong",
@@ -21,7 +20,7 @@ export const ALLOWED_HTML_TAGS = [
   "a",
 ] as const;
 
-export const ALLOWED_HTML_ATTRS = ["href"] as const;
+const ALLOWED_HTML_ATTRS = ["href"] as const;
 
 const SAFE_HREF_SCHEME_RE = /^(?:https?:|mailto:)/i;
 
@@ -77,29 +76,4 @@ export function sanitizeHtml(dirtyHtml: string): string {
   } finally {
     enforceSafeAnchors = false;
   }
-}
-
-export type PreparedBody =
-  | { readonly mode: "plain"; readonly text: string; readonly paragraphs: readonly string[] }
-  | { readonly mode: "html"; readonly html: string };
-
-/**
- * Explicit `bodyFormat: "plain" | "html"` rendering boundary (Spec 03 §4.1).
- * Never sniffs `<` characters: `"plain"` returns verbatim text paragraphs with zero HTML parsing,
- * while `"html"` sanitizes strictly through DOMPurify.
- */
-export function prepareBodyForRender(body: string, bodyFormat: BodyFormat): PreparedBody {
-  if (bodyFormat === "plain") {
-    const normalized = body.replace(/\r\n?/g, "\n");
-    const paragraphs = normalized.length === 0 ? [] : normalized.split(/\n{2,}/);
-    return {
-      mode: "plain",
-      text: normalized,
-      paragraphs,
-    };
-  }
-  return {
-    mode: "html",
-    html: sanitizeHtml(body),
-  };
 }

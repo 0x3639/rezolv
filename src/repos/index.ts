@@ -5,11 +5,12 @@ export {
   assertInboxAllowedOrNotFound,
   buildCustomerInboxClause,
   buildDraftFleRowId,
+  buildKeysetClause,
+  buildKeysetPage,
   buildTicketInboxClause,
   clampPaginationLimit,
   decodeKeysetCursor,
   encodeKeysetCursor,
-  escapeSqlLike,
   formatNormalizedSearch,
   normalizeTagName,
   resolveActorLabel,
@@ -19,21 +20,18 @@ export {
 } from "./shared";
 
 export {
-  deleteTicketSearchIndex,
   refreshTicketSearchDocument,
   safeRefreshTicketSearchDocument,
   searchTicketIds,
   upsertTicketSearchIndex,
   type SearchEnv,
   type SearchTicketIdsResult,
-  type UpsertTicketSearchResult,
 } from "./search";
 
 export {
   addCustomerIdentity,
   createCustomer,
   deleteCustomerIdentity,
-  findCustomerByEmailBlindIndex,
   findEmailOwnerCustomerId,
   findOrCreateCustomerByEmail,
   getCustomerById,
@@ -64,7 +62,6 @@ export {
   buildTicketQueueClause,
   bulkUpdateTickets,
   createTicket,
-  evaluateTicketQueueMatch,
   getTicketCounts,
   getTicketDetail,
   getTicketsByIds,
@@ -82,20 +79,24 @@ export {
   type CreateTicketInput,
   type ListTicketsOptions,
   type MessageRecord,
-  type OutboundMailEnvelopeAttachmentRef,
-  type OutboundMailEnvelopePayload,
   type SnoozeTicketInput,
   type TicketAttachmentSummary,
   type TicketDetail,
   type TicketDraftRecord,
-  type TicketMutationContext,
+  type TicketListItem,
   type TicketQueue,
   type TicketQueueCounts,
   type TicketRecord,
-  type TicketRepoEnv,
   type UpdateTicketInput,
   type WakeTicketInput,
 } from "./tickets";
+
+export type {
+  OutboundMailEnvelopeAttachmentRef,
+  OutboundMailEnvelopePayload,
+} from "./ticket-messages";
+
+export type { TicketMutationContext, TicketRepoEnv } from "./ticket-write";
 
 export {
   assertSafeAttachmentMagicBytes,

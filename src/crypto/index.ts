@@ -3,7 +3,6 @@
 
 export {
   concatBytes,
-  decodeBase32,
   decodeBase64Url,
   decodeHex,
   encodeBase32,
@@ -20,10 +19,8 @@ export {
   assertMasterSecrets,
   clearKeyringCache,
   createKeyring,
-  getKeyringCacheStats,
   HKDF_INFO,
   isValidKeyId,
-  KEY_ID_REGEX,
   Keyring,
   type MasterSecretEnv,
   type MasterSecretsSummary,
@@ -34,16 +31,17 @@ export {
   CryptoIntegrityError,
   decryptField,
   decryptNullableField,
+  decryptRow,
+  encryptColumns,
   encryptField,
   encryptNullableField,
   FLE_ENVELOPE_PREFIX,
   FLE_ENVELOPE_VERSION,
   isEncryptedEnvelope,
-  parseEnvelopeHeader,
   reencryptField,
   reencryptNullableField,
   type FleFieldContext,
-  type ParsedEnvelopeHeader,
+  type FleRowContext,
 } from "./fle";
 
 export {
@@ -55,7 +53,6 @@ export {
 
 export {
   buildFtsQuery,
-  computeSearchToken,
   DEFAULT_SEARCH_ENCRYPTION_MODE,
   extractSearchWords,
   indexSearchContent,
@@ -100,7 +97,6 @@ export {
   PASSWORD_MIN_LENGTH,
   PBKDF2_ITERATIONS,
   validatePasswordPolicy,
-  verifyPassword,
   verifyPasswordOrDecoy,
   type ParsedPasswordHash,
 } from "./passwords";

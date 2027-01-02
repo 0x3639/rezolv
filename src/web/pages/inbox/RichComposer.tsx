@@ -3,7 +3,7 @@
 
 import LinkExtension from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
-import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
+import { EditorContent, useEditor, useEditorState, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import {
   Bold,
@@ -14,23 +14,23 @@ import {
   ListOrdered,
   Quote,
   Underline as UnderlineIcon,
+  type LucideIcon,
 } from "lucide-react";
 import {
-  forwardRef,
   useEffect,
   useImperativeHandle,
   useRef,
   useState,
   type FormEvent,
   type ReactElement,
+  type Ref,
 } from "react";
-import { Button } from "../../components/ui";
+import { Button } from "../../components/ui/Button";
 import type { BodyFormat } from "../../types/api";
 
-export interface RichComposerChange {
+interface RichComposerChange {
   readonly html: string;
   readonly text: string;
-  readonly isEmpty: boolean;
 }
 
 export interface RichComposerHandle {
@@ -39,73 +39,109 @@ export interface RichComposerHandle {
   readonly setContent: (content: string, format: BodyFormat) => void;
 }
 
-export interface RichComposerProps {
+interface RichComposerProps {
+  readonly ref?: Ref<RichComposerHandle>;
   readonly value: string;
   readonly bodyFormat: BodyFormat;
   readonly placeholder: string;
-  readonly disabled?: boolean;
-  readonly ariaLabel?: string;
+  readonly disabled: boolean;
+  readonly ariaLabel: string;
   readonly onChange: (change: RichComposerChange) => void;
-  readonly onSubmitShortcut?: () => void;
+  readonly onSubmitShortcut: () => void;
 }
 
 const SAFE_LINK_SCHEME_RE = /^(?:https?:|mailto:)/i;
 
-function plainTextToHtml(text: string): string {
-  const normalized = text.replace(/\r\n?/g, "\n");
-  if (normalized.length === 0) {
-    return "";
-  }
-  const escaped = normalized
+const FORMATS: readonly {
+  readonly name: string;
+  readonly label: string;
+  readonly Icon: LucideIcon;
+  readonly toggle: (editor: Editor) => void;
+}[] = [
+  {
+    name: "bold",
+    label: "Bold",
+    Icon: Bold,
+    toggle: (editor) => editor.chain().focus().toggleBold().run(),
+  },
+  {
+    name: "italic",
+    label: "Italic",
+    Icon: Italic,
+    toggle: (editor) => editor.chain().focus().toggleItalic().run(),
+  },
+  {
+    name: "underline",
+    label: "Underline",
+    Icon: UnderlineIcon,
+    toggle: (editor) => editor.chain().focus().toggleUnderline().run(),
+  },
+  {
+    name: "bulletList",
+    label: "Bullet list",
+    Icon: List,
+    toggle: (editor) => editor.chain().focus().toggleBulletList().run(),
+  },
+  {
+    name: "orderedList",
+    label: "Ordered list",
+    Icon: ListOrdered,
+    toggle: (editor) => editor.chain().focus().toggleOrderedList().run(),
+  },
+  {
+    name: "code",
+    label: "Inline code",
+    Icon: Code,
+    toggle: (editor) => editor.chain().focus().toggleCode().run(),
+  },
+  {
+    name: "blockquote",
+    label: "Blockquote",
+    Icon: Quote,
+    toggle: (editor) => editor.chain().focus().toggleBlockquote().run(),
+  },
+];
+
+/** Escaped paragraphs of a plain text; single line breaks stay inside their paragraph. */
+function toParagraphs(text: string): string[] {
+  return text
+    .replace(/\r\n?/g, "\n")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-  return escaped
+    .replaceAll(">", "&gt;")
     .split(/\n{2,}/)
-    .map((para) => `<p>${para.replaceAll("\n", "<br>")}</p>`)
-    .join("");
+    .map((paragraph) => paragraph.replaceAll("\n", "<br>"));
+}
+
+function toHtml(content: string, format: BodyFormat): string {
+  return format === "html" || content.length === 0
+    ? content
+    : `<p>${toParagraphs(content).join("</p><p>")}</p>`;
 }
 
 /**
- * Async-loaded TipTap v3 rich composer (Spec 03 §3.4):
- * - Lazy-loaded via `React.lazy(() => import("./RichComposer"))` so public/auth bundles stay lean.
- * - Uses `@tiptap/starter-kit` (which bundles Bold, Italic, Underline, BulletList, OrderedList,
- *   Code, Blockquote in TipTap v3), `@tiptap/extension-link`, and `@tiptap/extension-placeholder`.
- * - Reactive toolbar active states isolated via TipTap v3 `useEditorState`.
- * - Ref-backed dynamic placeholder synchronized inside `useEffect` (React 19 strict-hook safe).
+ * TipTap reply editor (Spec 03 §3.4). Composer loads it lazily so that the ticket list does not
+ * wait for the editor code. The default export is what `React.lazy` expects.
  */
-export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(function RichComposer(
-  {
-    value,
-    bodyFormat,
-    placeholder,
-    disabled = false,
-    ariaLabel = "Message editor",
-    onChange,
-    onSubmitShortcut,
-  },
+export default function RichComposer({
   ref,
-): ReactElement {
-  const placeholderRef = useRef<string>(placeholder);
-  const onChangeRef = useRef(onChange);
-  const onSubmitRef = useRef(onSubmitShortcut);
-  const lastEmittedValueRef = useRef<string>(value);
+  value,
+  bodyFormat,
+  placeholder,
+  disabled,
+  ariaLabel,
+  onChange,
+  onSubmitShortcut,
+}: RichComposerProps): ReactElement {
+  const lastEmittedValueRef = useRef(value);
 
-  const [linkEditorOpen, setLinkEditorOpen] = useState(false);
-  const [linkHref, setLinkHref] = useState("");
+  const [linkHref, setLinkHref] = useState<string | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
-
-  useEffect(() => {
-    onChangeRef.current = onChange;
-    onSubmitRef.current = onSubmitShortcut;
-  }, [onChange, onSubmitShortcut]);
-
-  const initialContent = bodyFormat === "html" ? value : plainTextToHtml(value);
 
   const editor = useEditor({
     immediatelyRender: false,
     editable: !disabled,
-    content: initialContent,
+    content: toHtml(value, bodyFormat),
     extensions: [
       StarterKit.configure({
         link: false,
@@ -121,8 +157,10 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(fu
           target: "_blank",
         },
       }),
+      // The extension keeps this function, so it reads the current text from the attribute below.
       Placeholder.configure({
-        placeholder: () => placeholderRef.current,
+        placeholder: ({ editor: activeEditor }) =>
+          activeEditor.view.dom.getAttribute("aria-placeholder") ?? "",
       }),
     ],
     editorProps: {
@@ -130,55 +168,46 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(fu
         "aria-label": ariaLabel,
         role: "textbox",
         "aria-multiline": "true",
+        "aria-placeholder": placeholder,
       },
       handleKeyDown: (_view, event) => {
         if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key === "Enter") {
           event.preventDefault();
-          onSubmitRef.current?.();
+          onSubmitShortcut();
           return true;
         }
         return false;
       },
     },
     onUpdate: ({ editor: activeEditor }) => {
-      const html = activeEditor.getHTML();
       const text = activeEditor.getText({ blockSeparator: "\n\n" }).trim();
-      const isEmpty = text.length === 0;
-      const normalizedHtml = isEmpty ? "" : html;
-      lastEmittedValueRef.current = normalizedHtml;
-      onChangeRef.current({
-        html: normalizedHtml,
-        text,
-        isEmpty,
-      });
+      const html = text.length === 0 ? "" : activeEditor.getHTML();
+      lastEmittedValueRef.current = html;
+      onChange({ html, text });
     },
   });
 
-  // Dynamic placeholder synchronization (React 19 compliant: ref written inside useEffect)
+  // An empty transaction makes the placeholder extension read the new text.
   useEffect(() => {
-    placeholderRef.current = placeholder;
     if (editor && !editor.isDestroyed) {
       editor.view.dispatch(editor.state.tr);
     }
   }, [editor, placeholder]);
 
+  // Without `false` this emits an update, which would save the editor's current (still empty)
+  // text over the stored draft.
   useEffect(() => {
     if (editor && !editor.isDestroyed) {
-      editor.setEditable(!disabled);
+      editor.setEditable(!disabled, false);
     }
   }, [disabled, editor]);
 
-  // Sync external value changes (ticket switch reset, hydration, AI draft, clear)
+  // Takes over text that did not come from typing here: a loaded draft, or the reset after a send.
   useEffect(() => {
-    if (!editor || editor.isDestroyed) {
-      return;
+    if (editor && !editor.isDestroyed && value !== lastEmittedValueRef.current) {
+      lastEmittedValueRef.current = value;
+      editor.commands.setContent(toHtml(value, bodyFormat), { emitUpdate: false });
     }
-    if (value === lastEmittedValueRef.current) {
-      return;
-    }
-    const nextContent = bodyFormat === "html" ? value : plainTextToHtml(value);
-    lastEmittedValueRef.current = value;
-    editor.commands.setContent(nextContent || "", { emitUpdate: false });
   }, [bodyFormat, editor, value]);
 
   useImperativeHandle(
@@ -187,162 +216,81 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(fu
       focus: () => {
         editor?.commands.focus("end");
       },
-      insertText: (text: string) => {
-        if (!editor || editor.isDestroyed) {
-          return;
-        }
-        editor.chain().focus().insertContent(text).run();
+      insertText: (text) => {
+        // A single paragraph continues the line at the cursor.
+        const html =
+          toParagraphs(text).length === 1 ? toParagraphs(text)[0] : toHtml(text, "plain");
+        editor
+          ?.chain()
+          .focus()
+          .insertContent(html ?? "")
+          .run();
       },
-      setContent: (content: string, format: BodyFormat) => {
-        if (!editor || editor.isDestroyed) {
-          return;
-        }
-        const html = format === "html" ? content : plainTextToHtml(content);
-        editor.commands.setContent(html || "", { emitUpdate: true });
+      setContent: (content, format) => {
+        editor?.commands.setContent(toHtml(content, format), { emitUpdate: true });
       },
     }),
     [editor],
   );
 
-  const marks = useEditorState({
+  const activeFormats = useEditorState({
     editor,
-    selector: ({ editor: activeEditor }) => ({
-      bold: activeEditor?.isActive("bold") ?? false,
-      italic: activeEditor?.isActive("italic") ?? false,
-      underline: activeEditor?.isActive("underline") ?? false,
-      bulletList: activeEditor?.isActive("bulletList") ?? false,
-      orderedList: activeEditor?.isActive("orderedList") ?? false,
-      code: activeEditor?.isActive("code") ?? false,
-      blockquote: activeEditor?.isActive("blockquote") ?? false,
-      link: activeEditor?.isActive("link") ?? false,
-    }),
+    selector: ({ editor: activeEditor }) =>
+      [...FORMATS.map((format) => format.name), "link"].filter((name) =>
+        activeEditor?.isActive(name),
+      ),
   });
 
-  const handleToggleLinkBar = () => {
-    if (!editor) {
-      return;
-    }
-    if (linkEditorOpen) {
-      setLinkEditorOpen(false);
-      setLinkError(null);
-      return;
-    }
-    const existingHref =
-      typeof editor.getAttributes("link").href === "string"
-        ? (editor.getAttributes("link").href as string)
-        : "";
-    setLinkHref(existingHref);
+  const closeLinkBar = () => {
+    setLinkHref(null);
     setLinkError(null);
-    setLinkEditorOpen(true);
+  };
+
+  const handleToggleLinkBar = () => {
+    if (linkHref !== null) {
+      closeLinkBar();
+      return;
+    }
+    const href: unknown = editor?.getAttributes("link").href;
+    setLinkHref(typeof href === "string" ? href : "");
   };
 
   const handleApplyLink = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!editor) {
-      return;
-    }
-    const trimmed = linkHref.trim();
-    if (trimmed.length === 0) {
-      editor.chain().focus().extendMarkRange("link").unsetLink().run();
-      setLinkEditorOpen(false);
-      setLinkError(null);
-      return;
-    }
-    if (!SAFE_LINK_SCHEME_RE.test(trimmed)) {
+    const href = linkHref?.trim() ?? "";
+    if (href.length > 0 && !SAFE_LINK_SCHEME_RE.test(href)) {
       setLinkError("Links must begin with https://, http://, or mailto:.");
       return;
     }
-    editor.chain().focus().extendMarkRange("link").setLink({ href: trimmed }).run();
-    setLinkEditorOpen(false);
-    setLinkError(null);
+    const chain = editor?.chain().focus().extendMarkRange("link");
+    (href.length > 0 ? chain?.setLink({ href }) : chain?.unsetLink())?.run();
+    closeLinkBar();
   };
+
+  const formatButton = (name: string, label: string, Icon: LucideIcon, onClick: () => void) => (
+    <button
+      key={name}
+      type="button"
+      className="composer-format-btn"
+      aria-label={label}
+      aria-pressed={activeFormats?.includes(name) ?? false}
+      disabled={disabled || !editor}
+      onClick={onClick}
+    >
+      <Icon size={15} aria-hidden="true" />
+    </button>
+  );
 
   return (
     <div>
       <div className="composer-toolbar" role="toolbar" aria-label="Text formatting">
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Bold"
-          aria-pressed={Boolean(marks?.bold)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleBold().run()}
-        >
-          <Bold size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Italic"
-          aria-pressed={Boolean(marks?.italic)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleItalic().run()}
-        >
-          <Italic size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Underline"
-          aria-pressed={Boolean(marks?.underline)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleUnderline().run()}
-        >
-          <UnderlineIcon size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Bullet list"
-          aria-pressed={Boolean(marks?.bulletList)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleBulletList().run()}
-        >
-          <List size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Ordered list"
-          aria-pressed={Boolean(marks?.orderedList)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleOrderedList().run()}
-        >
-          <ListOrdered size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Inline code"
-          aria-pressed={Boolean(marks?.code)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleCode().run()}
-        >
-          <Code size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Blockquote"
-          aria-pressed={Boolean(marks?.blockquote)}
-          disabled={disabled || !editor}
-          onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-        >
-          <Quote size={15} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="composer-format-btn"
-          aria-label="Insert link"
-          aria-pressed={Boolean(marks?.link)}
-          disabled={disabled || !editor}
-          onClick={handleToggleLinkBar}
-        >
-          <Link2 size={15} aria-hidden="true" />
-        </button>
+        {FORMATS.map(({ name, label, Icon, toggle }) =>
+          formatButton(name, label, Icon, () => editor && toggle(editor)),
+        )}
+        {formatButton("link", "Insert link", Link2, handleToggleLinkBar)}
       </div>
 
-      {linkEditorOpen ? (
+      {linkHref !== null ? (
         <form
           onSubmit={handleApplyLink}
           style={{
@@ -372,14 +320,7 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(fu
             <Button type="submit" variant="primary" size="sm">
               Apply
             </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                setLinkEditorOpen(false);
-                setLinkError(null);
-              }}
-            >
+            <Button variant="ghost" size="sm" onClick={closeLinkBar}>
               Cancel
             </Button>
           </div>
@@ -396,6 +337,4 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(fu
       </div>
     </div>
   );
-});
-
-export default RichComposer;
+}

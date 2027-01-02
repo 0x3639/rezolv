@@ -3,7 +3,7 @@
 import type { LiveMembershipState } from "../core";
 import type { Keyring } from "../crypto";
 import type { Env } from "../env";
-import type { Principal, Role } from "../shared/types";
+import type { Principal } from "../shared/types";
 
 export type RequestWaitUntil = (promise: Promise<unknown>) => void;
 
@@ -11,19 +11,18 @@ export interface SessionRecord {
   readonly id: string;
   readonly userId: string;
   readonly organizationId: string;
-  readonly csrfTokenHash: string;
-  readonly expiresAt: number;
-  readonly lastSeenAt: number;
-  readonly createdAt: number;
   readonly userEmail: string;
   readonly userName: string;
   readonly userAvatarUrl: string | null;
-  readonly role: Role;
 }
 
 export interface AppVariables {
   requestId: string;
   keyring: Keyring;
+  /**
+   * Hosts of this deployment, refused as outbound fetch targets. Set by the auth guards and by
+   * `selfHostsMiddleware`; unset elsewhere, where the SSRF guard therefore fails closed.
+   */
   selfHosts: ReadonlySet<string>;
   clientIp: string;
   waitUntil: RequestWaitUntil;

@@ -8,9 +8,9 @@ import {
   stripTrailingDots,
   type Ipv4Octets,
   type Ipv6Hextets,
-  type SsrfHostInput,
   type SsrfScheme,
 } from "../core/adapters/ssrf";
+import type { Env } from "../env";
 import { AppError, ERROR_CODES, ValidationError } from "../shared/errors";
 
 export const MAX_URL_LENGTH = 4_096;
@@ -44,7 +44,6 @@ export const SLACK_WEBHOOK_HOSTS = new Set<string>(["hooks.slack.com", "hooks.sl
 
 export const SLACK_WEBHOOK_PATH_REGEX = /^\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+$/;
 export const TELEGRAM_BOT_TOKEN_REGEX = /^\d{5,15}:[A-Za-z0-9_-]{30,64}$/;
-export const TELEGRAM_NUMERIC_CHAT_ID_REGEX = /^-?\d{1,20}$/;
 export const TELEGRAM_CHAT_ID_REGEX = /^-?\d{1,20}$|^@[A-Za-z0-9_]{5,32}$/;
 
 export type SsrfBlockReason =
@@ -83,26 +82,22 @@ export interface AssertSafeWebhookOptions extends SsrfClassifyOptions {
   readonly dnsTimeoutMs?: number;
 }
 
+interface AllowedDestination {
+  readonly normalizedUrl: string;
+  readonly hostname: string;
+  readonly scheme: "https" | "http";
+  readonly hostKind: "ipv4" | "ipv6" | "domain";
+}
+
 export type SsrfClassification =
-  | {
-      readonly allowed: true;
-      readonly normalizedUrl: string;
-      readonly hostname: string;
-      readonly scheme: "https" | "http";
-      readonly hostKind: "ipv4" | "ipv6" | "domain";
-      readonly allowLocal: boolean;
-    }
+  | (AllowedDestination & { readonly allowed: true; readonly allowLocal: boolean })
   | {
       readonly allowed: false;
       readonly reason: SsrfBlockReason;
       readonly message: string;
     };
 
-export interface VerifiedWebhookDestination {
-  readonly normalizedUrl: string;
-  readonly hostname: string;
-  readonly scheme: "https" | "http";
-  readonly hostKind: "ipv4" | "ipv6" | "domain";
+export interface VerifiedWebhookDestination extends AllowedDestination {
   readonly resolvedIps: readonly string[];
 }
 
@@ -113,6 +108,10 @@ export class SsrfBlockedError extends AppError {
     super(ERROR_CODES.SSRF_BLOCKED, message, 400, { reason });
     this.reason = reason;
   }
+}
+
+function block(reason: SsrfBlockReason, message: string): never {
+  throw new SsrfBlockedError(reason, message);
 }
 
 /**
@@ -147,55 +146,19 @@ function isExtraReservedIpv6(ip: Ipv6Hextets): boolean {
   return isBenchmarking || isOrchid || isDoc3fff;
 }
 
-export function ipv4OctetsToU32(ip: Ipv4Octets): number {
-  return (((ip.a << 24) >>> 0) | (ip.b << 16) | (ip.c << 8) | ip.d) >>> 0;
-}
-
-export function u32ToIpv4Octets(value: number): Ipv4Octets {
-  const u = value >>> 0;
-  return {
-    a: (u >>> 24) & 0xff,
-    b: (u >>> 16) & 0xff,
-    c: (u >>> 8) & 0xff,
-    d: u & 0xff,
-  };
-}
-
 /**
  * Strictly parses a canonical dotted-quad IPv4 literal (`a.b.c.d`, each octet
  * decimal `0..255` with no leading zeros like `0177`, no hex, no shorthand).
  */
 export function parseIpv4Strict(raw: string): Ipv4Octets | null {
-  const parts = raw.split(".");
-  if (parts.length !== 4) {
+  const octets = raw
+    .split(".")
+    .map((part) => (/^(?:0|[1-9]\d{0,2})$/.test(part) ? Number(part) : Number.NaN));
+  if (octets.length !== 4 || !octets.every((octet) => octet <= 255)) {
     return null;
   }
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (part.length === 0 || part.length > 3) {
-      return null;
-    }
-    if (part.length > 1 && part.charCodeAt(0) === 48) {
-      return null;
-    }
-    for (let i = 0; i < part.length; i++) {
-      const c = part.charCodeAt(i);
-      if (c < 48 || c > 57) {
-        return null;
-      }
-    }
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) {
-      return null;
-    }
-    octets.push(n);
-  }
-  return {
-    a: octets[0] as number,
-    b: octets[1] as number,
-    c: octets[2] as number,
-    d: octets[3] as number,
-  };
+  const [a, b, c, d] = octets as [number, number, number, number];
+  return { a, b, c, d };
 }
 
 /**
@@ -204,22 +167,32 @@ export function parseIpv4Strict(raw: string): Ipv4Octets | null {
  * octets `127.0.0.01`) that WHATWG `new URL()` silently normalizes.
  */
 export function isObfuscatedIpv4Literal(rawHost: string): boolean {
-  const trimmed = stripTrailingDotsLinear(rawHost);
-  if (trimmed.length === 0 || trimmed.startsWith("[") || trimmed.includes(":")) {
-    return false;
-  }
-  const parts = trimmed.split(".");
-  if (parts.length < 1 || parts.length > 4) {
-    return false;
-  }
-  const numericPartPattern = /^(?:0x[0-9a-f]+|\d+)$/i;
-  for (const part of parts) {
-    if (!numericPartPattern.test(part)) {
-      return false;
-    }
-  }
+  const host = stripTrailingDotsLinear(rawHost);
+  const labels = host.split(".");
   // All 1..4 labels are numeric/octal/hex: obfuscated unless it is strict canonical 4-octet decimal.
-  return parseIpv4Strict(trimmed) === null;
+  return (
+    labels.length <= 4 &&
+    labels.every((label) => /^(?:0x[0-9a-f]+|\d+)$/i.test(label)) &&
+    parseIpv4Strict(host) === null
+  );
+}
+
+/** Parses the hextets on one side of `::`; only the last group may be an embedded IPv4 address. */
+function parseHextets(side: string, allowIpv4Tail: boolean): number[] | null {
+  const hextets: number[] = [];
+  const groups = side === "" ? [] : side.split(":");
+  for (const [i, group] of groups.entries()) {
+    if (/^[0-9a-fA-F]{1,4}$/.test(group)) {
+      hextets.push(Number.parseInt(group, 16));
+      continue;
+    }
+    const v4 = allowIpv4Tail && i === groups.length - 1 ? parseIpv4Strict(group) : null;
+    if (v4 === null) {
+      return null;
+    }
+    hextets.push((v4.a << 8) | v4.b, (v4.c << 8) | v4.d);
+  }
+  return hextets;
 }
 
 /**
@@ -229,103 +202,22 @@ export function isObfuscatedIpv4Literal(rawHost: string): boolean {
  * non-canonical embedded IPv4, multiple `::`, and malformed hextets.
  */
 export function parseIpv6Strict(raw: string): Ipv6Hextets | null {
-  let inner = raw;
-  if (inner.startsWith("[") || inner.endsWith("]")) {
-    if (!inner.startsWith("[") || !inner.endsWith("]")) {
-      return null;
-    }
-    inner = inner.slice(1, -1);
-  }
-  if (inner.length === 0 || inner.includes("%") || inner.includes(":::")) {
+  const isBracketed = raw.startsWith("[");
+  if (isBracketed !== raw.endsWith("]")) {
     return null;
   }
-
-  const doubleColonParts = inner.split("::");
-  if (doubleColonParts.length > 2) {
+  const inner = isBracketed ? raw.slice(1, -1) : raw;
+  const sides = inner.split("::");
+  const [left, right = []] = sides.map((side, i) => parseHextets(side, i === sides.length - 1));
+  if (!left || !right || sides.length > 2) {
     return null;
   }
-
-  const hasCompression = doubleColonParts.length === 2;
-  const leftRaw = doubleColonParts[0] ?? "";
-  const rightRaw = hasCompression ? (doubleColonParts[1] ?? "") : "";
-
-  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
-    if (side.length === 0) {
-      return [];
-    }
-    if (side.startsWith(":") || side.endsWith(":")) {
-      return null;
-    }
-    const tokens = side.split(":");
-    const hextets: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i] as string;
-      if (tok.length === 0) {
-        return null;
-      }
-      if (tok.includes(".")) {
-        if (!allowIpv4Tail || i !== tokens.length - 1) {
-          return null;
-        }
-        const v4 = parseIpv4Strict(tok);
-        if (v4 === null) {
-          return null;
-        }
-        hextets.push(((v4.a << 8) | v4.b) & 0xffff);
-        hextets.push(((v4.c << 8) | v4.d) & 0xffff);
-      } else {
-        if (tok.length > 4 || !/^[0-9a-fA-F]{1,4}$/.test(tok)) {
-          return null;
-        }
-        hextets.push(Number.parseInt(tok, 16));
-      }
-    }
-    return hextets;
-  };
-
-  const left = parseSide(leftRaw, !hasCompression);
-  if (left === null) {
+  const missing = 8 - left.length - right.length;
+  if (sides.length === 2 ? missing < 1 : missing !== 0) {
     return null;
   }
-  const right = hasCompression ? parseSide(rightRaw, true) : [];
-  if (right === null) {
-    return null;
-  }
-
-  if (hasCompression) {
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) {
-      return null;
-    }
-    const full = [...left, ...new Array<number>(missing).fill(0), ...right];
-    if (full.length !== 8) {
-      return null;
-    }
-    return [
-      full[0] as number,
-      full[1] as number,
-      full[2] as number,
-      full[3] as number,
-      full[4] as number,
-      full[5] as number,
-      full[6] as number,
-      full[7] as number,
-    ];
-  }
-
-  if (left.length !== 8) {
-    return null;
-  }
-  return [
-    left[0] as number,
-    left[1] as number,
-    left[2] as number,
-    left[3] as number,
-    left[4] as number,
-    left[5] as number,
-    left[6] as number,
-    left[7] as number,
-  ];
+  const hextets: number[] = [...left, ...new Array<number>(missing).fill(0), ...right];
+  return hextets as unknown as Ipv6Hextets;
 }
 
 function normalizeHostEntry(raw: string): string | null {
@@ -333,7 +225,7 @@ function normalizeHostEntry(raw: string): string | null {
   if (trimmed.length === 0 || trimmed.length > MAX_URL_LENGTH) {
     return null;
   }
-  let host = trimmed;
+  let host: string;
   if (trimmed.includes("://")) {
     try {
       host = new URL(trimmed).hostname;
@@ -341,23 +233,35 @@ function normalizeHostEntry(raw: string): string | null {
       return null;
     }
   } else {
-    const slashIdx = host.indexOf("/");
-    if (slashIdx !== -1) {
-      host = host.slice(0, slashIdx);
-    }
+    host = trimmed.replace(/\/.*$/s, "");
     if (!host.startsWith("[")) {
-      const colonIdx = host.indexOf(":");
-      if (colonIdx !== -1) {
-        host = host.slice(0, colonIdx);
-      }
+      host = host.replace(/:.*$/s, "");
     }
   }
   host = host.toLowerCase();
   if (host.startsWith("[") && host.endsWith("]")) {
     return host;
   }
-  const stripped = host.length <= 512 ? stripTrailingDots(host) : stripTrailingDotsLinear(host);
-  return stripped.length > 0 ? stripped : null;
+  return canonicalizeHost(host) || null;
+}
+
+function canonicalizeHost(host: string): string {
+  // The verified kernel only takes hostnames up to 512 characters.
+  return host.length <= 512 ? stripTrailingDots(host) : stripTrailingDotsLinear(host);
+}
+
+/** `system_state.deployment_hosts` holds either a JSON array or a comma / space separated list. */
+function parseDeploymentHosts(raw: string): readonly string[] {
+  if (!raw.trim().startsWith("[")) {
+    return raw.split(/[,\s]+/);
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
+  } catch {
+    // Ignore a malformed JSON list; other self-host sources still apply.
+    return [];
+  }
 }
 
 /**
@@ -365,84 +269,28 @@ function normalizeHostEntry(raw: string): string | null {
  * from `APP_URL`, `ADDITIONAL_SELF_HOSTS`, `system_state.deployment_hosts`, and explicit entries.
  */
 export function buildSelfHosts(sources: SsrfSelfHostSources): Set<string> {
-  const set = new Set<string>();
-  const addEntry = (value: string): void => {
-    const normalized = normalizeHostEntry(value);
-    if (normalized !== null) {
-      set.add(normalized);
-    }
-  };
-
-  if (sources.appUrl) {
-    addEntry(sources.appUrl);
-  }
-  if (sources.selfHosts) {
-    for (const h of sources.selfHosts) {
-      addEntry(h);
-    }
-  }
-  if (typeof sources.additionalSelfHosts === "string") {
-    for (const part of sources.additionalSelfHosts.split(/[,\s]+/)) {
-      addEntry(part);
-    }
-  } else if (Array.isArray(sources.additionalSelfHosts)) {
-    for (const part of sources.additionalSelfHosts) {
-      addEntry(part);
-    }
-  }
-  if (typeof sources.deploymentHosts === "string") {
-    const trimmed = sources.deploymentHosts.trim();
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (typeof item === "string") {
-              addEntry(item);
-            }
-          }
-        }
-      } catch {
-        // Ignore malformed JSON list; other self-host sources still apply.
-      }
-    } else if (trimmed.length > 0) {
-      for (const part of trimmed.split(/[,\s]+/)) {
-        addEntry(part);
-      }
-    }
-  } else if (Array.isArray(sources.deploymentHosts)) {
-    for (const part of sources.deploymentHosts) {
-      addEntry(part);
-    }
-  }
-
-  return set;
+  const { appUrl = "", selfHosts = [], additionalSelfHosts = [], deploymentHosts = [] } = sources;
+  const entries = [
+    appUrl,
+    ...selfHosts,
+    ...(typeof additionalSelfHosts === "string"
+      ? additionalSelfHosts.split(/[,\s]+/)
+      : additionalSelfHosts),
+    ...(typeof deploymentHosts === "string"
+      ? parseDeploymentHosts(deploymentHosts)
+      : deploymentHosts),
+  ];
+  return new Set(entries.map(normalizeHostEntry).filter((host) => host !== null));
 }
 
+/** Host part of a URL exactly as written, before WHATWG parsing rewrites it. */
 function extractRawAuthorityHost(rawUrl: string): string | null {
-  const schemeEnd = rawUrl.indexOf("://");
-  if (schemeEnd === -1) {
+  const authority = /:\/\/([^/?#\\]*)/.exec(rawUrl)?.[1];
+  if (authority === undefined) {
     return null;
   }
-  const rest = rawUrl.slice(schemeEnd + 3);
-  let end = rest.length;
-  for (let i = 0; i < rest.length; i++) {
-    const c = rest.charCodeAt(i);
-    // '/', '?', '#', '\\'
-    if (c === 47 || c === 63 || c === 35 || c === 92) {
-      end = i;
-      break;
-    }
-  }
-  const authority = rest.slice(0, end);
-  const atIdx = authority.lastIndexOf("@");
-  const hostPort = atIdx === -1 ? authority : authority.slice(atIdx + 1);
-  if (hostPort.startsWith("[")) {
-    const closeIdx = hostPort.indexOf("]");
-    return closeIdx === -1 ? hostPort : hostPort.slice(0, closeIdx + 1);
-  }
-  const colonIdx = hostPort.indexOf(":");
-  return colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx);
+  const hostPort = authority.slice(authority.lastIndexOf("@") + 1);
+  return /^(?:\[[^\]]*\]?|[^:]*)/.exec(hostPort)![0];
 }
 
 function isCloudMetadataHostname(host: string): boolean {
@@ -453,278 +301,178 @@ function isCloudMetadataHostname(host: string): boolean {
   );
 }
 
-function hasDisallowedPrivateSuffix(host: string, allowTestDomains: boolean): boolean {
-  for (const suffix of PRIVATE_HOST_SUFFIXES) {
-    if (host.endsWith(suffix)) {
-      return true;
-    }
-  }
-  if (!allowTestDomains) {
-    for (const suffix of TEST_RESERVED_SUFFIXES) {
-      if (host.endsWith(suffix)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function classifyDomainHost(
+/** Applies the host policy to a canonical domain name, throwing when it is not allowed. */
+function assertAllowedDomain(
   host: string,
-  selfHosts: ReadonlySet<string>,
-  allowLocal: boolean,
-  allowTestDomains: boolean,
-): { ok: true; input: SsrfHostInput } | { ok: false; reason: SsrfBlockReason; message: string } {
-  const isMeta = isCloudMetadataHostname(host);
-  const matchesSelf = selfHosts.has(host);
-
-  if (isMeta) {
-    return {
-      ok: false,
-      reason: "metadata_host",
-      message: "Cloud metadata hostnames are unconditionally blocked.",
-    };
+  scheme: SsrfScheme,
+  { selfHosts, allowLocal, allowTestDomains }: HostPolicy,
+): void {
+  const isCloudMetadataHost = isCloudMetadataHostname(host);
+  const matchesSelfHost = selfHosts.has(host);
+  if (isCloudMetadataHost) {
+    block("metadata_host", "Cloud metadata hostnames are unconditionally blocked.");
   }
-  if (matchesSelf) {
-    return {
-      ok: false,
-      reason: "self_host",
-      message: "Webhook destination cannot target this deployment's own hostname.",
-    };
+  if (matchesSelfHost) {
+    block("self_host", "Webhook destination cannot target this deployment's own hostname.");
   }
 
   const isLocalhost = host === "localhost" || host.endsWith(".localhost");
-  const isSingleLabel = !host.includes(".");
-  const hasPrivateSuffix = hasDisallowedPrivateSuffix(host, allowTestDomains);
+  const blockedSuffixes = [
+    ...PRIVATE_HOST_SUFFIXES,
+    ...(allowTestDomains ? [] : TEST_RESERVED_SUFFIXES),
+  ];
+  const hasPrivateSuffix = blockedSuffixes.some((suffix) => host.endsWith(suffix));
 
   // Even in dev mode with allowLocal, non-localhost private suffixes (.internal, .local, .arpa, etc.)
   // remain blocked; only localhost / *.localhost are relaxed in dev.
   if (hasPrivateSuffix && !isLocalhost) {
-    return {
-      ok: false,
-      reason: "private_or_reserved_host",
-      message: "Private or reserved DNS suffix is not allowed.",
-    };
+    block("private_or_reserved_host", "Private or reserved DNS suffix is not allowed.");
   }
-
-  const isLocalhostOrLocal = isLocalhost || isSingleLabel || hasPrivateSuffix;
-  const domainInput: SsrfHostInput = {
-    kind: "domain",
-    isLocalhostOrLocal,
-    isCloudMetadataHost: isMeta,
-    matchesSelfHost: matchesSelf,
-  };
-
+  const isLocalhostOrLocal = isLocalhost || !host.includes(".");
   if (!allowLocal && isLocalhostOrLocal) {
-    return {
-      ok: false,
-      reason: "private_or_reserved_host",
-      message: "Localhost, single-label, and private-suffix hosts are not allowed.",
-    };
+    block(
+      "private_or_reserved_host",
+      "Localhost, single-label, and private-suffix hosts are not allowed.",
+    );
   }
 
-  return { ok: true, input: domainInput };
+  const verdict = checkDestination(
+    scheme,
+    { kind: "domain", isLocalhostOrLocal, isCloudMetadataHost, matchesSelfHost },
+    allowLocal,
+  );
+  if (verdict !== "allowed") {
+    block("private_or_reserved_host", "Target domain failed SSRF host policy check.");
+  }
+}
+
+interface HostPolicy {
+  readonly selfHosts: ReadonlySet<string>;
+  readonly allowLocal: boolean;
+  readonly allowTestDomains: boolean;
+}
+
+function buildHostPolicy(options: SsrfClassifyOptions): HostPolicy {
+  return {
+    selfHosts: buildSelfHosts(options),
+    allowLocal: options.appEnv === "development" && options.allowLocalWebhooks === true,
+    allowTestDomains: options.allowTestDomains === true,
+  };
 }
 
 /**
- * Pure synchronous URL + host + IP SSRF classifier backed by the formally
- * verified Bend kernel (`src/core/adapters/ssrf.ts`).
+ * Pure synchronous URL + host + IP SSRF check backed by the formally verified Bend kernel
+ * (`src/core/adapters/ssrf.ts`). Throws `SsrfBlockedError` unless the destination is allowed.
  */
+function inspectDestinationUrl(
+  rawUrl: string,
+  appEnv: string | undefined,
+  policy: HostPolicy,
+): AllowedDestination {
+  const { selfHosts, allowLocal } = policy;
+  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+    block("invalid_url", "Destination URL is empty.");
+  }
+  if (rawUrl.length > MAX_URL_LENGTH) {
+    block("invalid_url", `Destination URL exceeds maximum length of ${MAX_URL_LENGTH} characters.`);
+  }
+
+  // Fail closed whenever appEnv !== "development" and selfHosts is unconfigured
+  // (covers production, staging, omitted appEnv, or env typos).
+  if (appEnv !== "development" && selfHosts.size === 0) {
+    block(
+      "missing_self_hosts",
+      "At least one deployment self-host (appUrl, selfHosts, or deploymentHosts) is required outside development.",
+    );
+  }
+
+  // Check raw authority BEFORE WHATWG URL normalization to catch hex/octal/integer IPv4 and IPv6 zone IDs.
+  const url = rawUrl.trim();
+  const rawAuthHost = extractRawAuthorityHost(url);
+  if (rawAuthHost?.startsWith("[") && parseIpv6Strict(rawAuthHost) === null) {
+    block("invalid_ipv6", "Malformed or zone-scoped IPv6 literal is not allowed.");
+  }
+  if (rawAuthHost !== null && isObfuscatedIpv4Literal(rawAuthHost)) {
+    block(
+      "obfuscated_ip",
+      "Non-canonical (hex, octal, integer, or shorthand) IPv4 literals are not allowed.",
+    );
+  }
+
+  const parsed = URL.parse(url);
+  if (parsed === null) {
+    block("invalid_url", "Destination URL is malformed.");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    block("embedded_credentials", "Embedded URL credentials are not allowed.");
+  }
+  const scheme = parsed.protocol === "https:" ? "https" : "http";
+  if (parsed.protocol !== `${scheme}:` || (scheme === "http" && !allowLocal)) {
+    block(
+      "disallowed_scheme",
+      allowLocal
+        ? "Only https: and http: schemes are allowed."
+        : "Only https: URLs are allowed in production.",
+    );
+  }
+  if (!allowLocal && parsed.port !== "" && parsed.port !== "443") {
+    block("disallowed_port", "Only default HTTPS port 443 is allowed in production.");
+  }
+
+  const rawHostname = parsed.hostname.toLowerCase();
+  if (rawHostname.length > 512) {
+    block("invalid_url", "Hostname exceeds maximum allowed length.");
+  }
+  const isIpv6 = rawHostname.startsWith("[") || rawHostname.includes(":");
+  const hostname = isIpv6 ? rawHostname : stripTrailingDots(rawHostname);
+  if (hostname.length === 0) {
+    block("empty_host", "URL hostname is empty.");
+  }
+
+  const ipv6 = isIpv6 ? parseIpv6Strict(hostname) : null;
+  const ipv4 = isIpv6 ? null : parseIpv4Strict(hostname);
+  if (isIpv6 && ipv6 === null) {
+    block("invalid_ipv6", "Invalid IPv6 host literal.");
+  }
+  if (ipv6 === null && ipv4 === null) {
+    assertAllowedDomain(hostname, scheme, policy);
+    return { normalizedUrl: parsed.toString(), hostname, scheme, hostKind: "domain" };
+  }
+
+  if (selfHosts.has(hostname)) {
+    block("self_host", "Webhook destination cannot target this deployment's own address.");
+  }
+  const hostKind = ipv6 !== null ? "ipv6" : "ipv4";
+  const isPublic =
+    ipv6 !== null
+      ? checkDestination(scheme, { kind: "ipv6", ip: ipv6 }, allowLocal) === "allowed" &&
+        !isExtraReservedIpv6(ipv6)
+      : checkDestination(scheme, { kind: "ipv4", ip: ipv4! }, allowLocal) === "allowed" &&
+        !isExtraReservedIpv4(ipv4!);
+  if (!isPublic) {
+    block(
+      "blocked_ip",
+      `Target ${ipv6 !== null ? "IPv6" : "IPv4"} address is in a blocked or non-public range.`,
+    );
+  }
+  return { normalizedUrl: parsed.toString(), hostname, scheme, hostKind };
+}
+
+/** Non-throwing form of the synchronous SSRF check. */
 export function classifyDestinationUrl(
   rawUrl: string,
   options: SsrfClassifyOptions = {},
 ): SsrfClassification {
-  if (typeof rawUrl !== "string") {
-    return { allowed: false, reason: "invalid_url", message: "Destination URL is empty." };
-  }
-  if (rawUrl.length > MAX_URL_LENGTH) {
-    return {
-      allowed: false,
-      reason: "invalid_url",
-      message: `Destination URL exceeds maximum length of ${MAX_URL_LENGTH} characters.`,
-    };
-  }
-
-  const trimmedInput = rawUrl.trim();
-  if (trimmedInput.length === 0) {
-    return { allowed: false, reason: "invalid_url", message: "Destination URL is empty." };
-  }
-
-  const allowLocal = options.appEnv === "development" && options.allowLocalWebhooks === true;
-  const allowTestDomains = options.allowTestDomains === true;
-  const selfHosts = buildSelfHosts(options);
-
-  // Fail closed whenever appEnv !== "development" and selfHosts is unconfigured
-  // (covers production, staging, omitted appEnv, or env typos).
-  if (options.appEnv !== "development" && selfHosts.size === 0) {
-    return {
-      allowed: false,
-      reason: "missing_self_hosts",
-      message:
-        "At least one deployment self-host (appUrl, selfHosts, or deploymentHosts) is required outside development.",
-    };
-  }
-
-  // Check raw authority BEFORE WHATWG URL normalization to catch hex/octal/integer IPv4 and IPv6 zone IDs.
-  const rawAuthHost = extractRawAuthorityHost(trimmedInput);
-  if (rawAuthHost !== null) {
-    if (rawAuthHost.startsWith("[")) {
-      if (rawAuthHost.includes("%") || parseIpv6Strict(rawAuthHost) === null) {
-        return {
-          allowed: false,
-          reason: "invalid_ipv6",
-          message: "Malformed or zone-scoped IPv6 literal is not allowed.",
-        };
-      }
-    } else if (isObfuscatedIpv4Literal(rawAuthHost)) {
-      return {
-        allowed: false,
-        reason: "obfuscated_ip",
-        message: "Non-canonical (hex, octal, integer, or shorthand) IPv4 literals are not allowed.",
-      };
-    }
-  }
-
-  let parsed: URL;
+  const policy = buildHostPolicy(options);
   try {
-    parsed = new URL(trimmedInput);
-  } catch {
-    return { allowed: false, reason: "invalid_url", message: "Destination URL is malformed." };
-  }
-
-  if (parsed.username !== "" || parsed.password !== "") {
-    return {
-      allowed: false,
-      reason: "embedded_credentials",
-      message: "Embedded URL credentials are not allowed.",
-    };
-  }
-
-  const scheme: SsrfScheme =
-    parsed.protocol === "https:" ? "https" : parsed.protocol === "http:" ? "http" : "other";
-  if (scheme === "other" || (scheme === "http" && !allowLocal)) {
-    return {
-      allowed: false,
-      reason: "disallowed_scheme",
-      message: allowLocal
-        ? "Only https: and http: schemes are allowed."
-        : "Only https: URLs are allowed in production.",
-    };
-  }
-
-  if (!allowLocal && parsed.port !== "" && parsed.port !== "443") {
-    return {
-      allowed: false,
-      reason: "disallowed_port",
-      message: "Only default HTTPS port 443 is allowed in production.",
-    };
-  }
-
-  const rawHostname = parsed.hostname.toLowerCase();
-  if (rawHostname.length === 0) {
-    return { allowed: false, reason: "empty_host", message: "URL hostname is empty." };
-  }
-
-  if (rawHostname.startsWith("[") || rawHostname.includes(":")) {
-    const hextets = parseIpv6Strict(rawHostname);
-    if (hextets === null) {
-      return {
-        allowed: false,
-        reason: "invalid_ipv6",
-        message: "Invalid IPv6 host literal.",
-      };
+    const destination = inspectDestinationUrl(rawUrl, options.appEnv, policy);
+    return { allowed: true, ...destination, allowLocal: policy.allowLocal };
+  } catch (err) {
+    if (err instanceof SsrfBlockedError) {
+      return { allowed: false, reason: err.reason, message: err.message };
     }
-    if (selfHosts.has(rawHostname)) {
-      return {
-        allowed: false,
-        reason: "self_host",
-        message: "Webhook destination cannot target this deployment's own address.",
-      };
-    }
-    const verdict = checkDestination(scheme, { kind: "ipv6", ip: hextets }, allowLocal);
-    if (verdict !== "allowed" || isExtraReservedIpv6(hextets)) {
-      return {
-        allowed: false,
-        reason: "blocked_ip",
-        message: "Target IPv6 address is in a blocked or non-public range.",
-      };
-    }
-    return {
-      allowed: true,
-      normalizedUrl: parsed.toString(),
-      hostname: rawHostname,
-      scheme,
-      hostKind: "ipv6",
-      allowLocal,
-    };
+    throw err;
   }
-
-  if (rawHostname.length > 512) {
-    return {
-      allowed: false,
-      reason: "invalid_url",
-      message: "Hostname exceeds maximum allowed length.",
-    };
-  }
-
-  const canonicalHost = stripTrailingDots(rawHostname);
-  if (canonicalHost.length === 0) {
-    return { allowed: false, reason: "empty_host", message: "Canonical hostname is empty." };
-  }
-
-  const ipv4 = parseIpv4Strict(canonicalHost);
-  if (ipv4 !== null) {
-    if (selfHosts.has(canonicalHost)) {
-      return {
-        allowed: false,
-        reason: "self_host",
-        message: "Webhook destination cannot target this deployment's own address.",
-      };
-    }
-    const verdict = checkDestination(scheme, { kind: "ipv4", ip: ipv4 }, allowLocal);
-    if (verdict !== "allowed" || isExtraReservedIpv4(ipv4)) {
-      return {
-        allowed: false,
-        reason: "blocked_ip",
-        message: "Target IPv4 address is in a blocked or non-public range.",
-      };
-    }
-    return {
-      allowed: true,
-      normalizedUrl: parsed.toString(),
-      hostname: canonicalHost,
-      scheme,
-      hostKind: "ipv4",
-      allowLocal,
-    };
-  }
-
-  const domainCheck = classifyDomainHost(canonicalHost, selfHosts, allowLocal, allowTestDomains);
-  if (!domainCheck.ok) {
-    return {
-      allowed: false,
-      reason: domainCheck.reason,
-      message: domainCheck.message,
-    };
-  }
-
-  const verdict = checkDestination(scheme, domainCheck.input, allowLocal);
-  if (verdict !== "allowed") {
-    return {
-      allowed: false,
-      reason: "private_or_reserved_host",
-      message: "Target domain failed SSRF host policy check.",
-    };
-  }
-
-  return {
-    allowed: true,
-    normalizedUrl: parsed.toString(),
-    hostname: canonicalHost,
-    scheme,
-    hostKind: "domain",
-    allowLocal,
-  };
 }
 
 interface DohAnswer {
@@ -753,29 +501,56 @@ async function queryDohRecord(
     redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (response.status >= 300 && response.status < 400) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new SsrfBlockedError(
-      "dns_resolution_failed",
-      `DoH ${recordType} lookup returned redirect HTTP ${response.status}.`,
-    );
-  }
+  // Also rejects 3xx: redirects are never followed.
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    throw new SsrfBlockedError(
-      "dns_resolution_failed",
-      `DoH ${recordType} lookup returned HTTP ${response.status}.`,
-    );
+    block("dns_resolution_failed", `DoH ${recordType} lookup returned HTTP ${response.status}.`);
   }
   const body: unknown = await response.json();
   if (typeof body !== "object" || body === null) {
-    throw new SsrfBlockedError("dns_resolution_failed", `Invalid DoH ${recordType} JSON response.`);
+    block("dns_resolution_failed", `Invalid DoH ${recordType} JSON response.`);
   }
   return body as DohResponse;
 }
 
+/** Checks one DoH answer; returns the address it contributes, if any. */
+function verifyDnsAnswer(
+  { type, data }: DohAnswer,
+  scheme: SsrfScheme,
+  policy: HostPolicy,
+): string | null {
+  const value = typeof data === "string" ? data.trim() : null;
+  if (value !== null && type === 5) {
+    const cname = canonicalizeHost(value.toLowerCase());
+    if (cname.length === 0) {
+      block("dns_blocked_cname", "DNS CNAME resolved to empty host.");
+    }
+    try {
+      assertAllowedDomain(cname, scheme, policy);
+    } catch (err) {
+      const detail = err instanceof SsrfBlockedError ? err.message : "invalid hostname";
+      block("dns_blocked_cname", `DNS CNAME target blocked: ${detail}`);
+    }
+  }
+  if (value !== null && type === 1) {
+    const v4 = parseIpv4Strict(value);
+    if (v4 === null || isBlockedIpv4(v4, policy.allowLocal) || isExtraReservedIpv4(v4)) {
+      block("dns_blocked_ip", "DNS A record resolved to a blocked or invalid IPv4 address.");
+    }
+    return value;
+  }
+  if (value !== null && type === 28) {
+    const v6 = parseIpv6Strict(value);
+    if (v6 === null || isBlockedIpv6(v6, policy.allowLocal) || isExtraReservedIpv6(v6)) {
+      block("dns_blocked_ip", "DNS AAAA record resolved to a blocked or invalid IPv6 address.");
+    }
+    return value;
+  }
+  return null;
+}
+
 /**
- * Full pre-send SSRF guard combining `classifyDestinationUrl` (Bend kernel) with
+ * Full pre-send SSRF guard combining the synchronous check (Bend kernel) with
  * pre-send DoH `A` + `AAAA` resolution (`https://cloudflare-dns.com/dns-query`,
  * 3s timeout, fail-closed in production). Throws `SsrfBlockedError` on any violation.
  */
@@ -783,262 +558,134 @@ export async function assertSafeWebhookDestination(
   rawUrl: string,
   options: AssertSafeWebhookOptions = {},
 ): Promise<VerifiedWebhookDestination> {
-  const classification = classifyDestinationUrl(rawUrl, options);
-  if (!classification.allowed) {
-    throw new SsrfBlockedError(classification.reason, classification.message);
+  const policy = buildHostPolicy(options);
+  const destination = inspectDestinationUrl(rawUrl, options.appEnv, policy);
+  const { hostname, hostKind, scheme } = destination;
+
+  // IP literals are already verified; localhost in dev mode skips external DoH.
+  if (hostKind !== "domain") {
+    return { ...destination, resolvedIps: [hostname] };
+  }
+  if (policy.allowLocal && (hostname === "localhost" || hostname.endsWith(".localhost"))) {
+    return { ...destination, resolvedIps: [] };
   }
 
-  // IP literals already verified by Bend kernel; localhost in dev mode skips external DoH.
-  if (
-    classification.hostKind === "ipv4" ||
-    classification.hostKind === "ipv6" ||
-    (classification.allowLocal &&
-      (classification.hostname === "localhost" || classification.hostname.endsWith(".localhost")))
-  ) {
-    return {
-      normalizedUrl: classification.normalizedUrl,
-      hostname: classification.hostname,
-      scheme: classification.scheme,
-      hostKind: classification.hostKind,
-      resolvedIps: classification.hostKind === "domain" ? [] : [classification.hostname],
-    };
-  }
-
-  const fetchFn = options.fetchFn ?? defaultFetch;
-  const dohUrl = options.dohUrl ?? DEFAULT_DOH_URL;
-  const timeoutMs = options.dnsTimeoutMs ?? DEFAULT_DOH_TIMEOUT_MS;
-  const selfHosts = buildSelfHosts(options);
-  const allowTestDomains = options.allowTestDomains === true;
-
-  let aResp: DohResponse;
-  let aaaaResp: DohResponse;
-  try {
-    [aResp, aaaaResp] = await Promise.all([
-      queryDohRecord(classification.hostname, "A", fetchFn, dohUrl, timeoutMs),
-      queryDohRecord(classification.hostname, "AAAA", fetchFn, dohUrl, timeoutMs),
-    ]);
-  } catch (err) {
+  const {
+    fetchFn = defaultFetch,
+    dohUrl = DEFAULT_DOH_URL,
+    dnsTimeoutMs = DEFAULT_DOH_TIMEOUT_MS,
+  } = options;
+  const responses = await Promise.all([
+    queryDohRecord(hostname, "A", fetchFn, dohUrl, dnsTimeoutMs),
+    queryDohRecord(hostname, "AAAA", fetchFn, dohUrl, dnsTimeoutMs),
+  ]).catch((err: unknown) => {
     if (err instanceof SsrfBlockedError) {
       throw err;
     }
-    throw new SsrfBlockedError("dns_resolution_failed", "DNS-over-HTTPS resolution failed.");
+    return block("dns_resolution_failed", "DNS-over-HTTPS resolution failed.");
+  });
+  if (responses.some(({ Status }) => Status !== undefined && Status !== 0)) {
+    block("dns_resolution_failed", "DNS resolution returned a non-NOERROR status.");
   }
 
-  if (
-    (aResp.Status !== undefined && aResp.Status !== 0) ||
-    (aaaaResp.Status !== undefined && aaaaResp.Status !== 0)
-  ) {
-    throw new SsrfBlockedError(
-      "dns_resolution_failed",
-      "DNS resolution returned a non-NOERROR status.",
-    );
-  }
-
-  const answers: readonly DohAnswer[] = [...(aResp.Answer ?? []), ...(aaaaResp.Answer ?? [])];
-  const resolvedIps: string[] = [];
-
-  for (const answer of answers) {
-    if (typeof answer.data !== "string") {
-      continue;
-    }
-    const data = answer.data.trim();
-    if (answer.type === 5) {
-      // CNAME target validation (strictly linear trailing-dot normalization)
-      const lower = data.toLowerCase();
-      const cnameHost =
-        lower.length <= 512 ? stripTrailingDots(lower) : stripTrailingDotsLinear(lower);
-      if (cnameHost.length === 0) {
-        throw new SsrfBlockedError("dns_blocked_cname", "DNS CNAME resolved to empty host.");
-      }
-      const cnameCheck = classifyDomainHost(
-        cnameHost,
-        selfHosts,
-        classification.allowLocal,
-        allowTestDomains,
-      );
-      if (!cnameCheck.ok) {
-        throw new SsrfBlockedError(
-          "dns_blocked_cname",
-          `DNS CNAME target blocked: ${cnameCheck.message}`,
-        );
-      }
-    } else if (answer.type === 1) {
-      const v4 = parseIpv4Strict(data);
-      if (v4 === null || isBlockedIpv4(v4, classification.allowLocal) || isExtraReservedIpv4(v4)) {
-        throw new SsrfBlockedError(
-          "dns_blocked_ip",
-          "DNS A record resolved to a blocked or invalid IPv4 address.",
-        );
-      }
-      resolvedIps.push(data);
-    } else if (answer.type === 28) {
-      const v6 = parseIpv6Strict(data);
-      if (v6 === null || isBlockedIpv6(v6, classification.allowLocal) || isExtraReservedIpv6(v6)) {
-        throw new SsrfBlockedError(
-          "dns_blocked_ip",
-          "DNS AAAA record resolved to a blocked or invalid IPv6 address.",
-        );
-      }
-      resolvedIps.push(data);
-    }
-  }
-
+  const resolvedIps = responses
+    .flatMap(({ Answer }) => Answer ?? [])
+    .map((answer) => verifyDnsAnswer(answer, scheme, policy))
+    .filter((ip) => ip !== null);
   if (resolvedIps.length === 0) {
-    throw new SsrfBlockedError(
-      "dns_resolution_failed",
-      "DNS lookup returned no usable A or AAAA records.",
-    );
+    block("dns_resolution_failed", "DNS lookup returned no usable A or AAAA records.");
   }
-
-  return {
-    normalizedUrl: classification.normalizedUrl,
-    hostname: classification.hostname,
-    scheme: classification.scheme,
-    hostKind: classification.hostKind,
-    resolvedIps,
-  };
+  return { ...destination, resolvedIps };
 }
-
-export type SlackWebhookValidationResult =
-  | { readonly valid: true; readonly normalizedUrl: string }
-  | { readonly valid: false; readonly reason: string };
 
 /**
  * Validates Slack Incoming Webhook URLs (`https://hooks.slack.com/services/T.../B.../...`
  * or `hooks.slack-gov.com`), pinning scheme, port, hostname, and path structure.
+ * Returns the normalized URL.
  */
-export function validateSlackWebhookUrl(rawUrl: string): SlackWebhookValidationResult {
+export function assertValidSlackWebhookUrl(rawUrl: string): string {
+  const fail = (reason: string): never => {
+    throw new ValidationError(reason);
+  };
   if (typeof rawUrl !== "string" || rawUrl.length > MAX_URL_LENGTH || rawUrl.trim().length === 0) {
-    return { valid: false, reason: "Slack webhook URL is required." };
+    return fail("Slack webhook URL is required.");
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    return { valid: false, reason: "Slack webhook URL is malformed." };
+  const parsed = URL.parse(rawUrl.trim());
+  if (parsed === null) {
+    return fail("Slack webhook URL is malformed.");
   }
   if (parsed.protocol !== "https:") {
-    return { valid: false, reason: "Slack webhook URL must use https:." };
+    return fail("Slack webhook URL must use https:.");
   }
   if (parsed.username !== "" || parsed.password !== "") {
-    return { valid: false, reason: "Slack webhook URL must not contain credentials." };
+    return fail("Slack webhook URL must not contain credentials.");
   }
   if (parsed.port !== "" && parsed.port !== "443") {
-    return { valid: false, reason: "Slack webhook URL must use default HTTPS port 443." };
+    return fail("Slack webhook URL must use default HTTPS port 443.");
   }
-  if (parsed.hostname.length > 512) {
-    return { valid: false, reason: "Slack webhook hostname is invalid." };
-  }
-  const host = stripTrailingDots(parsed.hostname.toLowerCase());
+  const host = canonicalizeHost(parsed.hostname.toLowerCase());
   if (!SLACK_WEBHOOK_HOSTS.has(host)) {
-    return {
-      valid: false,
-      reason: "Slack webhook host must be hooks.slack.com or hooks.slack-gov.com.",
-    };
+    return fail("Slack webhook host must be hooks.slack.com or hooks.slack-gov.com.");
   }
   if (parsed.search !== "" || parsed.hash !== "") {
-    return { valid: false, reason: "Slack webhook URL must not contain query or fragment." };
+    return fail("Slack webhook URL must not contain query or fragment.");
   }
   if (!SLACK_WEBHOOK_PATH_REGEX.test(parsed.pathname)) {
-    return {
-      valid: false,
-      reason: "Slack webhook path must match /services/T.../B.../<token>.",
-    };
+    return fail("Slack webhook path must match /services/T.../B.../<token>.");
   }
-  return { valid: true, normalizedUrl: `https://${host}${parsed.pathname}` };
-}
-
-export function assertValidSlackWebhookUrl(rawUrl: string): string {
-  const result = validateSlackWebhookUrl(rawUrl);
-  if (!result.valid) {
-    throw new ValidationError(result.reason);
-  }
-  return result.normalizedUrl;
+  return `https://${host}${parsed.pathname}`;
 }
 
 export interface TelegramConfigInput {
   readonly botToken: string;
   readonly chatId: string | number;
-  readonly numericChatIdOnly?: boolean;
-}
-
-export type TelegramConfigValidationResult =
-  | {
-      readonly valid: true;
-      readonly botToken: string;
-      readonly chatId: string;
-      readonly apiUrl: string;
-    }
-  | { readonly valid: false; readonly reason: string };
-
-/**
- * Builds the Telegram Bot `sendMessage` API URL using `encodeURIComponent`
- * after strictly validating `botToken`.
- */
-export function buildTelegramSendMessageUrl(botToken: string): string {
-  if (typeof botToken !== "string" || !TELEGRAM_BOT_TOKEN_REGEX.test(botToken)) {
-    throw new ValidationError("Invalid Telegram botToken format.");
-  }
-  return `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
 }
 
 /**
  * Validates Telegram Bot webhook configuration (`botToken` regex + numeric or
- * optional `@channel` `chatId`) and returns the safely constructed API URL.
+ * `@channel` `chatId`) and returns it with the safely constructed API URL.
  */
-export function validateTelegramConfig(
-  config: TelegramConfigInput,
-): TelegramConfigValidationResult {
-  if (typeof config !== "object" || config === null) {
-    return { valid: false, reason: "Telegram config must be an object." };
-  }
-  if (typeof config.botToken !== "string" || !TELEGRAM_BOT_TOKEN_REGEX.test(config.botToken)) {
-    return {
-      valid: false,
-      reason: "Telegram botToken must match <5-15 digits>:<30-64 token chars>.",
-    };
-  }
-
-  let chatIdStr: string;
-  if (typeof config.chatId === "number") {
-    if (!Number.isSafeInteger(config.chatId)) {
-      return { valid: false, reason: "Numeric Telegram chatId must be a safe integer." };
-    }
-    chatIdStr = String(config.chatId);
-  } else if (typeof config.chatId === "string") {
-    chatIdStr = config.chatId;
-  } else {
-    return { valid: false, reason: "Telegram chatId must be a string or integer." };
-  }
-
-  const chatPattern = config.numericChatIdOnly
-    ? TELEGRAM_NUMERIC_CHAT_ID_REGEX
-    : TELEGRAM_CHAT_ID_REGEX;
-  if (!chatPattern.test(chatIdStr)) {
-    return {
-      valid: false,
-      reason: config.numericChatIdOnly
-        ? "Telegram chatId must be a numeric ID."
-        : "Telegram chatId must be a numeric ID or @channel username.",
-    };
-  }
-
-  return {
-    valid: true,
-    botToken: config.botToken,
-    chatId: chatIdStr,
-    apiUrl: `https://api.telegram.org/bot${encodeURIComponent(config.botToken)}/sendMessage`,
-  };
-}
-
-export function assertValidTelegramConfig(config: TelegramConfigInput): {
+export function assertValidTelegramConfig({ botToken, chatId }: TelegramConfigInput): {
   readonly botToken: string;
   readonly chatId: string;
   readonly apiUrl: string;
 } {
-  const result = validateTelegramConfig(config);
-  if (!result.valid) {
-    throw new ValidationError(result.reason);
+  if (typeof botToken !== "string" || !TELEGRAM_BOT_TOKEN_REGEX.test(botToken)) {
+    throw new ValidationError("Telegram botToken must match <5-15 digits>:<30-64 token chars>.");
   }
-  return { botToken: result.botToken, chatId: result.chatId, apiUrl: result.apiUrl };
+  if (typeof chatId === "number" && !Number.isSafeInteger(chatId)) {
+    throw new ValidationError("Numeric Telegram chatId must be a safe integer.");
+  }
+  const chatIdText = String(chatId);
+  if (!TELEGRAM_CHAT_ID_REGEX.test(chatIdText)) {
+    throw new ValidationError("Telegram chatId must be a numeric ID or @channel username.");
+  }
+  return {
+    botToken,
+    chatId: chatIdText,
+    apiUrl: `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`,
+  };
+}
+
+/** Replacements for network access and host policy that tests inject into outbound requests. */
+export interface OutboundFetchOverrides {
+  readonly fetchFn?: typeof fetch;
+  readonly dohFetchFn?: typeof fetch;
+  readonly allowTestDomains?: boolean;
+}
+
+/** `assertSafeWebhookDestination` options of this deployment, from its environment and request. */
+export function deploymentSsrfOptions(
+  env: Pick<Env, "APP_URL" | "APP_ENV" | "ADDITIONAL_SELF_HOSTS" | "ALLOW_LOCAL_WEBHOOKS">,
+  ctx: OutboundFetchOverrides & { readonly selfHosts: Iterable<string> },
+): AssertSafeWebhookOptions {
+  return {
+    selfHosts: [...ctx.selfHosts],
+    appUrl: env.APP_URL,
+    additionalSelfHosts: env.ADDITIONAL_SELF_HOSTS,
+    appEnv: env.APP_ENV,
+    allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === "true",
+    allowTestDomains: ctx.allowTestDomains === true,
+    fetchFn: ctx.dohFetchFn ?? ctx.fetchFn ?? ((input, init) => fetch(input, init)),
+  };
 }

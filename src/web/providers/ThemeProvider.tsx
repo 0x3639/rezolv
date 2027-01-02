@@ -13,14 +13,14 @@ import {
 } from "react";
 import { safeLocalStorage, THEME_STORAGE_KEY } from "../lib/safeStorage";
 
-export type Theme = "light" | "dark";
+type Theme = "light" | "dark";
 
 export const THEME_COLORS: Readonly<Record<Theme, string>> = {
   light: "#3f0e40",
   dark: "#19171d",
 };
 
-export interface ThemeContextValue {
+interface ThemeContextValue {
   readonly theme: Theme;
   readonly setTheme: (next: Theme) => void;
   readonly toggleTheme: () => void;
@@ -60,7 +60,7 @@ function applyThemeToDocument(theme: Theme): void {
   }
 }
 
-export interface ThemeProviderProps {
+interface ThemeProviderProps {
   readonly children: ReactNode;
   readonly initialTheme?: Theme;
 }
@@ -96,14 +96,10 @@ export function ThemeProvider({ children, initialTheme }: ThemeProviderProps): R
     setThemeState(next);
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    setThemeState((prev) => {
-      const next: Theme = prev === "dark" ? "light" : "dark";
-      safeLocalStorage.setItem(THEME_STORAGE_KEY, next);
-      applyThemeToDocument(next);
-      return next;
-    });
-  }, []);
+  const toggleTheme = useCallback(
+    () => setTheme(theme === "dark" ? "light" : "dark"),
+    [setTheme, theme],
+  );
 
   const value = useMemo<ThemeContextValue>(
     () => ({ theme, setTheme, toggleTheme }),

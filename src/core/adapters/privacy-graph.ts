@@ -6,6 +6,8 @@ import privacyGraphKernel from "../generated/privacy_graph.mjs";
 import type {
   AttachmentRow as BendAttachmentRow,
   AutoRunRow as BendAutoRunRow,
+  BendList,
+  BendMaybe,
   CsatRow as BendCsatRow,
   CustomerRow as BendCustomerRow,
   IdentityRow as BendIdentityRow,
@@ -117,249 +119,195 @@ export interface TicketErasurePlan {
   readonly remainingTicketRefs: number;
 }
 
-const customerRowSchema: z.ZodType<PrivacyCustomerRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    email: z.string(),
-    internalNotes: z.string().nullable(),
-  })
-  .strict();
+/** The ids of each row type, and all opaque text, are numbered independently. */
+type Domain =
+  | "customer"
+  | "identity"
+  | "ticket"
+  | "message"
+  | "csat"
+  | "autoRun"
+  | "attachment"
+  | "outboundJob"
+  | "text";
 
-const identityRowSchema: z.ZodType<PrivacyIdentityRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    customerId: nonEmptyStringSchema,
-    addressIdx: z.string(),
-    isPrimary: z.boolean(),
-  })
-  .strict();
+class GraphCanon {
+  private readonly domains = new Map<Domain, IdCanonicalizer>();
 
-const ticketRowSchema: z.ZodType<PrivacyTicketRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    customerId: nonEmptyStringSchema,
-  })
-  .strict();
+  of(domain: Domain): IdCanonicalizer {
+    let canon = this.domains.get(domain);
+    if (!canon) {
+      canon = new IdCanonicalizer();
+      this.domains.set(domain, canon);
+    }
+    return canon;
+  }
+}
 
-const messageRowSchema: z.ZodType<PrivacyMessageRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    ticketId: nonEmptyStringSchema,
-    isInternalNote: z.boolean(),
-    body: z.string(),
-  })
-  .strict();
+type FieldKind = Domain | "nullableText" | "boolean" | "u32";
 
-const csatRowSchema: z.ZodType<PrivacyCsatRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    ticketId: nonEmptyStringSchema,
-    customerId: nonEmptyStringSchema,
-    score: u32Schema,
-  })
-  .strict();
+const FIELD_SCHEMAS: Partial<Record<FieldKind, z.ZodTypeAny>> = {
+  text: z.string(),
+  nullableText: z.string().nullable(),
+  boolean: z.boolean(),
+  u32: u32Schema,
+};
 
-const autoRunRowSchema: z.ZodType<PrivacyAutoRunRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    ticketId: nonEmptyStringSchema,
-  })
-  .strict();
+interface RowCodec<Row, BendRow> {
+  readonly schema: z.ZodType<Row>;
+  readonly listSchema: z.ZodType<Row[]>;
+  toBend(row: Row, canon: GraphCanon): BendRow;
+  listToBend(rows: readonly Row[], canon: GraphCanon): BendList<BendRow>;
+  listFromBend(list: BendList<BendRow>, canon: GraphCanon): Row[];
+}
 
-const attachmentRowSchema: z.ZodType<PrivacyAttachmentRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    messageId: nonEmptyStringSchema,
-    ticketId: nonEmptyStringSchema,
-    r2ObjectKey: z.string(),
-  })
-  .strict();
+/** Derives validation and both conversions of a row type from its field list. */
+function rowCodec<Row extends object, BendRow extends { readonly $: string }>(
+  tag: BendRow["$"],
+  fields: { readonly [K in keyof Row]-?: readonly [Exclude<keyof BendRow, "$">, FieldKind] },
+): RowCodec<Row, BendRow> {
+  const entries = Object.entries(fields) as [string, readonly [string, FieldKind]][];
+  const schema = z
+    .object(
+      Object.fromEntries(
+        entries.map(([name, [, kind]]) => [name, FIELD_SCHEMAS[kind] ?? nonEmptyStringSchema]),
+      ),
+    )
+    .strict() as unknown as z.ZodType<Row>;
 
-const outboundJobRowSchema: z.ZodType<PrivacyOutboundJobRow> = z
-  .object({
-    id: nonEmptyStringSchema,
-    signedEnvelope: z.string().nullable(),
-  })
-  .strict();
+  const toBend = (row: Row, canon: GraphCanon): BendRow => {
+    const out: Record<string, unknown> = { $: tag };
+    for (const [name, [bendName, kind]] of entries) {
+      const value = row[name as keyof Row] as unknown;
+      if (kind === "boolean" || kind === "u32") {
+        out[bendName] = value;
+      } else if (kind === "nullableText") {
+        out[bendName] = toBendMaybe(
+          value === null ? null : canon.of("text").intern(value as string),
+        );
+      } else {
+        out[bendName] = canon.of(kind).intern(value as string);
+      }
+    }
+    return out as BendRow;
+  };
+
+  const fromBend = (bendRow: BendRow, canon: GraphCanon): Row => {
+    const out: Record<string, unknown> = {};
+    for (const [name, [bendName, kind]] of entries) {
+      const value = (bendRow as Record<string, unknown>)[bendName];
+      if (kind === "boolean" || kind === "u32") {
+        out[name] = value;
+      } else if (kind === "nullableText") {
+        const id = fromBendMaybe(value as BendMaybe<number>);
+        out[name] = id === null ? null : canon.of("text").requireResolve(id);
+      } else {
+        out[name] = canon.of(kind).requireResolve(value as number);
+      }
+    }
+    return out as Row;
+  };
+
+  return {
+    schema,
+    listSchema: z.array(schema).max(MAX_PRIVACY_ROWS),
+    toBend,
+    listToBend: (rows, canon) =>
+      toBendList(
+        rows.map((row) => toBend(row, canon)),
+        MAX_PRIVACY_ROWS,
+      ),
+    listFromBend: (list, canon) =>
+      fromBendList(list, MAX_PRIVACY_ROWS).map((row) => fromBend(row, canon)),
+  };
+}
+
+const customerCodec = rowCodec<PrivacyCustomerRow, BendCustomerRow>("Cust", {
+  id: ["id", "customer"],
+  email: ["email", "text"],
+  internalNotes: ["internal_notes", "nullableText"],
+});
+
+const identityCodec = rowCodec<PrivacyIdentityRow, BendIdentityRow>("Ident", {
+  id: ["id", "identity"],
+  customerId: ["customer_id", "customer"],
+  addressIdx: ["address_idx", "text"],
+  isPrimary: ["is_primary", "boolean"],
+});
+
+const ticketCodec = rowCodec<PrivacyTicketRow, BendTicketRow>("Tkt", {
+  id: ["id", "ticket"],
+  customerId: ["customer_id", "customer"],
+});
+
+const messageCodec = rowCodec<PrivacyMessageRow, BendMessageRow>("Msg", {
+  id: ["id", "message"],
+  ticketId: ["ticket_id", "ticket"],
+  isInternalNote: ["is_internal_note", "boolean"],
+  body: ["body", "text"],
+});
+
+const csatCodec = rowCodec<PrivacyCsatRow, BendCsatRow>("Csat", {
+  id: ["id", "csat"],
+  ticketId: ["ticket_id", "ticket"],
+  customerId: ["customer_id", "customer"],
+  score: ["score", "u32"],
+});
+
+const autoRunCodec = rowCodec<PrivacyAutoRunRow, BendAutoRunRow>("AutoRun", {
+  id: ["id", "autoRun"],
+  ticketId: ["ticket_id", "ticket"],
+});
+
+const attachmentCodec = rowCodec<PrivacyAttachmentRow, BendAttachmentRow>("Attach", {
+  id: ["id", "attachment"],
+  messageId: ["message_id", "message"],
+  ticketId: ["ticket_id", "ticket"],
+  r2ObjectKey: ["r2_object_key", "text"],
+});
+
+const outboundJobCodec = rowCodec<PrivacyOutboundJobRow, BendOutboundJobRow>("OutJob", {
+  id: ["id", "outboundJob"],
+  signedEnvelope: ["signed_envelope", "nullableText"],
+});
 
 const workspaceDbSchema: z.ZodType<PrivacyWorkspaceDb> = z
   .object({
-    customers: z.array(customerRowSchema).max(MAX_PRIVACY_ROWS),
-    identities: z.array(identityRowSchema).max(MAX_PRIVACY_ROWS),
-    tickets: z.array(ticketRowSchema).max(MAX_PRIVACY_ROWS),
-    messages: z.array(messageRowSchema).max(MAX_PRIVACY_ROWS),
-    csatSurveys: z.array(csatRowSchema).max(MAX_PRIVACY_ROWS),
-    automationRuns: z.array(autoRunRowSchema).max(MAX_PRIVACY_ROWS),
-    attachments: z.array(attachmentRowSchema).max(MAX_PRIVACY_ROWS),
-    outboundJobs: z.array(outboundJobRowSchema).max(MAX_PRIVACY_ROWS),
+    customers: customerCodec.listSchema,
+    identities: identityCodec.listSchema,
+    tickets: ticketCodec.listSchema,
+    messages: messageCodec.listSchema,
+    csatSurveys: csatCodec.listSchema,
+    automationRuns: autoRunCodec.listSchema,
+    attachments: attachmentCodec.listSchema,
+    outboundJobs: outboundJobCodec.listSchema,
   })
   .strict();
 
-const d1ParamCapSchema = z
-  .number()
-  .int()
-  .min(1)
-  .max(MAX_D1_PARAMS)
-  .refine((n) => Number.isFinite(n));
-
-interface GraphCanon {
-  readonly customerIds: IdCanonicalizer;
-  readonly identityIds: IdCanonicalizer;
-  readonly ticketIds: IdCanonicalizer;
-  readonly messageIds: IdCanonicalizer;
-  readonly csatIds: IdCanonicalizer;
-  readonly autoRunIds: IdCanonicalizer;
-  readonly attachmentIds: IdCanonicalizer;
-  readonly outboundJobIds: IdCanonicalizer;
-  readonly opaqueStrings: IdCanonicalizer;
-}
-
-function createGraphCanon(): GraphCanon {
-  return {
-    customerIds: new IdCanonicalizer(),
-    identityIds: new IdCanonicalizer(),
-    ticketIds: new IdCanonicalizer(),
-    messageIds: new IdCanonicalizer(),
-    csatIds: new IdCanonicalizer(),
-    autoRunIds: new IdCanonicalizer(),
-    attachmentIds: new IdCanonicalizer(),
-    outboundJobIds: new IdCanonicalizer(),
-    opaqueStrings: new IdCanonicalizer(),
-  };
-}
-
-function toBendWorkspaceDb(db: PrivacyWorkspaceDb, c: GraphCanon): BendWorkspaceDb {
+function toBendWorkspaceDb(db: PrivacyWorkspaceDb, canon: GraphCanon): BendWorkspaceDb {
   return {
     $: "Db",
-    customers: toBendList<BendCustomerRow>(
-      db.customers.map((row) => ({
-        $: "Cust",
-        id: c.customerIds.intern(row.id),
-        email: c.opaqueStrings.intern(row.email),
-        internal_notes: toBendMaybe(
-          row.internalNotes === null ? null : c.opaqueStrings.intern(row.internalNotes),
-        ),
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    identities: toBendList<BendIdentityRow>(
-      db.identities.map((row) => ({
-        $: "Ident",
-        id: c.identityIds.intern(row.id),
-        customer_id: c.customerIds.intern(row.customerId),
-        address_idx: c.opaqueStrings.intern(row.addressIdx),
-        is_primary: row.isPrimary,
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    tickets: toBendList<BendTicketRow>(
-      db.tickets.map((row) => ({
-        $: "Tkt",
-        id: c.ticketIds.intern(row.id),
-        customer_id: c.customerIds.intern(row.customerId),
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    messages: toBendList<BendMessageRow>(
-      db.messages.map((row) => ({
-        $: "Msg",
-        id: c.messageIds.intern(row.id),
-        ticket_id: c.ticketIds.intern(row.ticketId),
-        is_internal_note: row.isInternalNote,
-        body: c.opaqueStrings.intern(row.body),
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    csat_surveys: toBendList<BendCsatRow>(
-      db.csatSurveys.map((row) => ({
-        $: "Csat",
-        id: c.csatIds.intern(row.id),
-        ticket_id: c.ticketIds.intern(row.ticketId),
-        customer_id: c.customerIds.intern(row.customerId),
-        score: row.score,
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    automation_runs: toBendList<BendAutoRunRow>(
-      db.automationRuns.map((row) => ({
-        $: "AutoRun",
-        id: c.autoRunIds.intern(row.id),
-        ticket_id: c.ticketIds.intern(row.ticketId),
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    attachments: toBendList<BendAttachmentRow>(
-      db.attachments.map((row) => ({
-        $: "Attach",
-        id: c.attachmentIds.intern(row.id),
-        message_id: c.messageIds.intern(row.messageId),
-        ticket_id: c.ticketIds.intern(row.ticketId),
-        r2_object_key: c.opaqueStrings.intern(row.r2ObjectKey),
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
-    outbound_jobs: toBendList<BendOutboundJobRow>(
-      db.outboundJobs.map((row) => ({
-        $: "OutJob",
-        id: c.outboundJobIds.intern(row.id),
-        signed_envelope: toBendMaybe(
-          row.signedEnvelope === null ? null : c.opaqueStrings.intern(row.signedEnvelope),
-        ),
-      })),
-      MAX_PRIVACY_ROWS,
-    ),
+    customers: customerCodec.listToBend(db.customers, canon),
+    identities: identityCodec.listToBend(db.identities, canon),
+    tickets: ticketCodec.listToBend(db.tickets, canon),
+    messages: messageCodec.listToBend(db.messages, canon),
+    csat_surveys: csatCodec.listToBend(db.csatSurveys, canon),
+    automation_runs: autoRunCodec.listToBend(db.automationRuns, canon),
+    attachments: attachmentCodec.listToBend(db.attachments, canon),
+    outbound_jobs: outboundJobCodec.listToBend(db.outboundJobs, canon),
   };
 }
 
-function fromBendWorkspaceDb(db: BendWorkspaceDb, c: GraphCanon): PrivacyWorkspaceDb {
+function fromBendWorkspaceDb(db: BendWorkspaceDb, canon: GraphCanon): PrivacyWorkspaceDb {
   return {
-    customers: fromBendList(db.customers, MAX_PRIVACY_ROWS).map((row) => {
-      const notes = fromBendMaybe(row.internal_notes);
-      return {
-        id: c.customerIds.requireResolve(row.id),
-        email: c.opaqueStrings.requireResolve(row.email),
-        internalNotes: notes === null ? null : c.opaqueStrings.requireResolve(notes),
-      };
-    }),
-    identities: fromBendList(db.identities, MAX_PRIVACY_ROWS).map((row) => ({
-      id: c.identityIds.requireResolve(row.id),
-      customerId: c.customerIds.requireResolve(row.customer_id),
-      addressIdx: c.opaqueStrings.requireResolve(row.address_idx),
-      isPrimary: row.is_primary,
-    })),
-    tickets: fromBendList(db.tickets, MAX_PRIVACY_ROWS).map((row) => ({
-      id: c.ticketIds.requireResolve(row.id),
-      customerId: c.customerIds.requireResolve(row.customer_id),
-    })),
-    messages: fromBendList(db.messages, MAX_PRIVACY_ROWS).map((row) => ({
-      id: c.messageIds.requireResolve(row.id),
-      ticketId: c.ticketIds.requireResolve(row.ticket_id),
-      isInternalNote: row.is_internal_note,
-      body: c.opaqueStrings.requireResolve(row.body),
-    })),
-    csatSurveys: fromBendList(db.csat_surveys, MAX_PRIVACY_ROWS).map((row) => ({
-      id: c.csatIds.requireResolve(row.id),
-      ticketId: c.ticketIds.requireResolve(row.ticket_id),
-      customerId: c.customerIds.requireResolve(row.customer_id),
-      score: row.score,
-    })),
-    automationRuns: fromBendList(db.automation_runs, MAX_PRIVACY_ROWS).map((row) => ({
-      id: c.autoRunIds.requireResolve(row.id),
-      ticketId: c.ticketIds.requireResolve(row.ticket_id),
-    })),
-    attachments: fromBendList(db.attachments, MAX_PRIVACY_ROWS).map((row) => ({
-      id: c.attachmentIds.requireResolve(row.id),
-      messageId: c.messageIds.requireResolve(row.message_id),
-      ticketId: c.ticketIds.requireResolve(row.ticket_id),
-      r2ObjectKey: c.opaqueStrings.requireResolve(row.r2_object_key),
-    })),
-    outboundJobs: fromBendList(db.outbound_jobs, MAX_PRIVACY_ROWS).map((row) => {
-      const env = fromBendMaybe(row.signed_envelope);
-      return {
-        id: c.outboundJobIds.requireResolve(row.id),
-        signedEnvelope: env === null ? null : c.opaqueStrings.requireResolve(env),
-      };
-    }),
+    customers: customerCodec.listFromBend(db.customers, canon),
+    identities: identityCodec.listFromBend(db.identities, canon),
+    tickets: ticketCodec.listFromBend(db.tickets, canon),
+    messages: messageCodec.listFromBend(db.messages, canon),
+    csatSurveys: csatCodec.listFromBend(db.csat_surveys, canon),
+    automationRuns: autoRunCodec.listFromBend(db.automation_runs, canon),
+    attachments: attachmentCodec.listFromBend(db.attachments, canon),
+    outboundJobs: outboundJobCodec.listFromBend(db.outbound_jobs, canon),
   };
 }
 
@@ -384,24 +332,21 @@ export function planCustomerMerge(
     });
   }
 
-  const hasSource = validDb.customers.some((row) => row.id === validSrc);
-  if (!hasSource) {
-    throw new AdapterValidationError("Source customer does not exist in db.customers.", {
-      sourceCustomerId: validSrc,
-    });
+  for (const [role, id] of [
+    ["Source", validSrc],
+    ["Target", validDst],
+  ] as const) {
+    if (!validDb.customers.some((row) => row.id === id)) {
+      throw new AdapterValidationError(`${role} customer does not exist in db.customers.`, {
+        [`${role.toLowerCase()}CustomerId`]: id,
+      });
+    }
   }
 
-  const hasTarget = validDb.customers.some((row) => row.id === validDst);
-  if (!hasTarget) {
-    throw new AdapterValidationError("Target customer does not exist in db.customers.", {
-      targetCustomerId: validDst,
-    });
-  }
-
-  const canon = createGraphCanon();
+  const canon = new GraphCanon();
   const bendDb = toBendWorkspaceDb(validDb, canon);
-  const srcId = canon.customerIds.intern(validSrc);
-  const dstId = canon.customerIds.intern(validDst);
+  const srcId = canon.of("customer").intern(validSrc);
+  const dstId = canon.of("customer").intern(validDst);
 
   const merged = privacyGraphKernel.merge_customers(bendDb, srcId, dstId);
   const remainingSourceRefs = privacyGraphKernel.count_customer_refs(merged, srcId);
@@ -427,139 +372,75 @@ export function planTicketErasure(db: PrivacyWorkspaceDb, ticketId: string): Tic
   const validDb = parseStrict(workspaceDbSchema, db, "privacyGraph.db");
   const validTid = parseStrict(nonEmptyStringSchema, ticketId, "privacyGraph.ticketId");
 
-  const canon = createGraphCanon();
+  const canon = new GraphCanon();
   const bendDb = toBendWorkspaceDb(validDb, canon);
-  const tid = canon.ticketIds.intern(validTid);
+  const tid = canon.of("ticket").intern(validTid);
 
   const erased = privacyGraphKernel.erase_ticket(bendDb, tid);
-  const remainingTicketRefs = privacyGraphKernel.count_ticket_refs(erased, tid);
-
   return {
     db: fromBendWorkspaceDb(erased, canon),
-    remainingTicketRefs,
+    remainingTicketRefs: privacyGraphKernel.count_ticket_refs(erased, tid),
   };
 }
 
 export function projectDsarCustomer(customer: PrivacyCustomerRow): DsarCustomerProjection {
-  const valid = parseStrict(customerRowSchema, customer, "privacyGraph.customer");
-  const custIds = new IdCanonicalizer();
-  const strings = new IdCanonicalizer();
-
-  const projected = privacyGraphKernel.project_dsar_customer({
-    $: "Cust",
-    id: custIds.intern(valid.id),
-    email: strings.intern(valid.email),
-    internal_notes: toBendMaybe(
-      valid.internalNotes === null ? null : strings.intern(valid.internalNotes),
-    ),
-  });
-
+  const valid = parseStrict(customerCodec.schema, customer, "privacyGraph.customer");
+  const canon = new GraphCanon();
+  const projected = privacyGraphKernel.project_dsar_customer(customerCodec.toBend(valid, canon));
   return {
-    id: custIds.requireResolve(projected.id),
-    email: strings.requireResolve(projected.email),
+    id: canon.of("customer").requireResolve(projected.id),
+    email: canon.of("text").requireResolve(projected.email),
   };
 }
 
 export function filterDsarMessages(
   messages: readonly PrivacyMessageRow[],
 ): DsarMessageProjection[] {
-  const valid = parseStrict(
-    z.array(messageRowSchema).max(MAX_PRIVACY_ROWS),
-    messages,
-    "privacyGraph.messages",
-  );
-  const msgIds = new IdCanonicalizer();
-  const ticketIds = new IdCanonicalizer();
-  const bodies = new IdCanonicalizer();
-
-  const bendMsgs = toBendList<BendMessageRow>(
-    valid.map((row) => ({
-      $: "Msg",
-      id: msgIds.intern(row.id),
-      ticket_id: ticketIds.intern(row.ticketId),
-      is_internal_note: row.isInternalNote,
-      body: bodies.intern(row.body),
-    })),
-    MAX_PRIVACY_ROWS,
-  );
-
-  return fromBendList(privacyGraphKernel.filter_dsar_messages(bendMsgs), MAX_PRIVACY_ROWS).map(
-    (row) => ({
-      id: msgIds.requireResolve(row.id),
-      ticketId: ticketIds.requireResolve(row.ticket_id),
-      body: bodies.requireResolve(row.body),
-    }),
-  );
+  const valid = parseStrict(messageCodec.listSchema, messages, "privacyGraph.messages");
+  const canon = new GraphCanon();
+  const permitted = privacyGraphKernel.filter_dsar_messages(messageCodec.listToBend(valid, canon));
+  return fromBendList(permitted, MAX_PRIVACY_ROWS).map((row) => ({
+    id: canon.of("message").requireResolve(row.id),
+    ticketId: canon.of("ticket").requireResolve(row.ticket_id),
+    body: canon.of("text").requireResolve(row.body),
+  }));
 }
 
 export function projectDsarAttachments(
   attachments: readonly PrivacyAttachmentRow[],
 ): DsarAttachmentProjection[] {
-  const valid = parseStrict(
-    z.array(attachmentRowSchema).max(MAX_PRIVACY_ROWS),
-    attachments,
-    "privacyGraph.attachments",
+  const valid = parseStrict(attachmentCodec.listSchema, attachments, "privacyGraph.attachments");
+  const canon = new GraphCanon();
+  const projected = privacyGraphKernel.project_dsar_attachments(
+    attachmentCodec.listToBend(valid, canon),
   );
-  const attachIds = new IdCanonicalizer();
-  const msgIds = new IdCanonicalizer();
-  const ticketIds = new IdCanonicalizer();
-  const keys = new IdCanonicalizer();
-
-  const bendAtts = toBendList<BendAttachmentRow>(
-    valid.map((row) => ({
-      $: "Attach",
-      id: attachIds.intern(row.id),
-      message_id: msgIds.intern(row.messageId),
-      ticket_id: ticketIds.intern(row.ticketId),
-      r2_object_key: keys.intern(row.r2ObjectKey),
-    })),
-    MAX_PRIVACY_ROWS,
-  );
-
-  return fromBendList(privacyGraphKernel.project_dsar_attachments(bendAtts), MAX_PRIVACY_ROWS).map(
-    (row) => ({
-      id: attachIds.requireResolve(row.id),
-      messageId: msgIds.requireResolve(row.message_id),
-      ticketId: ticketIds.requireResolve(row.ticket_id),
-    }),
-  );
+  return fromBendList(projected, MAX_PRIVACY_ROWS).map((row) => ({
+    id: canon.of("attachment").requireResolve(row.id),
+    messageId: canon.of("message").requireResolve(row.message_id),
+    ticketId: canon.of("ticket").requireResolve(row.ticket_id),
+  }));
 }
 
 export function redactOutboundJobs(
   jobs: readonly PrivacyOutboundJobRow[],
 ): PrivacyOutboundJobRow[] {
-  const valid = parseStrict(
-    z.array(outboundJobRowSchema).max(MAX_PRIVACY_ROWS),
-    jobs,
-    "privacyGraph.outboundJobs",
+  const valid = parseStrict(outboundJobCodec.listSchema, jobs, "privacyGraph.outboundJobs");
+  const canon = new GraphCanon();
+  const redacted = privacyGraphKernel.redact_outbound_jobs(
+    outboundJobCodec.listToBend(valid, canon),
   );
-  const jobIds = new IdCanonicalizer();
-  const envelopes = new IdCanonicalizer();
-
-  const bendJobs = toBendList<BendOutboundJobRow>(
-    valid.map((row) => ({
-      $: "OutJob",
-      id: jobIds.intern(row.id),
-      signed_envelope: toBendMaybe(
-        row.signedEnvelope === null ? null : envelopes.intern(row.signedEnvelope),
-      ),
-    })),
-    MAX_PRIVACY_ROWS,
-  );
-
-  const redacted = privacyGraphKernel.redact_outbound_jobs(bendJobs);
   if (!privacyGraphKernel.all_jobs_redacted(redacted)) {
     throw new AdapterValidationError("Outbound job redaction invariant violated.");
   }
-
-  return fromBendList(redacted, MAX_PRIVACY_ROWS).map((row) => {
-    const env = fromBendMaybe(row.signed_envelope);
-    return {
-      id: jobIds.requireResolve(row.id),
-      signedEnvelope: env === null ? null : envelopes.requireResolve(env),
-    };
-  });
+  return outboundJobCodec.listFromBend(redacted, canon);
 }
+
+const d1ParamCapSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_D1_PARAMS)
+  .refine((n) => Number.isFinite(n));
 
 /**
  * Splits a parameter array into lossless chunks of size `<= cap` (default & ceiling `MAX_D1_PARAMS = 50`,
@@ -622,33 +503,24 @@ export function chunkD1Params<T extends string | number>(
   return result;
 }
 
+/** Validated identities and customer id in the form the identity kernels take. */
+function toBendIdentities(identities: readonly PrivacyIdentityRow[], customerId: string) {
+  const valid = parseStrict(identityCodec.listSchema, identities, "privacyGraph.identities");
+  const validCid = parseStrict(nonEmptyStringSchema, customerId, "privacyGraph.customerId");
+  const canon = new GraphCanon();
+  return {
+    canon,
+    bendIdents: identityCodec.listToBend(valid, canon),
+    bendCid: canon.of("customer").intern(validCid),
+  };
+}
+
 export function countPrimaryIdentities(
   identities: readonly PrivacyIdentityRow[],
   customerId: string,
 ): number {
-  const validIdents = parseStrict(
-    z.array(identityRowSchema).max(MAX_PRIVACY_ROWS),
-    identities,
-    "privacyGraph.identities",
-  );
-  const validCid = parseStrict(nonEmptyStringSchema, customerId, "privacyGraph.customerId");
-
-  const identIds = new IdCanonicalizer();
-  const custIds = new IdCanonicalizer();
-  const addrs = new IdCanonicalizer();
-
-  const bendIdents = toBendList<BendIdentityRow>(
-    validIdents.map((row) => ({
-      $: "Ident",
-      id: identIds.intern(row.id),
-      customer_id: custIds.intern(row.customerId),
-      address_idx: addrs.intern(row.addressIdx),
-      is_primary: row.isPrimary,
-    })),
-    MAX_PRIVACY_ROWS,
-  );
-
-  return privacyGraphKernel.count_primary_for(bendIdents, custIds.intern(validCid));
+  const { bendIdents, bendCid } = toBendIdentities(identities, customerId);
+  return privacyGraphKernel.count_primary_for(bendIdents, bendCid);
 }
 
 /**
@@ -661,60 +533,32 @@ export function rotatePrimaryIdentity(
   customerId: string,
   newPrimaryId: string,
 ): PrivacyIdentityRow[] {
-  const validIdents = parseStrict(
-    z.array(identityRowSchema).max(MAX_PRIVACY_ROWS),
-    identities,
-    "privacyGraph.identities",
-  );
-  const validCid = parseStrict(nonEmptyStringSchema, customerId, "privacyGraph.customerId");
+  const { canon, bendIdents, bendCid } = toBendIdentities(identities, customerId);
   const validNewPrim = parseStrict(nonEmptyStringSchema, newPrimaryId, "privacyGraph.newPrimaryId");
 
-  const matchingTargets = validIdents.filter(
-    (row) => row.customerId === validCid && row.id === validNewPrim,
-  );
-  if (matchingTargets.length !== 1) {
+  const matchCount = identities.filter(
+    (row) => row.customerId === customerId && row.id === validNewPrim,
+  ).length;
+  if (matchCount !== 1) {
     throw new AdapterValidationError(
       "Target newPrimaryId must exist uniquely for the specified customerId.",
-      { customerId: validCid, newPrimaryId: validNewPrim, matchCount: matchingTargets.length },
+      { customerId, newPrimaryId: validNewPrim, matchCount },
     );
   }
 
-  const identIds = new IdCanonicalizer();
-  const custIds = new IdCanonicalizer();
-  const addrs = new IdCanonicalizer();
-
-  const bendIdents = toBendList<BendIdentityRow>(
-    validIdents.map((row) => ({
-      $: "Ident",
-      id: identIds.intern(row.id),
-      customer_id: custIds.intern(row.customerId),
-      address_idx: addrs.intern(row.addressIdx),
-      is_primary: row.isPrimary,
-    })),
-    MAX_PRIVACY_ROWS,
-  );
-
-  const bendCid = custIds.intern(validCid);
   const rotated = privacyGraphKernel.rotate_primary_identity(
     bendIdents,
     bendCid,
-    identIds.intern(validNewPrim),
+    canon.of("identity").intern(validNewPrim),
   );
-
   const primaryCount = privacyGraphKernel.count_primary_for(rotated, bendCid);
   if (primaryCount !== 1) {
     throw new AdapterValidationError(
       "Primary identity rotation invariant violated: expected exactly 1 primary identity.",
-      { customerId: validCid, primaryCount },
+      { customerId, primaryCount },
     );
   }
-
-  return fromBendList(rotated, MAX_PRIVACY_ROWS).map((row) => ({
-    id: identIds.requireResolve(row.id),
-    customerId: custIds.requireResolve(row.customer_id),
-    addressIdx: addrs.requireResolve(row.address_idx),
-    isPrimary: row.is_primary,
-  }));
+  return identityCodec.listFromBend(rotated, canon);
 }
 
 export function planSafeIdentityDelete(
@@ -722,43 +566,16 @@ export function planSafeIdentityDelete(
   customerId: string,
   targetIdentityId: string,
 ): PrivacyIdentityRow[] {
-  const validIdents = parseStrict(
-    z.array(identityRowSchema).max(MAX_PRIVACY_ROWS),
-    identities,
-    "privacyGraph.identities",
-  );
-  const validCid = parseStrict(nonEmptyStringSchema, customerId, "privacyGraph.customerId");
+  const { canon, bendIdents, bendCid } = toBendIdentities(identities, customerId);
   const validTarget = parseStrict(
     nonEmptyStringSchema,
     targetIdentityId,
     "privacyGraph.targetIdentityId",
   );
-
-  const identIds = new IdCanonicalizer();
-  const custIds = new IdCanonicalizer();
-  const addrs = new IdCanonicalizer();
-
-  const bendIdents = toBendList<BendIdentityRow>(
-    validIdents.map((row) => ({
-      $: "Ident",
-      id: identIds.intern(row.id),
-      customer_id: custIds.intern(row.customerId),
-      address_idx: addrs.intern(row.addressIdx),
-      is_primary: row.isPrimary,
-    })),
-    MAX_PRIVACY_ROWS,
-  );
-
   const remaining = privacyGraphKernel.delete_identity_safe(
     bendIdents,
-    custIds.intern(validCid),
-    identIds.intern(validTarget),
+    bendCid,
+    canon.of("identity").intern(validTarget),
   );
-
-  return fromBendList(remaining, MAX_PRIVACY_ROWS).map((row) => ({
-    id: identIds.requireResolve(row.id),
-    customerId: custIds.requireResolve(row.customer_id),
-    addressIdx: addrs.requireResolve(row.address_idx),
-    isPrimary: row.is_primary,
-  }));
+  return identityCodec.listFromBend(remaining, canon);
 }

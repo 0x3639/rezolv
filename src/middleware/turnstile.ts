@@ -4,8 +4,8 @@ import type { Env } from "../env";
 import { stripTrailingDotsLinear } from "../security";
 import { ERROR_CODES, ForbiddenError, ServiceMisconfiguredError } from "../shared/errors";
 
-export const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
-export const TURNSTILE_TIMEOUT_MS = 5_000;
+const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const TURNSTILE_TIMEOUT_MS = 5_000;
 const MAX_TURNSTILE_TOKEN_LENGTH = 4_096;
 
 export type TurnstileEnv = Pick<
@@ -17,7 +17,6 @@ export interface VerifyTurnstileInput {
   readonly token: string | null | undefined;
   readonly remoteIp?: string;
   readonly expectedAction: string;
-  readonly expectedHostname?: string;
   readonly fetchFn?: typeof fetch;
 }
 
@@ -28,15 +27,8 @@ export interface VerifyTurnstileResult {
   readonly action?: string;
 }
 
-interface TurnstileSiteverifyResponse {
-  readonly success?: unknown;
-  readonly hostname?: unknown;
-  readonly action?: unknown;
-  readonly "error-codes"?: unknown;
-}
-
-function isNonEmptySecret(value: string | undefined): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+function turnstileError(message: string): ForbiddenError {
+  return new ForbiddenError(message, ERROR_CODES.TURNSTILE_FAILED);
 }
 
 /**
@@ -45,8 +37,8 @@ function isNonEmptySecret(value: string | undefined): value is string {
  * `TURNSTILE_SECRET_KEY` is configured, or if `multi_tenant` production lacks Turnstile.
  */
 export function isTurnstileEnabled(env: TurnstileEnv): boolean {
-  const hasSiteKey = isNonEmptySecret(env.TURNSTILE_SITE_KEY);
-  const hasSecretKey = isNonEmptySecret(env.TURNSTILE_SECRET_KEY);
+  const hasSiteKey = Boolean(env.TURNSTILE_SITE_KEY?.trim());
+  const hasSecretKey = Boolean(env.TURNSTILE_SECRET_KEY?.trim());
 
   if (hasSiteKey !== hasSecretKey) {
     throw new ServiceMisconfiguredError(
@@ -55,38 +47,25 @@ export function isTurnstileEnabled(env: TurnstileEnv): boolean {
     );
   }
 
-  if (!hasSecretKey) {
-    if (env.DEPLOYMENT_MODE === "multi_tenant" && env.APP_ENV === "production") {
-      throw new ServiceMisconfiguredError(
-        "Turnstile keys are required in production multi-tenant mode.",
-        ERROR_CODES.AUTH_MISCONFIGURED,
-      );
-    }
-    return false;
+  if (!hasSecretKey && env.DEPLOYMENT_MODE === "multi_tenant" && env.APP_ENV === "production") {
+    throw new ServiceMisconfiguredError(
+      "Turnstile keys are required in production multi-tenant mode.",
+      ERROR_CODES.AUTH_MISCONFIGURED,
+    );
   }
 
-  return true;
+  return hasSecretKey;
 }
 
-function resolveExpectedHostname(env: TurnstileEnv, explicit?: string): string {
-  if (typeof explicit === "string" && explicit.trim().length > 0) {
-    return stripTrailingDotsLinear(explicit.trim().toLowerCase());
+function resolveExpectedHostname(env: TurnstileEnv): string {
+  const host = stripTrailingDotsLinear(URL.parse(env.APP_URL ?? "")?.hostname ?? "");
+  if (host.length === 0) {
+    throw new ServiceMisconfiguredError(
+      "Cannot verify Turnstile hostname without APP_URL.",
+      ERROR_CODES.AUTH_MISCONFIGURED,
+    );
   }
-  if (typeof env.APP_URL === "string" && env.APP_URL.trim().length > 0) {
-    try {
-      const host = new URL(env.APP_URL).hostname.toLowerCase();
-      const stripped = stripTrailingDotsLinear(host);
-      if (stripped.length > 0) {
-        return stripped;
-      }
-    } catch {
-      // Fall through to misconfiguration error below.
-    }
-  }
-  throw new ServiceMisconfiguredError(
-    "Cannot verify Turnstile hostname without APP_URL or explicit expectedHostname.",
-    ERROR_CODES.AUTH_MISCONFIGURED,
-  );
+  return host;
 }
 
 /**
@@ -102,86 +81,52 @@ export async function verifyTurnstile(
     return { verified: true, skipped: true };
   }
 
-  const secretKey = env.TURNSTILE_SECRET_KEY!.trim();
-  const expectedHostname = resolveExpectedHostname(env, input.expectedHostname);
-
-  if (
-    typeof input.token !== "string" ||
-    input.token.trim().length === 0 ||
-    input.token.length > MAX_TURNSTILE_TOKEN_LENGTH
-  ) {
-    throw new ForbiddenError(
-      "Bot verification challenge token is required.",
-      ERROR_CODES.TURNSTILE_FAILED,
-    );
+  const expectedHostname = resolveExpectedHostname(env);
+  const token = input.token?.trim() ?? "";
+  if (token.length === 0 || token.length > MAX_TURNSTILE_TOKEN_LENGTH) {
+    throw turnstileError("Bot verification challenge token is required.");
   }
 
   const fetchFn: typeof fetch = input.fetchFn ?? ((url, init) => fetch(url, init));
-  let response: Response;
-  try {
-    response = await fetchFn(TURNSTILE_VERIFY_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        secret: secretKey,
-        response: input.token.trim(),
-        ...(input.remoteIp && input.remoteIp !== "unknown" ? { remoteip: input.remoteIp } : {}),
-        idempotency_key: crypto.randomUUID(),
-      }),
-      signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
-    });
-  } catch {
-    throw new ForbiddenError(
-      "Turnstile verification request failed.",
-      ERROR_CODES.TURNSTILE_FAILED,
-    );
-  }
+  const response = await fetchFn(TURNSTILE_VERIFY_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      secret: env.TURNSTILE_SECRET_KEY!.trim(),
+      response: token,
+      ...(input.remoteIp && input.remoteIp !== "unknown" ? { remoteip: input.remoteIp } : {}),
+      idempotency_key: crypto.randomUUID(),
+    }),
+    signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
+  }).catch(() => {
+    throw turnstileError("Turnstile verification request failed.");
+  });
 
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
-    throw new ForbiddenError(
-      "Turnstile verification service returned an error.",
-      ERROR_CODES.TURNSTILE_FAILED,
-    );
+    throw turnstileError("Turnstile verification service returned an error.");
   }
 
-  let body: TurnstileSiteverifyResponse;
-  try {
-    body = (await response.json()) as TurnstileSiteverifyResponse;
-  } catch {
-    throw new ForbiddenError(
-      "Turnstile verification returned an invalid response.",
-      ERROR_CODES.TURNSTILE_FAILED,
-    );
+  const body: { success?: unknown; hostname?: unknown; action?: unknown } | null = await response
+    .json<Record<string, unknown>>()
+    .catch(() => null);
+  if (body?.success !== true) {
+    throw turnstileError("Turnstile challenge verification failed.");
   }
 
-  if (body.success !== true) {
-    throw new ForbiddenError(
-      "Turnstile challenge verification failed.",
-      ERROR_CODES.TURNSTILE_FAILED,
-    );
+  const hostname = stripTrailingDotsLinear(
+    String(body.hostname ?? "")
+      .trim()
+      .toLowerCase(),
+  );
+  if (hostname !== expectedHostname) {
+    throw turnstileError("Turnstile challenge hostname mismatch.");
   }
 
-  const actualHostname =
-    typeof body.hostname === "string"
-      ? stripTrailingDotsLinear(body.hostname.trim().toLowerCase())
-      : "";
-  if (actualHostname !== expectedHostname) {
-    throw new ForbiddenError(
-      "Turnstile challenge hostname mismatch.",
-      ERROR_CODES.TURNSTILE_FAILED,
-    );
+  const action = String(body.action ?? "").trim();
+  if (action !== input.expectedAction) {
+    throw turnstileError("Turnstile challenge action mismatch.");
   }
 
-  const actualAction = typeof body.action === "string" ? body.action.trim() : "";
-  if (actualAction !== input.expectedAction) {
-    throw new ForbiddenError("Turnstile challenge action mismatch.", ERROR_CODES.TURNSTILE_FAILED);
-  }
-
-  return {
-    verified: true,
-    skipped: false,
-    hostname: actualHostname,
-    action: actualAction,
-  };
+  return { verified: true, skipped: false, hostname, action };
 }

@@ -5,6 +5,7 @@ import { getChangedRowCount } from "../../db/d1-helpers";
 import { ConflictError, ERROR_CODES } from "../../shared/errors";
 import { generateId, ID_PREFIXES } from "../../shared/ids";
 import type { CsatRating } from "../../shared/types";
+import { query, queryAll } from "./batch";
 
 export const SATISFACTION_SETTING_KEY = "satisfaction";
 
@@ -16,12 +17,7 @@ export const SATISFACTION_SETTING_KEY = "satisfaction";
  */
 export const CSAT_UNSENT_SENTINEL = 0;
 
-export interface OrgSatisfactionSetting {
-  readonly enabled: boolean;
-  readonly promptText?: string;
-}
-
-export interface EnsureCsatSurveyInput {
+export interface ReserveCsatSurveyInput {
   readonly organizationId: string;
   readonly ticketId: string;
   readonly customerId: string;
@@ -37,16 +33,6 @@ export interface CsatRatingUrls {
   readonly 5: string;
 }
 
-export interface CsatSurveyClaimResult {
-  readonly enabled: boolean;
-  readonly surveyId: string | null;
-  readonly created: boolean;
-  readonly alreadyConsumed: boolean;
-  readonly expiresAt: number | null;
-  readonly tokens: Readonly<Record<CsatRating, string>> | null;
-  readonly ratingUrls: CsatRatingUrls | null;
-}
-
 export interface ReserveCsatSurveyResult {
   readonly enabled: boolean;
   readonly surveyId: string | null;
@@ -56,7 +42,6 @@ export interface ReserveCsatSurveyResult {
   readonly expiresAt: number | null;
   readonly tokens: Readonly<Record<CsatRating, string>> | null;
   readonly urls: CsatRatingUrls | null;
-  readonly ratingUrls: CsatRatingUrls | null;
 }
 
 function normalizeBaseAppUrl(appUrl: string): string {
@@ -68,35 +53,36 @@ function normalizeBaseAppUrl(appUrl: string): string {
   return trimmed.slice(0, end);
 }
 
-async function mintCsatTokensAndUrls(
+async function mintRatingLinks(
   keyring: Keyring,
   ticketId: string,
   expiresAtMs: number,
   appUrl: string,
-): Promise<{
-  readonly tokens: Readonly<Record<CsatRating, string>>;
-  readonly urls: CsatRatingUrls;
-}> {
+): Promise<Pick<ReserveCsatSurveyResult, "tokens" | "urls">> {
   const expiresAtSec = Math.floor(expiresAtMs / 1_000);
-  const [token1, token3, token5] = await Promise.all([
+  const [low, middle, high] = await Promise.all([
     signCsatToken(keyring, { ticketId, rating: 1, expiresAtSec }),
     signCsatToken(keyring, { ticketId, rating: 3, expiresAtSec }),
     signCsatToken(keyring, { ticketId, rating: 5, expiresAtSec }),
   ]);
-
-  const baseUrl = normalizeBaseAppUrl(appUrl);
-  const tokens: Readonly<Record<CsatRating, string>> = {
-    1: token1,
-    3: token3,
-    5: token5,
+  const rateUrl = `${normalizeBaseAppUrl(appUrl)}/rate/`;
+  return {
+    tokens: { 1: low, 3: middle, 5: high },
+    urls: { 1: rateUrl + low, 3: rateUrl + middle, 5: rateUrl + high },
   };
-  const urls: CsatRatingUrls = {
-    1: `${baseUrl}/rate/${token1}`,
-    3: `${baseUrl}/rate/${token3}`,
-    5: `${baseUrl}/rate/${token5}`,
-  };
+}
 
-  return { tokens, urls };
+/** Whether the stored `satisfaction` setting turns CSAT surveys on. */
+export function parseSatisfactionEnabled(value: string | undefined): boolean {
+  if (value === undefined) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(value) as { readonly enabled?: unknown } | null;
+    return parsed?.enabled === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -106,23 +92,21 @@ export async function isOrgSatisfactionEnabled(
   d1: D1Database,
   organizationId: string,
 ): Promise<boolean> {
-  const row = await d1
-    .prepare(
-      "SELECT value FROM organization_settings WHERE organization_id = ? AND key = ? LIMIT 1",
-    )
-    .bind(organizationId, SATISFACTION_SETTING_KEY)
-    .first<{ value: string }>();
+  const row = await query(
+    d1,
+    "SELECT value FROM organization_settings WHERE organization_id = ? AND key = ? LIMIT 1",
+    organizationId,
+    SATISFACTION_SETTING_KEY,
+  ).first<{ value: string }>();
+  return parseSatisfactionEnabled(row?.value);
+}
 
-  if (!row) {
-    return false;
-  }
-
-  try {
-    const parsed = JSON.parse(row.value) as { readonly enabled?: unknown };
-    return parsed !== null && typeof parsed === "object" && parsed.enabled === true;
-  } catch {
-    return false;
-  }
+interface SurveyRow {
+  readonly id: string;
+  readonly sent_at: number;
+  readonly expires_at: number;
+  readonly responded_at: number | null;
+  readonly consumed_at: number | null;
 }
 
 /**
@@ -130,16 +114,18 @@ export async function isOrgSatisfactionEnabled(
  * - Checks `isOrgSatisfactionEnabled`.
  * - Idempotently inserts `csat_surveys` (`UNIQUE(ticket_id)`) with `sent_at = 0` (`CSAT_UNSENT_SENTINEL`)
  *   so rejected/failed outbound sends NEVER corrupt `surveysSent` metrics.
+ * - A ticket resolved again after its unanswered survey expired gets that survey renewed: the links
+ *   mailed now must work.
  * - Call `markCsatSurveySent(...)` ONLY AFTER `transport.send()` succeeds, or
  *   `rollbackUnsentCsatSurvey(...)` on terminal pre-send failure.
  */
 export async function reserveCsatSurveyForSend(
   d1: D1Database,
   keyring: Keyring,
-  input: EnsureCsatSurveyInput,
+  input: ReserveCsatSurveyInput,
 ): Promise<ReserveCsatSurveyResult> {
-  const enabled = await isOrgSatisfactionEnabled(d1, input.organizationId);
-  if (!enabled) {
+  const { organizationId, ticketId, nowMs = Date.now() } = input;
+  if (!(await isOrgSatisfactionEnabled(d1, organizationId))) {
     return {
       enabled: false,
       surveyId: null,
@@ -149,118 +135,65 @@ export async function reserveCsatSurveyForSend(
       expiresAt: null,
       tokens: null,
       urls: null,
-      ratingUrls: null,
     };
   }
 
-  const nowMs = input.nowMs ?? Date.now();
-  const ttlSeconds = input.ttlSeconds ?? CSAT_DEFAULT_TTL_SECONDS;
-  const candidateSurveyId = generateId(ID_PREFIXES.csatSurvey);
-  const candidateExpiresAt = nowMs + ttlSeconds * 1_000;
-
-  const inserted = await d1
-    .prepare(
+  const candidateId = generateId(ID_PREFIXES.csatSurvey);
+  const {
+    surveys: [survey],
+  } = await queryAll(d1, {
+    claim: query(
+      d1,
       `INSERT INTO csat_surveys (
          id, organization_id, ticket_id, customer_id, message_id,
-         rating, comment, enc_key_version, sent_at, expires_at,
-         responded_at, consumed_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?)
-       ON CONFLICT(ticket_id) DO NOTHING
-       RETURNING id, sent_at, expires_at, responded_at, consumed_at`,
-    )
-    .bind(
-      candidateSurveyId,
-      input.organizationId,
-      input.ticketId,
+         enc_key_version, sent_at, expires_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(ticket_id) DO UPDATE
+       SET expires_at = excluded.expires_at, updated_at = excluded.updated_at
+       WHERE csat_surveys.organization_id = excluded.organization_id
+         AND csat_surveys.expires_at <= excluded.updated_at
+         AND csat_surveys.responded_at IS NULL
+         AND csat_surveys.consumed_at IS NULL`,
+      candidateId,
+      organizationId,
+      ticketId,
       input.customerId,
       input.messageId ?? null,
       keyring.activeKeyId,
       CSAT_UNSENT_SENTINEL,
-      candidateExpiresAt,
+      nowMs + (input.ttlSeconds ?? CSAT_DEFAULT_TTL_SECONDS) * 1_000,
       nowMs,
       nowMs,
-    )
-    .first<{
-      id: string;
-      sent_at: number;
-      expires_at: number;
-      responded_at: number | null;
-      consumed_at: number | null;
-    }>();
-
-  let surveyId: string;
-  let expiresAt: number;
-  let alreadySent: boolean;
-  let alreadyConsumed: boolean;
-  let createdNew: boolean;
-
-  if (inserted) {
-    surveyId = inserted.id;
-    expiresAt = inserted.expires_at;
-    alreadySent = inserted.sent_at > 0;
-    alreadyConsumed = inserted.consumed_at !== null || inserted.responded_at !== null;
-    createdNew = true;
-  } else {
-    const existing = await d1
-      .prepare(
-        `SELECT id, sent_at, expires_at, responded_at, consumed_at
-         FROM csat_surveys
-         WHERE ticket_id = ? AND organization_id = ?
-         LIMIT 1`,
-      )
-      .bind(input.ticketId, input.organizationId)
-      .first<{
-        id: string;
-        sent_at: number;
-        expires_at: number;
-        responded_at: number | null;
-        consumed_at: number | null;
-      }>();
-
-    if (!existing) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        "CSAT survey already exists for this ticket in another scope.",
-      );
-    }
-    surveyId = existing.id;
-    expiresAt = existing.expires_at;
-    alreadySent = existing.sent_at > 0;
-    alreadyConsumed = existing.consumed_at !== null || existing.responded_at !== null;
-    createdNew = false;
+    ),
+    surveys: query<SurveyRow>(
+      d1,
+      `SELECT id, sent_at, expires_at, responded_at, consumed_at
+       FROM csat_surveys
+       WHERE ticket_id = ? AND organization_id = ?
+       LIMIT 1`,
+      ticketId,
+      organizationId,
+    ),
+  });
+  if (!survey) {
+    throw new ConflictError(
+      ERROR_CODES.CONFLICT,
+      "CSAT survey already exists for this ticket in another scope.",
+    );
   }
 
-  if (alreadyConsumed) {
-    return {
-      enabled: true,
-      surveyId,
-      createdNew: false,
-      alreadySent,
-      alreadyConsumed: true,
-      expiresAt,
-      tokens: null,
-      urls: null,
-      ratingUrls: null,
-    };
-  }
-
-  const { tokens, urls } = await mintCsatTokensAndUrls(
-    keyring,
-    input.ticketId,
-    expiresAt,
-    input.appUrl,
-  );
-
+  const alreadyConsumed = survey.consumed_at !== null || survey.responded_at !== null;
+  const links = alreadyConsumed
+    ? { tokens: null, urls: null }
+    : await mintRatingLinks(keyring, ticketId, survey.expires_at, input.appUrl);
   return {
     enabled: true,
-    surveyId,
-    createdNew,
-    alreadySent,
-    alreadyConsumed: false,
-    expiresAt,
-    tokens,
-    urls,
-    ratingUrls: urls,
+    surveyId: survey.id,
+    createdNew: survey.id === candidateId,
+    alreadySent: survey.sent_at > 0,
+    alreadyConsumed,
+    expiresAt: survey.expires_at,
+    ...links,
   };
 }
 
@@ -307,106 +240,4 @@ export async function rollbackUnsentCsatSurvey(
     .bind(organizationId, ticketId)
     .run();
   return getChangedRowCount(res) > 0;
-}
-
-/**
- * Checks `satisfaction` org setting, idempotently inserts or reads `csat_surveys` (`UNIQUE(ticket_id)`),
- * stamps `sent_at`, and returns signed 30-day rating tokens & URLs (`1`, `3`, `5`) via `signCsatToken`.
- */
-export async function ensureCsatSurvey(
-  d1: D1Database,
-  keyring: Keyring,
-  input: EnsureCsatSurveyInput,
-): Promise<CsatSurveyClaimResult> {
-  const enabled = await isOrgSatisfactionEnabled(d1, input.organizationId);
-  if (!enabled) {
-    return {
-      enabled: false,
-      surveyId: null,
-      created: false,
-      alreadyConsumed: false,
-      expiresAt: null,
-      tokens: null,
-      ratingUrls: null,
-    };
-  }
-
-  const nowMs = input.nowMs ?? Date.now();
-  const ttlSeconds = input.ttlSeconds ?? CSAT_DEFAULT_TTL_SECONDS;
-  const candidateSurveyId = generateId(ID_PREFIXES.csatSurvey);
-  const candidateExpiresAt = nowMs + ttlSeconds * 1_000;
-
-  const inserted = await d1
-    .prepare(
-      `INSERT INTO csat_surveys (
-         id, organization_id, ticket_id, customer_id, message_id,
-         rating, comment, enc_key_version, sent_at, expires_at,
-         responded_at, consumed_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?)
-       ON CONFLICT(ticket_id) DO NOTHING
-       RETURNING id, expires_at, consumed_at`,
-    )
-    .bind(
-      candidateSurveyId,
-      input.organizationId,
-      input.ticketId,
-      input.customerId,
-      input.messageId ?? null,
-      keyring.activeKeyId,
-      nowMs,
-      candidateExpiresAt,
-      nowMs,
-      nowMs,
-    )
-    .first<{ id: string; expires_at: number; consumed_at: number | null }>();
-
-  let surveyId: string;
-  let expiresAt: number;
-  let consumedAt: number | null;
-  let created: boolean;
-
-  if (inserted) {
-    surveyId = inserted.id;
-    expiresAt = inserted.expires_at;
-    consumedAt = inserted.consumed_at;
-    created = true;
-  } else {
-    const existing = await d1
-      .prepare(
-        `SELECT id, expires_at, consumed_at
-         FROM csat_surveys
-         WHERE ticket_id = ? AND organization_id = ?
-         LIMIT 1`,
-      )
-      .bind(input.ticketId, input.organizationId)
-      .first<{ id: string; expires_at: number; consumed_at: number | null }>();
-
-    if (!existing) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        "CSAT survey already exists for this ticket in another scope.",
-      );
-    }
-    surveyId = existing.id;
-    expiresAt = existing.expires_at;
-    consumedAt = existing.consumed_at;
-    created = false;
-  }
-
-  const { tokens, urls } = await mintCsatTokensAndUrls(
-    keyring,
-    input.ticketId,
-    expiresAt,
-    input.appUrl,
-  );
-
-  return {
-    enabled: true,
-    surveyId,
-    created,
-    alreadyConsumed: consumedAt !== null,
-    expiresAt,
-    tokens,
-    ratingUrls: urls,
-  };
 }

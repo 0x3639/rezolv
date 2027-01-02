@@ -1,198 +1,145 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useQuery } from "@tanstack/react-query";
-import type { ReactElement } from "react";
+import { Fragment, type ReactElement, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Badge, ErrorState, Sheet, SkeletonLines, StatusDot } from "../../components/ui";
-import { api, encodePathSegment } from "../../lib/api";
+import { Badge, StatusDot } from "../../components/ui/Badge";
+import { Sheet } from "../../components/ui/Dialog";
+import { QueryView } from "../../components/ui/QueryView";
+import { useCustomer } from "../../hooks/useWorkspaceData";
 import { formatDateTime } from "../../lib/format";
-import type { CustomerDetailResponse } from "../../types/api";
 import { buildInboxPath, type InboxFilters } from "./constants";
 
-export interface CustomerInspectorSheetProps {
-  readonly orgId: string | undefined;
-  readonly customerId: string | null;
-  readonly open: boolean;
-  readonly filters: InboxFilters;
-  readonly onOpenChange: (open: boolean) => void;
+function InspectorSection({
+  title,
+  empty,
+  children,
+}: {
+  readonly title: string;
+  /** Shown instead of the children when there is nothing to list. */
+  readonly empty: string | false;
+  readonly children: ReactNode;
+}): ReactElement {
+  return (
+    <div>
+      <h3 className="kpi-label" style={{ marginBottom: "8px" }}>
+        {title}
+      </h3>
+      {empty ? <p className="thread-msg-meta">{empty}</p> : children}
+    </div>
+  );
 }
 
+interface CustomerInspectorSheetProps {
+  readonly orgId: string | undefined;
+  readonly customerId: string;
+  readonly filters: InboxFilters;
+  readonly onClose: () => void;
+}
+
+/** Read-only customer profile next to a conversation. */
 export function CustomerInspectorSheet({
   orgId,
   customerId,
-  open,
   filters,
-  onOpenChange,
+  onClose,
 }: CustomerInspectorSheetProps): ReactElement {
-  const detailQuery = useQuery<CustomerDetailResponse>({
-    queryKey: ["customer", orgId, customerId],
-    enabled: Boolean(orgId && customerId && open),
-    queryFn: ({ signal }) => {
-      if (!customerId) {
-        throw new Error("Customer ID is required.");
-      }
-      return api<CustomerDetailResponse>(`/api/customers/${encodePathSegment(customerId)}`, {
-        method: "GET",
-        signal,
-      });
-    },
-  });
-
-  const detail = detailQuery.data;
+  const query = useCustomer(orgId, customerId);
 
   return (
     <Sheet
-      open={open}
-      onOpenChange={onOpenChange}
+      open
+      onOpenChange={onClose}
       eyebrow="Customer"
-      title={detail?.customer.name ?? "Customer details"}
-      description={detail?.customer.email}
-      side="right"
+      title={query.data?.customer.name ?? "Customer details"}
+      description={query.data?.customer.email}
       compact
     >
-      {detailQuery.isLoading ? (
-        <SkeletonLines lines={6} height={18} />
-      ) : detailQuery.isError || !detail ? (
-        <ErrorState
-          title="Could not load customer details"
-          error={detailQuery.error}
-          onRetry={() => {
-            void detailQuery.refetch();
-          }}
-        />
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
-          <dl
-            style={{
-              display: "grid",
-              gridTemplateColumns: "110px minmax(0, 1fr)",
-              gap: "8px 12px",
-              margin: 0,
-              fontSize: "var(--text-ui)",
-            }}
-          >
-            <dt style={{ color: "var(--fg-muted)", fontWeight: 700 }}>Email</dt>
-            <dd style={{ margin: 0, overflowWrap: "anywhere" }}>{detail.customer.email}</dd>
+      <QueryView query={query} errorTitle="Could not load customer details">
+        {({ customer, identities, tags, tickets }) => (
+          <div className="stack" style={{ gap: "18px" }}>
+            <dl
+              style={{
+                display: "grid",
+                gridTemplateColumns: "110px minmax(0, 1fr)",
+                gap: "8px 12px",
+                fontSize: "var(--text-ui)",
+              }}
+            >
+              {[
+                ["Email", customer.email],
+                ["Company", customer.company || "—"],
+                ["Phone", customer.phone || "—"],
+                ["Since", formatDateTime(customer.createdAt)],
+              ].map(([term, value]) => (
+                <Fragment key={term}>
+                  <dt className="strong" style={{ color: "var(--fg-muted)" }}>
+                    {term}
+                  </dt>
+                  <dd style={{ overflowWrap: "anywhere" }}>{value}</dd>
+                </Fragment>
+              ))}
+            </dl>
 
-            <dt style={{ color: "var(--fg-muted)", fontWeight: 700 }}>Company</dt>
-            <dd style={{ margin: 0 }}>{detail.customer.company || "—"}</dd>
-
-            <dt style={{ color: "var(--fg-muted)", fontWeight: 700 }}>Phone</dt>
-            <dd style={{ margin: 0 }}>{detail.customer.phone || "—"}</dd>
-
-            <dt style={{ color: "var(--fg-muted)", fontWeight: 700 }}>Since</dt>
-            <dd style={{ margin: 0 }}>{formatDateTime(detail.customer.createdAt)}</dd>
-          </dl>
-
-          <div>
-            <h3 className="kpi-label" style={{ marginBottom: "8px" }}>
-              Identities
-            </h3>
-            {detail.identities.length === 0 ? (
-              <p className="thread-msg-meta" style={{ margin: 0 }}>
-                No linked email identities.
-              </p>
-            ) : (
-              <ul
-                style={{
-                  listStyle: "none",
-                  margin: 0,
-                  padding: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "6px",
-                }}
-              >
-                {detail.identities.map((ident) => (
+            <InspectorSection
+              title="Identities"
+              empty={identities.length === 0 && "No linked email identities."}
+            >
+              <ul className="plain-list stack" style={{ gap: "6px" }}>
+                {identities.map((identity) => (
                   <li
-                    key={ident.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "8px",
-                      fontSize: "var(--text-ui)",
-                    }}
+                    key={identity.id}
+                    className="row row--between"
+                    style={{ fontSize: "var(--text-ui)" }}
                   >
-                    <span style={{ overflowWrap: "anywhere" }}>{ident.address}</span>
-                    {ident.isPrimary ? <Badge tone="blue">Primary</Badge> : null}
+                    <span style={{ overflowWrap: "anywhere" }}>{identity.address}</span>
+                    {identity.isPrimary ? <Badge tone="blue">Primary</Badge> : null}
                   </li>
                 ))}
               </ul>
-            )}
-          </div>
+            </InspectorSection>
 
-          <div>
-            <h3 className="kpi-label" style={{ marginBottom: "8px" }}>
-              Tags
-            </h3>
-            {detail.tags.length === 0 ? (
-              <p className="thread-msg-meta" style={{ margin: 0 }}>
-                No customer tags.
-              </p>
-            ) : (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                {detail.tags.map((tag) => (
+            <InspectorSection title="Tags" empty={tags.length === 0 && "No customer tags."}>
+              <div className="row" style={{ gap: "6px" }}>
+                {tags.map((tag) => (
                   <Badge key={tag.id} tone="violet">
                     {tag.name}
                   </Badge>
                 ))}
               </div>
-            )}
-          </div>
+            </InspectorSection>
 
-          <div>
-            <h3 className="kpi-label" style={{ marginBottom: "8px" }}>
-              Team notes
-            </h3>
-            <p
-              style={{
-                margin: 0,
-                fontSize: "var(--text-ui)",
-                color: detail.customer.notes ? "var(--fg-primary)" : "var(--fg-muted)",
-                whiteSpace: "pre-wrap",
-              }}
-            >
-              {detail.customer.notes || "No notes recorded for this customer."}
-            </p>
-          </div>
-
-          <div>
-            <h3 className="kpi-label" style={{ marginBottom: "8px" }}>
-              Recent tickets ({detail.tickets.length})
-            </h3>
-            {detail.tickets.length === 0 ? (
-              <p className="thread-msg-meta" style={{ margin: 0 }}>
-                No ticket history.
+            <InspectorSection title="Team notes" empty={false}>
+              <p
+                style={{
+                  fontSize: "var(--text-ui)",
+                  color: customer.notes ? "var(--fg-primary)" : "var(--fg-muted)",
+                  whiteSpace: "pre-wrap",
+                }}
+              >
+                {customer.notes || "No notes recorded for this customer."}
               </p>
-            ) : (
+            </InspectorSection>
+
+            <InspectorSection
+              title={`Recent tickets (${tickets.length})`}
+              empty={tickets.length === 0 && "No ticket history."}
+            >
               <ul className="customer-history">
-                {detail.tickets.map((ticket) => (
+                {tickets.map((ticket) => (
                   <li key={ticket.id} className="customer-history-item">
-                    <Link
-                      to={buildInboxPath(ticket.id, filters)}
-                      onClick={() => onOpenChange(false)}
-                    >
+                    <Link to={buildInboxPath(ticket.id, filters)} onClick={onClose}>
                       <span className="ticket-number">#{ticket.number}</span>
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {ticket.subject}
-                      </span>
+                      <span className="truncate">{ticket.subject}</span>
                       <StatusDot status={ticket.status} compact />
                     </Link>
                   </li>
                 ))}
               </ul>
-            )}
+            </InspectorSection>
           </div>
-        </div>
-      )}
+        )}
+      </QueryView>
     </Sheet>
   );
 }

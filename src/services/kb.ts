@@ -2,14 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import * as z from "zod";
 import { sanitizeHtml } from "../core";
-import { assertSingleRowChanged, isUniqueConstraintError } from "../db/d1-helpers";
-import {
-  clampPaginationLimit,
-  decodeKeysetCursor,
-  encodeKeysetCursor,
-  escapeSqlLike,
-  resolveActorType,
-} from "../repos";
+import { isUniqueConstraintError } from "../db/d1-helpers";
+import { camelRow, type DbRow } from "../db/rows";
+import { clampPaginationLimit, decodeKeysetCursor } from "../repos";
 import { ConflictError, ERROR_CODES, NotFoundError, ValidationError } from "../shared/errors";
 import { generateId, ID_PREFIXES } from "../shared/ids";
 import {
@@ -18,24 +13,23 @@ import {
   type BodyFormat,
   type KbArticleStatus,
   type PaginatedResponse,
-  type Principal,
 } from "../shared/types";
-import { buildActivityLogStatement, recordActivity } from "./primitives";
+import {
+  assignColumns,
+  auditedWrite,
+  insertColumns,
+  toKeysetPage,
+  type ServiceActor,
+} from "./config-helpers";
 
-export const MAX_KB_SLUG_LENGTH = 120;
-export const MAX_KB_BODY_LENGTH = 120_000;
-export const DEFAULT_KB_LIST_LIMIT = 50;
-export const MAX_KB_LIST_LIMIT = 100;
+const MAX_KB_SLUG_LENGTH = 120;
+const MAX_KB_BODY_LENGTH = 120_000;
+const DEFAULT_KB_LIST_LIMIT = 50;
+const MAX_KB_LIST_LIMIT = 100;
+/** Covers every letter of the Cyrillic or Greek alphabet while staying below D1's 100 parameters. */
+const MAX_FOLDED_LETTERS = 33;
 
 const KB_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const VALID_BODY_FORMAT_SET = new Set<string>(BODY_FORMATS);
-const VALID_KB_STATUS_SET = new Set<string>(KB_ARTICLE_STATUSES);
-
-export interface KbActorContext {
-  readonly principal: Principal;
-  readonly actorLabel: string;
-  readonly requestId?: string | null;
-}
 
 export interface KbArticleRecord {
   readonly id: string;
@@ -53,16 +47,10 @@ export interface KbArticleRecord {
   readonly updatedAt: number;
 }
 
-export interface PublicHelpCenterArticle {
-  readonly id: string;
-  readonly title: string;
-  readonly slug: string;
-  readonly category: string;
-  readonly bodyFormat: BodyFormat;
-  readonly body: string;
-  readonly publishedAt: number | null;
-  readonly updatedAt: number;
-}
+export type PublicHelpCenterArticle = Omit<
+  KbArticleRecord,
+  "organizationId" | "status" | "version" | "createdByUserId" | "createdAt"
+>;
 
 export interface PublicHelpCenterOrganization {
   readonly name: string;
@@ -79,14 +67,6 @@ export interface PublicHelpCenterDetailResult {
   readonly article: PublicHelpCenterArticle;
 }
 
-export interface ListKbArticlesOptions {
-  readonly status?: string;
-  readonly category?: string;
-  readonly q?: string;
-  readonly limit?: string | number;
-  readonly cursor?: string;
-}
-
 export interface ListPublicHelpCenterOptions {
   readonly category?: string;
   readonly q?: string;
@@ -94,7 +74,11 @@ export interface ListPublicHelpCenterOptions {
   readonly cursor?: string;
 }
 
-export const createKbArticleSchema = z
+export interface ListKbArticlesOptions extends ListPublicHelpCenterOptions {
+  readonly status?: string;
+}
+
+const articleFields = z
   .object({
     title: z.string().trim().min(1).max(200),
     slug: z.string().trim().min(1).max(MAX_KB_SLUG_LENGTH).optional(),
@@ -105,128 +89,46 @@ export const createKbArticleSchema = z
   })
   .strict();
 
-export type CreateKbArticleInput = z.infer<typeof createKbArticleSchema>;
+const versionSchema = z.number().int().min(1).optional();
 
-export const updateKbArticleSchema = z
-  .object({
-    title: z.string().trim().min(1).max(200).optional(),
-    slug: z.string().trim().min(1).max(MAX_KB_SLUG_LENGTH).optional(),
-    category: z.string().trim().min(1).max(100).optional(),
-    bodyFormat: z.enum(BODY_FORMATS).optional(),
-    body: z.string().min(1).max(MAX_KB_BODY_LENGTH).optional(),
-    status: z.enum(KB_ARTICLE_STATUSES).optional(),
-    version: z.number().int().min(1).optional(),
-    expectedVersion: z.number().int().min(1).optional(),
-  })
-  .strict()
-  .superRefine((data, ctx) => {
-    if (data.version === undefined && data.expectedVersion === undefined) {
+const updateKbArticleSchema = articleFields
+  .partial()
+  .extend({ version: versionSchema, expectedVersion: versionSchema })
+  .transform(({ version, expectedVersion = version, ...fields }, ctx) => {
+    if (expectedVersion === undefined) {
       ctx.addIssue({
         code: "custom",
         path: ["version"],
         message: "Optimistic concurrency version is required.",
       });
+      return z.NEVER;
     }
-    if (
-      data.version !== undefined &&
-      data.expectedVersion !== undefined &&
-      data.version !== data.expectedVersion
-    ) {
+    if (version !== undefined && version !== expectedVersion) {
       ctx.addIssue({
         code: "custom",
         path: ["expectedVersion"],
         message: "version and expectedVersion must match when both are provided.",
       });
     }
-    if (
-      data.title === undefined &&
-      data.slug === undefined &&
-      data.category === undefined &&
-      data.bodyFormat === undefined &&
-      data.body === undefined &&
-      data.status === undefined
-    ) {
+    if (Object.values(fields).every((value) => value === undefined)) {
       ctx.addIssue({
         code: "custom",
         path: [],
         message: "At least one article field must be provided for update.",
       });
     }
+    return { expectedVersion, fields };
   });
 
-export type UpdateKbArticleInput = z.infer<typeof updateKbArticleSchema>;
-
-interface KbArticleDbRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly title: string;
-  readonly slug: string;
-  readonly category: string;
-  readonly body_format: string;
-  readonly body: string;
-  readonly status: string;
-  readonly version: number;
-  readonly published_at: number | null;
-  readonly created_by_user_id: string | null;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
-
-interface PublicKbArticleDbRow {
-  readonly id: string;
-  readonly title: string;
-  readonly slug: string;
-  readonly category: string;
-  readonly body_format: string;
-  readonly body: string;
-  readonly published_at: number | null;
-  readonly updated_at: number;
-}
-
-function normalizeBodyFormat(raw: string): BodyFormat {
-  return VALID_BODY_FORMAT_SET.has(raw) ? (raw as BodyFormat) : "plain";
-}
-
-function normalizeKbStatus(raw: string): KbArticleStatus {
-  return VALID_KB_STATUS_SET.has(raw) ? (raw as KbArticleStatus) : "draft";
-}
-
-function mapKbArticleRow(row: KbArticleDbRow): KbArticleRecord {
-  return {
-    id: row.id,
-    organizationId: row.organization_id,
-    title: row.title,
-    slug: row.slug,
-    category: row.category,
-    bodyFormat: normalizeBodyFormat(row.body_format),
-    body: row.body,
-    status: normalizeKbStatus(row.status),
-    version: row.version,
-    publishedAt: row.published_at,
-    createdByUserId: row.created_by_user_id,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function mapPublicKbArticleRow(row: PublicKbArticleDbRow): PublicHelpCenterArticle {
-  return {
-    id: row.id,
-    title: row.title,
-    slug: row.slug,
-    category: row.category,
-    bodyFormat: normalizeBodyFormat(row.body_format),
-    body: row.body,
-    publishedAt: row.published_at,
-    updatedAt: row.updated_at,
-  };
-}
+const PUBLIC_COLUMNS = "id, title, slug, category, body_format, body, published_at, updated_at";
+const ARTICLE_COLUMNS = `${PUBLIC_COLUMNS}, organization_id, status, version, created_by_user_id,
+              created_at`;
 
 /**
  * Normalizes raw text into a canonical lowercase `[a-z0-9-]` Knowledge Base slug.
  */
-export function slugifyKbSlug(raw: string): string {
-  const cleaned = raw
+function slugifyKbSlug(raw: string): string {
+  return raw
     .normalize("NFKC")
     .toLowerCase()
     .trim()
@@ -234,25 +136,23 @@ export function slugifyKbSlug(raw: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, MAX_KB_SLUG_LENGTH)
     .replace(/-+$/g, "");
-  return cleaned;
 }
 
-function resolveSlug(explicitSlug: string | undefined, fallbackTitle?: string): string {
-  if (explicitSlug !== undefined) {
-    const normalized = slugifyKbSlug(explicitSlug);
-    if (!KB_SLUG_RE.test(normalized)) {
-      throw new ValidationError(
-        "Slug must contain lowercase letters, numbers, or hyphens (`[a-z0-9-]`).",
-      );
-    }
-    return normalized;
+function resolveExplicitSlug(slug: string): string {
+  const normalized = slugifyKbSlug(slug);
+  if (!KB_SLUG_RE.test(normalized)) {
+    throw new ValidationError(
+      "Slug must contain lowercase letters, numbers, or hyphens (`[a-z0-9-]`).",
+    );
   }
+  return normalized;
+}
 
-  const fromTitle = fallbackTitle !== undefined ? slugifyKbSlug(fallbackTitle) : "";
-  if (KB_SLUG_RE.test(fromTitle)) {
+function slugFromTitle(title: string): string {
+  const fromTitle = slugifyKbSlug(title);
+  if (fromTitle !== "") {
     return fromTitle;
   }
-
   const suffix = generateId(ID_PREFIXES.kbArticle)
     .slice(ID_PREFIXES.kbArticle.length, ID_PREFIXES.kbArticle.length + 10)
     .toLowerCase()
@@ -265,9 +165,72 @@ function resolveSlug(explicitSlug: string | undefined, fallbackTitle?: string): 
  * - `"html"`: sanitizes via O(n) allow-list `sanitizeHtml` from `src/core`.
  * - `"plain"`: preserved verbatim with zero HTML parsing or entity mangling.
  */
-export function prepareKbBody(body: string, bodyFormat: BodyFormat): string {
+function prepareKbBody(body: string, bodyFormat: BodyFormat): string {
   return bodyFormat === "html" ? sanitizeHtml(body) : body;
 }
+
+/**
+ * Case-insensitive "contains" filter over one or more NOT NULL columns.
+ *
+ * `LIKE` is not an option: D1 rejects patterns above 50 bytes, which is a normal search sentence.
+ * SQLite's `lower()` only folds ASCII, so the other letters of the query are folded one by one.
+ */
+export function textSearchFilter(
+  columns: readonly string[],
+  query: string,
+): { readonly sql: string; readonly params: readonly string[] } {
+  const needle = query.toLowerCase();
+  const folds = new Map<string, string>();
+  // The query's own letters as well: some fold to several characters, which lead back to no letter.
+  for (const char of needle + query) {
+    const [upper, lower] = [char.toUpperCase(), char.toLowerCase()];
+    if (char > "\x7f" && upper !== lower && !folds.has(upper) && folds.size < MAX_FOLDED_LETTERS) {
+      folds.set(upper, lower);
+    }
+  }
+
+  // The separator keeps a query from matching across two columns.
+  const haystack = [...folds].reduce(
+    (sql) => `replace(${sql}, ?, ?)`,
+    `lower(${columns.join(" || char(31) || ")})`,
+  );
+  return { sql: `instr(${haystack}, ?) > 0`, params: [...[...folds].flat(), needle] };
+}
+
+/** Filters, order and page size shared by the staff and the public article list. */
+function articlePage(
+  options: ListPublicHelpCenterOptions,
+  searchColumns: readonly string[],
+): { readonly sql: string; readonly params: (string | number)[]; readonly limit: number } {
+  const limit = clampPaginationLimit(options.limit, DEFAULT_KB_LIST_LIMIT, MAX_KB_LIST_LIMIT);
+  const cursor = decodeKeysetCursor(options.cursor);
+  const category = options.category?.trim();
+  const q = options.q?.trim().slice(0, 200);
+
+  let sql = "";
+  const params: (string | number)[] = [];
+  if (category) {
+    sql += " AND category = ?";
+    params.push(category);
+  }
+  if (q) {
+    const filter = textSearchFilter(searchColumns, q);
+    sql += ` AND ${filter.sql}`;
+    params.push(...filter.params);
+  }
+  if (cursor) {
+    sql += " AND (updated_at < ? OR (updated_at = ? AND id < ?))";
+    params.push(cursor.sortKey, cursor.sortKey, cursor.id);
+  }
+  sql += " ORDER BY updated_at DESC, id DESC LIMIT ?";
+  params.push(limit + 1);
+  return { sql, params, limit };
+}
+
+const articleCursor = (row: { readonly updated_at: number; readonly id: string }) => ({
+  sortKey: row.updated_at,
+  id: row.id,
+});
 
 /**
  * Lists org Knowledge Base articles with optional `status`, `category`, and `q` search filtering
@@ -278,61 +241,20 @@ export async function listKbArticles(
   organizationId: string,
   options: ListKbArticlesOptions = {},
 ): Promise<PaginatedResponse<KbArticleRecord>> {
-  const limit = clampPaginationLimit(options.limit, DEFAULT_KB_LIST_LIMIT, MAX_KB_LIST_LIMIT);
-  const cursor = decodeKeysetCursor(options.cursor);
-
-  const whereClauses: string[] = ["organization_id = ?"];
-  const params: (string | number)[] = [organizationId];
-
-  if (options.status !== undefined && options.status.trim().length > 0) {
-    const status = options.status.trim();
-    if (!VALID_KB_STATUS_SET.has(status)) {
-      throw new ValidationError('status must be "draft" or "published".');
-    }
-    whereClauses.push("status = ?");
-    params.push(status);
+  const status = options.status?.trim() || null;
+  if (status !== null && !KB_ARTICLE_STATUSES.some((known) => known === status)) {
+    throw new ValidationError('status must be "draft" or "published".');
   }
-
-  if (options.category !== undefined && options.category.trim().length > 0) {
-    whereClauses.push("category = ?");
-    params.push(options.category.trim());
-  }
-
-  if (options.q !== undefined && options.q.trim().length > 0) {
-    const pattern = `%${escapeSqlLike(options.q.trim().slice(0, 200))}%`;
-    whereClauses.push(
-      `(title LIKE ? ESCAPE '\\' OR slug LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')`,
-    );
-    params.push(pattern, pattern, pattern, pattern);
-  }
-
-  if (cursor) {
-    whereClauses.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-    params.push(cursor.sortKey, cursor.sortKey, cursor.id);
-  }
-
+  const page = articlePage(options, ["title", "slug", "category", "body"]);
+  const statusFilter = status === null ? "" : " AND status = ?";
   const res = await d1
     .prepare(
-      `SELECT id, organization_id, title, slug, category, body_format, body, status,
-              version, published_at, created_by_user_id, created_at, updated_at
-       FROM kb_articles
-       WHERE ${whereClauses.join(" AND ")}
-       ORDER BY updated_at DESC, id DESC
-       LIMIT ?`,
+      `SELECT ${ARTICLE_COLUMNS} FROM kb_articles
+       WHERE organization_id = ?${statusFilter}${page.sql}`,
     )
-    .bind(...params, limit + 1)
-    .all<KbArticleDbRow>();
-
-  const hasMore = res.results.length > limit;
-  const slice = hasMore ? res.results.slice(0, limit) : res.results;
-  const last = slice[slice.length - 1];
-
-  return {
-    items: slice.map(mapKbArticleRow),
-    nextCursor:
-      hasMore && last ? encodeKeysetCursor({ sortKey: last.updated_at, id: last.id }) : null,
-    hasMore,
-  };
+    .bind(organizationId, ...(status === null ? [] : [status]), ...page.params)
+    .all<DbRow<KbArticleRecord>>();
+  return toKeysetPage(res.results, page.limit, articleCursor, camelRow);
 }
 
 /**
@@ -344,21 +266,42 @@ export async function getKbArticle(
   articleId: string,
 ): Promise<KbArticleRecord> {
   const row = await d1
-    .prepare(
-      `SELECT id, organization_id, title, slug, category, body_format, body, status,
-              version, published_at, created_by_user_id, created_at, updated_at
-       FROM kb_articles
-       WHERE organization_id = ? AND id = ?
-       LIMIT 1`,
-    )
+    .prepare(`SELECT ${ARTICLE_COLUMNS} FROM kb_articles WHERE organization_id = ? AND id = ?`)
     .bind(organizationId, articleId)
-    .first<KbArticleDbRow>();
-
+    .first<DbRow<KbArticleRecord>>();
   if (!row) {
     throw new NotFoundError("Knowledge base article not found.");
   }
+  return camelRow(row);
+}
 
-  return mapKbArticleRow(row);
+/** Runs an audited article write, translating a duplicate slug into `409 conflict`. */
+async function writeArticle(
+  d1: D1Database,
+  actor: ServiceActor,
+  eventType: string,
+  article: Pick<KbArticleRecord, "id" | "slug" | "updatedAt">,
+  metadata: Record<string, unknown>,
+  write: D1PreparedStatement,
+): Promise<KbArticleRecord | undefined> {
+  try {
+    const [row] = await auditedWrite<DbRow<KbArticleRecord>>(d1, actor, write, {
+      eventType,
+      entityType: "kb_article",
+      entityId: article.id,
+      metadata: { articleId: article.id, slug: article.slug, ...metadata },
+      createdAt: article.updatedAt,
+    });
+    return row && camelRow(row);
+  } catch (err: unknown) {
+    if (isUniqueConstraintError(err)) {
+      throw new ConflictError(
+        ERROR_CODES.CONFLICT,
+        `A knowledge base article with slug "${article.slug}" already exists in this organization.`,
+      );
+    }
+    throw err;
+  }
 }
 
 /**
@@ -367,86 +310,45 @@ export async function getKbArticle(
  */
 export async function createKbArticle(
   d1: D1Database,
-  actor: KbActorContext,
+  actor: ServiceActor,
   rawInput: unknown,
   nowMs: number = Date.now(),
 ): Promise<KbArticleRecord> {
-  const input = createKbArticleSchema.parse(rawInput);
+  const {
+    title,
+    category = "General",
+    bodyFormat = "plain",
+    status = "draft",
+    ...input
+  } = articleFields.parse(rawInput);
   const id = generateId(ID_PREFIXES.kbArticle);
-  const slug = resolveSlug(input.slug, input.title);
-  const category = input.category ?? "General";
-  const bodyFormat: BodyFormat = input.bodyFormat ?? "plain";
-  const body = prepareKbBody(input.body, bodyFormat);
-  const status: KbArticleStatus = input.status ?? "draft";
-  const publishedAt = status === "published" ? nowMs : null;
-
-  const insertStmt = d1
-    .prepare(
-      `INSERT INTO kb_articles (
-         id, organization_id, title, slug, category, body_format, body, status,
-         version, published_at, created_by_user_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
-    )
-    .bind(
-      id,
-      actor.principal.organizationId,
-      input.title,
-      slug,
-      category,
-      bodyFormat,
-      body,
-      status,
-      publishedAt,
-      actor.principal.userId,
-      nowMs,
-      nowMs,
-    );
-
-  const activityStmt = buildActivityLogStatement(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "kb.article_created",
-    entityType: "kb_article",
-    entityId: id,
-    metadata: {
-      articleId: id,
-      slug,
-      status,
-      bodyFormat,
-    },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  }).statement;
-
-  try {
-    await d1.batch([insertStmt, activityStmt]);
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        `A knowledge base article with slug "${slug}" already exists in this organization.`,
-      );
-    }
-    throw err;
-  }
-
-  return {
+  const slug = input.slug === undefined ? slugFromTitle(title) : resolveExplicitSlug(input.slug);
+  const row = insertColumns({
     id,
-    organizationId: actor.principal.organizationId,
-    title: input.title,
+    organization_id: actor.principal.organizationId,
+    title,
     slug,
     category,
-    bodyFormat,
-    body,
+    body_format: bodyFormat,
+    body: prepareKbBody(input.body, bodyFormat),
     status,
     version: 1,
-    publishedAt,
-    createdByUserId: actor.principal.userId,
-    createdAt: nowMs,
-    updatedAt: nowMs,
-  };
+    published_at: status === "published" ? nowMs : null,
+    created_by_user_id: actor.principal.userId,
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  const created = await writeArticle(
+    d1,
+    actor,
+    "kb.article_created",
+    { id, slug, updatedAt: nowMs },
+    { status, bodyFormat },
+    d1
+      .prepare(`INSERT INTO kb_articles ${row.sql} RETURNING ${ARTICLE_COLUMNS}`)
+      .bind(...row.params),
+  );
+  return created!;
 }
 
 /**
@@ -455,125 +357,52 @@ export async function createKbArticle(
  */
 export async function updateKbArticle(
   d1: D1Database,
-  actor: KbActorContext,
+  actor: ServiceActor,
   articleId: string,
   rawInput: unknown,
   nowMs: number = Date.now(),
 ): Promise<KbArticleRecord> {
-  const input = updateKbArticleSchema.parse(rawInput);
-  const expectedVersion = (input.version ?? input.expectedVersion) as number;
+  const { expectedVersion, fields } = updateKbArticleSchema.parse(rawInput);
+  const { organizationId } = actor.principal;
+  const existing = await getKbArticle(d1, organizationId, articleId);
 
-  const existing = await d1
-    .prepare(
-      `SELECT id, organization_id, title, slug, category, body_format, body, status,
-              version, published_at, created_by_user_id, created_at, updated_at
-       FROM kb_articles
-       WHERE organization_id = ? AND id = ?
-       LIMIT 1`,
-    )
-    .bind(actor.principal.organizationId, articleId)
-    .first<KbArticleDbRow>();
-
-  if (!existing) {
-    throw new NotFoundError("Knowledge base article not found.");
-  }
-
-  const nextTitle = input.title ?? existing.title;
-  const nextSlug = input.slug !== undefined ? resolveSlug(input.slug) : existing.slug;
-  const nextCategory = input.category ?? existing.category;
-  const nextBodyFormat: BodyFormat = input.bodyFormat ?? normalizeBodyFormat(existing.body_format);
-  const rawNextBody = input.body ?? existing.body;
-  const nextBody = prepareKbBody(rawNextBody, nextBodyFormat);
-  const nextStatus: KbArticleStatus = input.status ?? normalizeKbStatus(existing.status);
-  const nextPublishedAt = nextStatus === "published" ? (existing.published_at ?? nowMs) : null;
-
-  try {
-    const updateRes = await d1
-      .prepare(
-        `UPDATE kb_articles
-         SET title = ?,
-             slug = ?,
-             category = ?,
-             body_format = ?,
-             body = ?,
-             status = ?,
-             published_at = ?,
-             version = version + 1,
-             updated_at = ?
-         WHERE id = ?
-           AND organization_id = ?
-           AND version = ?`,
-      )
-      .bind(
-        nextTitle,
-        nextSlug,
-        nextCategory,
-        nextBodyFormat,
-        nextBody,
-        nextStatus,
-        nextPublishedAt,
-        nowMs,
-        articleId,
-        actor.principal.organizationId,
-        expectedVersion,
-      )
-      .run();
-
-    assertSingleRowChanged(
-      updateRes,
-      () =>
-        new ConflictError(
-          ERROR_CODES.KB_VERSION_CONFLICT,
-          "This article changed in another session. Reload the latest version and try again.",
-          { expectedVersion, currentVersion: existing.version },
-        ),
-    );
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        `A knowledge base article with slug "${nextSlug}" already exists in this organization.`,
-      );
-    }
-    throw err;
-  }
-
-  const nextVersion = expectedVersion + 1;
-
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "kb.article_updated",
-    entityType: "kb_article",
-    entityId: articleId,
-    metadata: {
-      articleId,
-      slug: nextSlug,
-      status: nextStatus,
-      bodyFormat: nextBodyFormat,
-      version: nextVersion,
-    },
-    requestId: actor.requestId,
-    createdAt: nowMs,
+  // The version guard below makes every value kept from `existing` current.
+  const slug = fields.slug === undefined ? existing.slug : resolveExplicitSlug(fields.slug);
+  const status = fields.status ?? existing.status;
+  const bodyFormat = fields.bodyFormat ?? existing.bodyFormat;
+  const set = assignColumns({
+    title: fields.title,
+    slug,
+    category: fields.category,
+    body_format: bodyFormat,
+    body: prepareKbBody(fields.body ?? existing.body, bodyFormat),
+    status,
+    published_at: status === "published" ? (existing.publishedAt ?? nowMs) : null,
+    version: expectedVersion + 1,
+    updated_at: nowMs,
   });
-
-  return {
-    id: existing.id,
-    organizationId: existing.organization_id,
-    title: nextTitle,
-    slug: nextSlug,
-    category: nextCategory,
-    bodyFormat: nextBodyFormat,
-    body: nextBody,
-    status: nextStatus,
-    version: nextVersion,
-    publishedAt: nextPublishedAt,
-    createdByUserId: existing.created_by_user_id,
-    createdAt: existing.created_at,
-    updatedAt: nowMs,
-  };
+  const updated = await writeArticle(
+    d1,
+    actor,
+    "kb.article_updated",
+    { id: articleId, slug, updatedAt: nowMs },
+    { status, bodyFormat, version: expectedVersion + 1 },
+    d1
+      .prepare(
+        `UPDATE kb_articles SET ${set.sql}
+         WHERE organization_id = ? AND id = ? AND version = ?
+         RETURNING ${ARTICLE_COLUMNS}`,
+      )
+      .bind(...set.params, organizationId, articleId, expectedVersion),
+  );
+  if (!updated) {
+    throw new ConflictError(
+      ERROR_CODES.KB_VERSION_CONFLICT,
+      "This article changed in another session. Reload the latest version and try again.",
+      { expectedVersion, currentVersion: existing.version },
+    );
+  }
+  return updated;
 }
 
 /**
@@ -581,54 +410,57 @@ export async function updateKbArticle(
  */
 export async function deleteKbArticle(
   d1: D1Database,
-  actor: KbActorContext,
+  actor: ServiceActor,
   articleId: string,
   nowMs: number = Date.now(),
 ): Promise<{ readonly ok: true; readonly deletedId: string }> {
-  const deleted = await d1
-    .prepare("DELETE FROM kb_articles WHERE organization_id = ? AND id = ? RETURNING id")
-    .bind(actor.principal.organizationId, articleId)
-    .first<{ id: string }>();
-
+  const [deleted] = await auditedWrite(
+    d1,
+    actor,
+    d1
+      .prepare("DELETE FROM kb_articles WHERE organization_id = ? AND id = ? RETURNING id")
+      .bind(actor.principal.organizationId, articleId),
+    {
+      eventType: "kb.article_deleted",
+      entityType: "kb_article",
+      entityId: articleId,
+      metadata: { articleId },
+      createdAt: nowMs,
+    },
+  );
   if (!deleted) {
     throw new NotFoundError("Knowledge base article not found.");
   }
-
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "kb.article_deleted",
-    entityType: "kb_article",
-    entityId: articleId,
-    metadata: { articleId },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  });
-
   return { ok: true, deletedId: articleId };
 }
 
-async function resolvePublicWorkspaceBySlug(
+/**
+ * Runs public queries, each starting `... WHERE organization_id = <workspace> AND status =
+ * 'published'`, in one trip with the workspace lookup.
+ */
+async function queryPublished(
   d1: D1Database,
   workspaceSlug: string,
-): Promise<{ readonly id: string; readonly name: string; readonly slug: string }> {
-  const normalized = workspaceSlug.trim().toLowerCase();
-  if (normalized.length === 0 || normalized.length > 120) {
+  queries: readonly { select: string; filter: string; params: readonly (string | number)[] }[],
+): Promise<{ organization: PublicHelpCenterOrganization; results: unknown[][] }> {
+  const slug = workspaceSlug.trim().toLowerCase();
+  const [orgRes, ...results] = await d1.batch([
+    d1.prepare("SELECT name, slug FROM organizations WHERE slug = ?").bind(slug),
+    ...queries.map(({ select, filter, params }) =>
+      d1
+        .prepare(
+          `SELECT ${select} FROM kb_articles
+           WHERE organization_id = (SELECT id FROM organizations WHERE slug = ?)
+             AND status = 'published'${filter}`,
+        )
+        .bind(slug, ...params),
+    ),
+  ]);
+  const organization = orgRes?.results[0] as PublicHelpCenterOrganization | undefined;
+  if (!organization) {
     throw new NotFoundError("Help center not found.");
   }
-
-  const org = await d1
-    .prepare("SELECT id, name, slug FROM organizations WHERE slug = ? LIMIT 1")
-    .bind(normalized)
-    .first<{ id: string; name: string; slug: string }>();
-
-  if (!org) {
-    throw new NotFoundError("Help center not found.");
-  }
-
-  return org;
+  return { organization, results: results.map((res) => res.results) };
 }
 
 /**
@@ -641,69 +473,19 @@ export async function listPublicHelpCenterArticles(
   workspaceSlug: string,
   options: ListPublicHelpCenterOptions = {},
 ): Promise<PublicHelpCenterListResult> {
-  const org = await resolvePublicWorkspaceBySlug(d1, workspaceSlug);
-  const limit = clampPaginationLimit(options.limit, DEFAULT_KB_LIST_LIMIT, MAX_KB_LIST_LIMIT);
-  const cursor = decodeKeysetCursor(options.cursor);
-
-  const whereClauses: string[] = ["organization_id = ?", "status = 'published'"];
-  const params: (string | number)[] = [org.id];
-
-  if (options.category !== undefined && options.category.trim().length > 0) {
-    whereClauses.push("category = ?");
-    params.push(options.category.trim());
-  }
-
-  if (options.q !== undefined && options.q.trim().length > 0) {
-    const pattern = `%${escapeSqlLike(options.q.trim().slice(0, 200))}%`;
-    whereClauses.push(
-      `(title LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')`,
-    );
-    params.push(pattern, pattern, pattern);
-  }
-
-  if (cursor) {
-    whereClauses.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-    params.push(cursor.sortKey, cursor.sortKey, cursor.id);
-  }
-
-  const [articlesRes, categoriesRes] = await d1.batch([
-    d1
-      .prepare(
-        `SELECT id, title, slug, category, body_format, body, published_at, updated_at
-         FROM kb_articles
-         WHERE ${whereClauses.join(" AND ")}
-         ORDER BY updated_at DESC, id DESC
-         LIMIT ?`,
-      )
-      .bind(...params, limit + 1),
-    d1
-      .prepare(
-        `SELECT DISTINCT category
-         FROM kb_articles
-         WHERE organization_id = ? AND status = 'published'
-         ORDER BY category ASC
-         LIMIT 100`,
-      )
-      .bind(org.id),
+  const page = articlePage(options, ["title", "category", "body"]);
+  const { organization, results } = await queryPublished(d1, workspaceSlug, [
+    { select: PUBLIC_COLUMNS, filter: page.sql, params: page.params },
+    { select: "DISTINCT category", filter: " ORDER BY category ASC LIMIT 100", params: [] },
   ]);
-
-  const rawArticles = (articlesRes?.results ?? []) as unknown as PublicKbArticleDbRow[];
-  const rawCategories = (categoriesRes?.results ?? []) as unknown as Array<{ category: string }>;
-
-  const hasMore = rawArticles.length > limit;
-  const slice = hasMore ? rawArticles.slice(0, limit) : rawArticles;
-  const last = slice[slice.length - 1];
-
+  const [articles, categories] = results as [
+    DbRow<PublicHelpCenterArticle>[],
+    { category: string }[],
+  ];
   return {
-    organization: {
-      name: org.name,
-      slug: org.slug,
-    },
-    categories: rawCategories.map((c) => c.category),
-    items: slice.map(mapPublicKbArticleRow),
-    nextCursor:
-      hasMore && last ? encodeKeysetCursor({ sortKey: last.updated_at, id: last.id }) : null,
-    hasMore,
+    organization,
+    categories: categories.map((row) => row.category),
+    ...toKeysetPage(articles, page.limit, articleCursor, camelRow),
   };
 }
 
@@ -717,31 +499,16 @@ export async function getPublicHelpCenterArticle(
   workspaceSlug: string,
   articleSlug: string,
 ): Promise<PublicHelpCenterDetailResult> {
-  const org = await resolvePublicWorkspaceBySlug(d1, workspaceSlug);
-  const normalizedSlug = articleSlug.trim().toLowerCase();
-  if (normalizedSlug.length === 0 || normalizedSlug.length > MAX_KB_SLUG_LENGTH) {
-    throw new NotFoundError("Article not found.");
-  }
-
-  const row = await d1
-    .prepare(
-      `SELECT id, title, slug, category, body_format, body, published_at, updated_at
-       FROM kb_articles
-       WHERE organization_id = ? AND slug = ? AND status = 'published'
-       LIMIT 1`,
-    )
-    .bind(org.id, normalizedSlug)
-    .first<PublicKbArticleDbRow>();
-
+  const { organization, results } = await queryPublished(d1, workspaceSlug, [
+    {
+      select: PUBLIC_COLUMNS,
+      filter: " AND slug = ?",
+      params: [articleSlug.trim().toLowerCase()],
+    },
+  ]);
+  const [row] = results[0] as DbRow<PublicHelpCenterArticle>[];
   if (!row) {
     throw new NotFoundError("Article not found.");
   }
-
-  return {
-    organization: {
-      name: org.name,
-      slug: org.slug,
-    },
-    article: mapPublicKbArticleRow(row),
-  };
+  return { organization, article: camelRow(row) };
 }

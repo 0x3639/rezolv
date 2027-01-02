@@ -2,42 +2,40 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, BookOpen, Moon, Search, Sun } from "lucide-react";
-import { useEffect, useState, type ReactElement } from "react";
+import { ArrowLeft, BookOpen } from "lucide-react";
+import { useState, type ReactElement } from "react";
 import { Link, useParams } from "react-router";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ErrorState } from "../../components/ui/ErrorState";
-import { SkeletonLines } from "../../components/ui/Skeleton";
+import { SearchInput } from "../../components/ui/Field";
+import { LoadMore, QueryView } from "../../components/ui/QueryView";
+import { ThemeToggle } from "../../components/ui/ThemeToggle";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { usePagedList } from "../../hooks/usePagedList";
 import { api, ApiError, encodePathSegment } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
-import { prepareBodyForRender } from "../../lib/sanitizeHtml";
-import { useTheme } from "../../providers/ThemeProvider";
-import type { PublicHelpCenterDetailResponse, PublicHelpCenterListResponse } from "../../types/api";
+import { splitParagraphs } from "../../lib/plainText";
+import type {
+  PublicHelpCenterArticle,
+  PublicHelpCenterDetailResponse,
+  PublicHelpCenterListResponse,
+} from "../../types/api";
 
-function ThemeToggleButton(): ReactElement {
-  const { theme, toggleTheme } = useTheme();
-  const nextLabel = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
+const isNotFound = (error: unknown): boolean => error instanceof ApiError && error.status === 404;
+
+function HelpThemeToggle(): ReactElement {
   return (
-    <Button
-      variant="ghost"
-      size="sm"
-      aria-label={nextLabel}
-      onClick={toggleTheme}
+    <ThemeToggle
+      withText
+      className="btn btn--ghost btn--sm"
       style={{
         backgroundColor: "var(--bg-canvas)",
         color: "var(--fg-primary)",
         borderColor: "var(--border-control)",
       }}
-    >
-      {theme === "dark" ? (
-        <Sun size={15} aria-hidden="true" />
-      ) : (
-        <Moon size={15} aria-hidden="true" />
-      )}
-      <span>{theme === "dark" ? "Light" : "Dark"}</span>
-    </Button>
+    />
   );
 }
 
@@ -50,149 +48,106 @@ function HelpCenterArticleView({
   workspace,
   articleSlug,
 }: HelpCenterArticleViewProps): ReactElement {
-  const encodedWorkspace = encodePathSegment(workspace);
-  const encodedSlug = encodePathSegment(articleSlug);
-  const backPath = `/help/${encodedWorkspace}`;
+  const backPath = `/help/${encodePathSegment(workspace)}`;
 
-  const articleQuery = useQuery({
+  const query = useQuery({
     queryKey: ["help-center-article", workspace, articleSlug],
-    queryFn: ({ signal }) =>
-      api<PublicHelpCenterDetailResponse>(`/api/help-center/${encodedWorkspace}/${encodedSlug}`, {
-        signal,
-        skipUnauthEvent: true,
-      }),
+    queryFn: async ({ signal }) => {
+      const { organization, article } = await api<PublicHelpCenterDetailResponse>(
+        `/api/help-center/${encodePathSegment(workspace)}/${encodePathSegment(articleSlug)}`,
+        { signal },
+      );
+      // Visitors download the sanitizer only for articles that need it.
+      const html =
+        article.bodyFormat === "html"
+          ? (await import("../../lib/sanitizeHtml")).sanitizeHtml(article.body)
+          : null;
+      return { organization, article, html };
+    },
   });
 
   return (
     <div className="help-container">
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "12px",
-          flexWrap: "wrap",
-        }}
-      >
+      <div className="row row--between">
         <Link
           to={backPath}
+          className="strong"
           style={{
             display: "inline-flex",
             alignItems: "center",
             gap: "6px",
-            fontWeight: 700,
             fontSize: "var(--text-ui)",
           }}
         >
           <ArrowLeft size={15} aria-hidden="true" />
           Back to Help Center
         </Link>
-        <ThemeToggleButton />
+        <HelpThemeToggle />
       </div>
 
-      {articleQuery.isPending ? (
-        <div className="card" aria-busy="true" aria-label="Loading article">
-          <SkeletonLines lines={7} />
-        </div>
-      ) : articleQuery.isError ? (
-        articleQuery.error instanceof ApiError && articleQuery.error.status === 404 ? (
-          <ErrorState
-            title="Article not found"
-            description="This Help Center article may have been moved or unpublished."
-            action={
-              <Button asChild variant="primary" size="sm">
-                <Link to={backPath}>Back to Help Center</Link>
-              </Button>
-            }
-          />
-        ) : (
-          <ErrorState
-            title="Could not load article"
-            error={articleQuery.error}
-            onRetry={() => {
-              void articleQuery.refetch();
-            }}
-            action={
-              <Button asChild variant="secondary" size="sm">
-                <Link to={backPath}>Back to Help Center</Link>
-              </Button>
-            }
-          />
-        )
+      {isNotFound(query.error) ? (
+        <ErrorState
+          title="Article not found"
+          description="This Help Center article may have been moved or unpublished."
+          action={
+            <Button asChild variant="primary" size="sm">
+              <Link to={backPath}>Back to Help Center</Link>
+            </Button>
+          }
+        />
       ) : (
-        <article className="card" style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
-          <header style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-              <Badge tone="blue">{articleQuery.data.article.category}</Badge>
-              <span style={{ fontSize: "var(--text-meta)", color: "var(--fg-muted)" }}>
-                {articleQuery.data.organization.name} · Updated{" "}
-                {formatDateTime(articleQuery.data.article.updatedAt)}
-              </span>
-            </div>
-            <h1 className="page-title">{articleQuery.data.article.title}</h1>
-          </header>
+        <QueryView
+          query={query}
+          errorTitle="Could not load article"
+          loadingLabel="Loading article"
+          skeletonLines={7}
+        >
+          {({ organization, article, html }) => (
+            <article className="card stack" style={{ gap: "18px" }}>
+              <header className="stack" style={{ gap: "8px" }}>
+                <div className="row">
+                  <Badge tone="blue">{article.category}</Badge>
+                  <span className="meta">
+                    {organization.name} · Updated {formatDateTime(article.updatedAt)}
+                  </span>
+                </div>
+                <h1 className="page-title">{article.title}</h1>
+              </header>
 
-          {(() => {
-            const prepared = prepareBodyForRender(
-              articleQuery.data.article.body,
-              articleQuery.data.article.bodyFormat,
-            );
-            if (prepared.mode === "plain") {
-              return (
+              {html !== null ? (
+                <div className="kb-prose" dangerouslySetInnerHTML={{ __html: html }} />
+              ) : (
                 <div className="kb-prose kb-prose--plain">
-                  {prepared.paragraphs.map((paragraph, index) => (
+                  {splitParagraphs(article.body).map((paragraph, index) => (
                     <p key={index}>{paragraph}</p>
                   ))}
                 </div>
-              );
-            }
-            return <div className="kb-prose" dangerouslySetInnerHTML={{ __html: prepared.html }} />;
-          })()}
-        </article>
+              )}
+            </article>
+          )}
+        </QueryView>
       )}
     </div>
   );
 }
 
-interface HelpCenterIndexViewProps {
-  readonly workspace: string;
-}
-
-function HelpCenterIndexView({ workspace }: HelpCenterIndexViewProps): ReactElement {
+function HelpCenterIndexView({ workspace }: { readonly workspace: string }): ReactElement {
   const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const q = useDebouncedValue(searchInput.trim());
   const [selectedCategory, setSelectedCategory] = useState("");
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput.trim());
-    }, 250);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [searchInput]);
-
   const encodedWorkspace = encodePathSegment(workspace);
 
-  const listQuery = useQuery({
-    queryKey: ["help-center-list", workspace, debouncedQuery, selectedCategory],
-    queryFn: ({ signal }) => {
-      const params = new URLSearchParams();
-      if (debouncedQuery) params.set("q", debouncedQuery);
-      if (selectedCategory) params.set("category", selectedCategory);
-      const qs = params.toString();
-      return api<PublicHelpCenterListResponse>(
-        `/api/help-center/${encodedWorkspace}${qs ? `?${qs}` : ""}`,
-        { signal, skipUnauthEvent: true },
-      );
-    },
+  const list = usePagedList<PublicHelpCenterArticle, PublicHelpCenterListResponse>({
+    queryKey: ["help-center-list", workspace],
+    path: `/api/help-center/${encodedWorkspace}`,
+    params: { q, category: selectedCategory },
   });
 
-  if (listQuery.isError && listQuery.error instanceof ApiError && listQuery.error.status === 404) {
+  if (isNotFound(list.error)) {
     return (
       <div className="help-container">
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <ThemeToggleButton />
+          <HelpThemeToggle />
         </div>
         <ErrorState
           title="Help Center not found"
@@ -207,25 +162,15 @@ function HelpCenterIndexView({ workspace }: HelpCenterIndexViewProps): ReactElem
     );
   }
 
-  const orgName = listQuery.data?.organization.name ?? "Help Center";
-  const categories = listQuery.data?.categories ?? [];
-  const articles = listQuery.data?.items ?? [];
+  const categories = list.firstPage?.categories ?? [];
 
   return (
     <div className="help-container">
       <header className="help-hero">
-        <div
-          style={{
-            display: "flex",
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            gap: "12px",
-            flexWrap: "wrap",
-          }}
-        >
+        <div className="row row--between row--top">
           <div>
             <h1 className="page-title" style={{ color: "var(--rail-fg)" }}>
-              {orgName} Help Center
+              {list.firstPage ? `${list.firstPage.organization.name} Help Center` : "Help Center"}
             </h1>
             <p
               style={{
@@ -237,129 +182,81 @@ function HelpCenterIndexView({ workspace }: HelpCenterIndexViewProps): ReactElem
               Search guides and troubleshooting answers.
             </p>
           </div>
-          <ThemeToggleButton />
+          <HelpThemeToggle />
         </div>
 
-        <div style={{ position: "relative", marginTop: "8px" }}>
+        <div style={{ marginTop: "8px" }}>
           <label className="sr-only" htmlFor="help-center-search">
             Search Help Center articles
           </label>
-          <Search
-            size={15}
-            aria-hidden="true"
-            style={{
-              position: "absolute",
-              left: "12px",
-              top: "50%",
-              transform: "translateY(-50%)",
-              color: "var(--fg-muted)",
-              pointerEvents: "none",
-            }}
-          />
-          <input
+          <SearchInput
             id="help-center-search"
-            type="search"
-            className="input"
-            style={{ paddingLeft: "36px" }}
             placeholder="Search help articles…"
             value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
+            onChange={setSearchInput}
           />
         </div>
       </header>
 
       {categories.length > 0 ? (
-        <nav aria-label="Help categories" style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-          <Button
-            variant={selectedCategory === "" ? "primary" : "ghost"}
-            size="sm"
-            aria-pressed={selectedCategory === ""}
-            onClick={() => setSelectedCategory("")}
-          >
-            All
-          </Button>
-          {categories.map((cat) => (
+        <nav aria-label="Help categories" className="row">
+          {["", ...categories].map((category) => (
             <Button
-              key={cat}
-              variant={selectedCategory === cat ? "primary" : "ghost"}
+              key={category}
+              variant={selectedCategory === category ? "primary" : "ghost"}
               size="sm"
-              aria-pressed={selectedCategory === cat}
-              onClick={() => setSelectedCategory(cat)}
+              aria-pressed={selectedCategory === category}
+              onClick={() => setSelectedCategory(category)}
             >
-              {cat}
+              {category || "All"}
             </Button>
           ))}
         </nav>
       ) : null}
 
-      {listQuery.isPending ? (
-        <div className="card" aria-busy="true" aria-label="Loading Help Center">
-          <SkeletonLines lines={6} />
-        </div>
-      ) : listQuery.isError ? (
-        <ErrorState
-          title="Could not load Help Center"
-          error={listQuery.error}
-          onRetry={() => {
-            void listQuery.refetch();
-          }}
-        />
-      ) : articles.length === 0 ? (
-        <EmptyState
-          icon={<BookOpen size={24} />}
-          title="No published articles"
-          description={
-            debouncedQuery
-              ? `No articles matched "${debouncedQuery}".`
-              : "Check back soon for guides and answers."
-          }
-        />
-      ) : (
-        <ul
-          style={{
-            listStyle: "none",
-            margin: 0,
-            padding: 0,
-            display: "flex",
-            flexDirection: "column",
-            gap: "10px",
-          }}
-        >
-          {articles.map((article) => (
-            <li key={article.id}>
-              <Link
-                to={`/help/${encodedWorkspace}/${encodePathSegment(article.slug)}`}
-                className="card"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "6px",
-                  color: "var(--fg-primary)",
-                  textDecoration: "none",
-                }}
-              >
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}
-                >
-                  <span
-                    style={{
-                      fontSize: "var(--text-row-title)",
-                      fontWeight: 700,
-                      color: "var(--link-fg)",
-                    }}
-                  >
-                    {article.title}
-                  </span>
-                  <Badge tone="neutral">{article.category}</Badge>
-                </div>
-                <span style={{ fontSize: "var(--text-meta)", color: "var(--fg-muted)" }}>
-                  Updated {formatDateTime(article.updatedAt)}
-                </span>
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
+      <QueryView
+        query={list}
+        errorTitle="Could not load Help Center"
+        loadingLabel="Loading Help Center"
+      >
+        {(articles) =>
+          articles.length === 0 ? (
+            <EmptyState
+              icon={<BookOpen size={24} />}
+              title="No published articles"
+              description={
+                q ? `No articles matched "${q}".` : "Check back soon for guides and answers."
+              }
+            />
+          ) : (
+            <>
+              <ul className="plain-list stack" style={{ gap: "10px" }}>
+                {articles.map((article) => (
+                  <li key={article.id}>
+                    <Link
+                      to={`/help/${encodedWorkspace}/${encodePathSegment(article.slug)}`}
+                      className="card stack"
+                      style={{ gap: "6px", color: "var(--fg-primary)", textDecoration: "none" }}
+                    >
+                      <div className="row">
+                        <span
+                          className="strong"
+                          style={{ fontSize: "var(--text-row-title)", color: "var(--link-fg)" }}
+                        >
+                          {article.title}
+                        </span>
+                        <Badge>{article.category}</Badge>
+                      </div>
+                      <span className="meta">Updated {formatDateTime(article.updatedAt)}</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+              <LoadMore list={list} label="Load more articles" />
+            </>
+          )
+        }
+      </QueryView>
     </div>
   );
 }
@@ -384,5 +281,3 @@ export function HelpCenterPage(): ReactElement {
     </main>
   );
 }
-
-export default HelpCenterPage;

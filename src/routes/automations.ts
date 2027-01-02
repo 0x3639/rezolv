@@ -1,40 +1,15 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import { Hono, type Context, type MiddlewareHandler } from "hono";
-import {
-  checkNativeRateLimit,
-  requirePrincipal,
-  requireRole,
-  requireSessionAuth,
-  type AppEnv,
-} from "../middleware";
-import { resolveActorLabel } from "../repos";
+import { Hono, type MiddlewareHandler } from "hono";
+import { requirePrincipal, requireRole, requireSessionAuth, type AppEnv } from "../middleware";
 import {
   createAutomationRule,
   deleteAutomationRule,
   listAutomationRules,
   listAutomationRuns,
   updateAutomationRule,
-  type AutomationActorContext,
 } from "../services/automations";
-import { ValidationError } from "../shared/errors";
-
-async function readJsonBody(c: Context<AppEnv>): Promise<unknown> {
-  try {
-    return await c.req.json();
-  } catch {
-    throw new ValidationError("Request body must be valid JSON.");
-  }
-}
-
-function buildActor(c: Context<AppEnv>): AutomationActorContext {
-  const principal = requirePrincipal(c);
-  return {
-    principal,
-    actorLabel: resolveActorLabel(principal, c.get("session")),
-    requestId: c.get("requestId"),
-  };
-}
+import { buildActor, readJson, writeLimit } from "./helpers";
 
 /**
  * Automations routes sub-app (mount at `/api/automations`, all routes `requireSessionAuth`).
@@ -46,61 +21,34 @@ export function createAutomationsRoutes(
   authGuard: MiddlewareHandler<AppEnv> = requireSessionAuth,
 ): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+  const limited = writeLimit("automations");
 
   routes.use("*", authGuard);
 
   routes.get("/", async (c) => {
-    const principal = requirePrincipal(c);
-    const items = await listAutomationRules(c.env.DB, principal.organizationId);
+    const items = await listAutomationRules(c.env.DB, requirePrincipal(c).organizationId);
     return c.json({ items }, 200);
   });
 
   routes.get("/runs", async (c) => {
-    const principal = requirePrincipal(c);
-    const result = await listAutomationRuns(c.env.DB, principal, {
-      ruleId: c.req.query("ruleId"),
-      ticketId: c.req.query("ticketId"),
-      limit: c.req.query("limit"),
-      cursor: c.req.query("cursor"),
-    });
-    return c.json(result, 200);
+    const { ruleId, ticketId, limit, cursor } = c.req.query();
+    const options = { ruleId, ticketId, limit, cursor };
+    return c.json(await listAutomationRuns(c.env.DB, requirePrincipal(c), options), 200);
   });
 
-  routes.post("/", requireRole("admin"), async (c) => {
-    const actor = buildActor(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `automations:${actor.principal.organizationId}:${actor.principal.userId}`,
-    );
-    const rawBody = await readJsonBody(c);
-    const rule = await createAutomationRule(c.env.DB, actor, rawBody);
+  routes.post("/", requireRole("admin"), limited, async (c) => {
+    const rule = await createAutomationRule(c.env.DB, buildActor(c), await readJson(c));
     return c.json({ rule }, 201);
   });
 
-  routes.patch("/:id", requireRole("admin"), async (c) => {
-    const actor = buildActor(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `automations:${actor.principal.organizationId}:${actor.principal.userId}`,
-    );
-    const rawBody = await readJsonBody(c);
+  routes.patch("/:id", requireRole("admin"), limited, async (c) => {
     const ruleId = c.req.param("id");
-    const rule = await updateAutomationRule(c.env.DB, actor, ruleId, rawBody);
+    const rule = await updateAutomationRule(c.env.DB, buildActor(c), ruleId, await readJson(c));
     return c.json({ rule }, 200);
   });
 
-  routes.delete("/:id", requireRole("admin"), async (c) => {
-    const actor = buildActor(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `automations:${actor.principal.organizationId}:${actor.principal.userId}`,
-    );
-    const ruleId = c.req.param("id");
-    const result = await deleteAutomationRule(c.env.DB, actor, ruleId);
-    return c.json(result, 200);
+  routes.delete("/:id", requireRole("admin"), limited, async (c) => {
+    return c.json(await deleteAutomationRule(c.env.DB, buildActor(c), c.req.param("id")), 200);
   });
 
   return routes;

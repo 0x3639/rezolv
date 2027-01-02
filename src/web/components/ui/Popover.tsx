@@ -7,17 +7,13 @@ import { cn } from "../../lib/cn";
 
 export const Popover = PopoverPrimitive.Root;
 export const PopoverTrigger = PopoverPrimitive.Trigger;
-export const PopoverAnchor = PopoverPrimitive.Anchor;
-export const PopoverClose = PopoverPrimitive.Close;
-
-export type PopoverContentProps = ComponentPropsWithRef<typeof PopoverPrimitive.Content>;
 
 export function PopoverContent({
   className,
   align = "end",
   sideOffset = 6,
   ...props
-}: PopoverContentProps): ReactElement {
+}: ComponentPropsWithRef<typeof PopoverPrimitive.Content>): ReactElement {
   return (
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content

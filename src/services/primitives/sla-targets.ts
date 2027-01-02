@@ -3,6 +3,8 @@
 import * as z from "zod";
 import {
   addBusinessMinutesZoned,
+  applySnooze,
+  applyWake,
   evaluateSla,
   MAX_BUSINESS_HOLIDAYS,
   transitionTicket,
@@ -10,6 +12,7 @@ import {
   type BusinessHoursSchedule,
   type TicketSlaState,
 } from "../../core";
+import { camelRow, type DbRow } from "../../db/rows";
 import { sanitizeLogPayload } from "../../security";
 import {
   TICKET_PRIORITIES,
@@ -18,6 +21,7 @@ import {
   type TicketPriority,
   type TicketStatus,
 } from "../../shared/types";
+import { columnName, query, queryAll, type Query, type SqlCondition, type SqlValue } from "./batch";
 
 export const BUSINESS_HOURS_SETTING_KEY = "business_hours";
 export const DEFAULT_SLA_DUE_SOON_MS = 30 * 60_000; // 30 minutes
@@ -120,6 +124,83 @@ export function computeStatusTimestamps(
   }
 }
 
+export interface SnoozeState {
+  readonly snoozedUntil: number | null;
+  readonly snoozeStartedAt: number | null;
+  readonly snoozedTotalMs: number;
+}
+
+/** Banks the time a ticket has been asleep, so that its SLA deadlines move by as much. */
+function bankSnooze(current: SnoozeState, nowMs: number) {
+  return applyWake(
+    { snoozeStartedAt: current.snoozeStartedAt, snoozedTotalMin: current.snoozedTotalMs },
+    nowMs,
+  );
+}
+
+/** The SLA targets a ticket was given. */
+export interface SlaDeadlines {
+  readonly firstResponseDueAt: number | null;
+  readonly resolutionDueAt: number | null;
+  readonly nextSlaDueAt: number | null;
+  readonly slaState: SlaState;
+}
+
+/**
+ * Ticket fields that put a ticket to sleep; re-snoozing banks the pause so far. The policies may
+ * have changed since the targets were set, and a snooze only pauses those the ticket has.
+ */
+export function planSnooze(
+  current: SnoozeState & SlaDeadlines,
+  untilMs: number,
+  nowMs: number,
+): SnoozeState & SlaDeadlines {
+  const clock = applySnooze(bankSnooze(current, nowMs), nowMs);
+  const bankedMs = clock.snoozedTotalMin - current.snoozedTotalMs;
+  const postpone = (dueAt: number | null) => (dueAt === null ? null : dueAt + bankedMs);
+  return {
+    snoozedUntil: untilMs,
+    snoozeStartedAt: clock.snoozeStartedAt,
+    snoozedTotalMs: clock.snoozedTotalMin,
+    firstResponseDueAt: postpone(current.firstResponseDueAt),
+    resolutionDueAt: postpone(current.resolutionDueAt),
+    nextSlaDueAt: postpone(current.nextSlaDueAt),
+    slaState: current.slaState === "none" ? "none" : "ok",
+  };
+}
+
+/** Ticket fields that end a snooze. */
+export function planWake(
+  current: SnoozeState,
+  nowMs: number,
+): SnoozeState & { readonly snoozeReason: null } {
+  return {
+    snoozedUntil: null,
+    snoozeStartedAt: null,
+    snoozeReason: null,
+    snoozedTotalMs: bankSnooze(current, nowMs).snoozedTotalMin,
+  };
+}
+
+/**
+ * Ticket fields changed by moving a ticket to `nextStatus`: the canonical timestamps plus, because a
+ * resolved or closed ticket cannot stay snoozed, the end of its snooze.
+ */
+export function planStatusChange(
+  current: TicketStatusTimestampInput & SnoozeState,
+  nextStatus: TicketStatus,
+  nowMs: number,
+): { readonly status: TicketStatus } & Partial<
+  TicketStatusTimestamps & ReturnType<typeof planWake>
+> {
+  const isTerminal = nextStatus === "resolved" || nextStatus === "closed";
+  return {
+    status: nextStatus,
+    ...(nextStatus !== current.status ? computeStatusTimestamps(current, nextStatus, nowMs) : {}),
+    ...(isTerminal && current.snoozedUntil !== null ? planWake(current, nowMs) : {}),
+  };
+}
+
 export interface TicketSlaInput {
   readonly status: TicketStatus;
   readonly createdAt: number;
@@ -130,18 +211,10 @@ export interface TicketSlaInput {
   readonly slaBreachNotifiedAt: number | null;
 }
 
-export interface ComputedSlaTargets {
+export interface ComputedSlaTargets extends SlaDeadlines {
   readonly slaPolicyId: string | null;
-  readonly firstResponseDueAt: number | null;
-  readonly resolutionDueAt: number | null;
-  readonly nextSlaDueAt: number | null;
   readonly nextSlaKind: SlaKind | null;
-  readonly slaState: SlaState;
   readonly slaBreachNotifiedAt: null;
-}
-
-export interface ComputeSlaTargetsOptions {
-  readonly dueSoonWindowMs?: number;
 }
 
 function toUnixSec(ms: number | null): number | null {
@@ -151,67 +224,31 @@ function toUnixSec(ms: number | null): number | null {
   return Math.max(0, Math.floor(ms / 1_000));
 }
 
-function addSlaMinutes(
+/**
+ * Deadline `minutes` of working time after `startMs`, or `null` when the policy sets no such target.
+ * A schedule too sparse to fit the minutes within the calculator's horizon also yields `null`: a
+ * ticket without a deadline is better than mail or an API call failing on workspace settings.
+ */
+function computeDueAt(
+  organizationId: string,
   businessHours: BusinessHoursSchedule | null,
   startMs: number,
-  minutes: number,
-): number {
-  if (businessHours !== null) {
-    const cleanSchedule: BusinessHoursSchedule = {
-      timeZone: businessHours.timeZone,
-      days: businessHours.days,
-      ...(businessHours.holidays !== undefined ? { holidays: businessHours.holidays } : {}),
-    };
-    return addBusinessMinutesZoned(cleanSchedule, startMs, minutes);
-  }
-  return startMs + minutes * MS_PER_MINUTE;
-}
-
-/**
- * Loads the organization's enabled IANA business-hours schedule from `organization_settings`.
- * Returns `null` when absent, disabled (`enabled: false`), or having zero open working minutes
- * (meaning 24/7 calendar-time SLA deadlines apply).
- */
-export async function loadOrgBusinessHours(
-  d1: D1Database,
-  organizationId: string,
-): Promise<BusinessHoursSchedule | null> {
-  const row = await d1
-    .prepare(
-      "SELECT value FROM organization_settings WHERE organization_id = ? AND key = ? LIMIT 1",
-    )
-    .bind(organizationId, BUSINESS_HOURS_SETTING_KEY)
-    .first<{ value: string }>();
-
-  if (!row) {
+  minutes: number | null,
+): number | null {
+  if (minutes === null || minutes <= 0) {
     return null;
   }
-
+  if (businessHours === null) {
+    return startMs + minutes * MS_PER_MINUTE;
+  }
   try {
-    const raw: unknown = JSON.parse(row.value);
-    const parsed = orgBusinessHoursSettingSchema.safeParse(raw);
-    if (!parsed.success) {
-      return null;
-    }
-    if (parsed.data.enabled === false) {
-      return null;
-    }
-    const hasOpenDay = parsed.data.days.some(
-      (d) => d.enabled && d.startMinute !== d.endMinute && d.startMinute < 1_440,
-    );
-    if (!hasOpenDay) {
-      return null;
-    }
-    return {
-      timeZone: parsed.data.timeZone,
-      days: parsed.data.days,
-      ...(parsed.data.holidays !== undefined ? { holidays: parsed.data.holidays } : {}),
-    };
+    return addBusinessMinutesZoned(businessHours, startMs, minutes);
   } catch (err: unknown) {
     console.error(
       sanitizeLogPayload({
-        event: "business_hours_parse_failed",
+        event: "sla_deadline_uncomputable",
         organizationId,
+        minutes,
         error: err,
       }),
     );
@@ -219,61 +256,96 @@ export async function loadOrgBusinessHours(
   }
 }
 
-interface SlaPolicyDbRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly name: string;
-  readonly priority: string | null;
-  readonly first_response_minutes: number | null;
-  readonly resolution_minutes: number | null;
-  readonly enabled: number;
+/**
+ * Parses the stored `business_hours` setting into an IANA schedule. Returns `null` when absent,
+ * disabled (`enabled: false`), or having zero open working minutes (meaning 24/7 calendar-time SLA
+ * deadlines apply).
+ */
+function parseOrgBusinessHours(
+  organizationId: string,
+  value: string | undefined,
+): BusinessHoursSchedule | null {
+  if (value === undefined) {
+    return null;
+  }
+  try {
+    const parsed = orgBusinessHoursSettingSchema.safeParse(JSON.parse(value));
+    if (!parsed.success || parsed.data.enabled === false) {
+      return null;
+    }
+    const { timeZone, days, holidays } = parsed.data;
+    const hasOpenDay = days.some(
+      (d) => d.enabled && d.startMinute !== d.endMinute && d.startMinute < 1_440,
+    );
+    return hasOpenDay ? { timeZone, days, ...(holidays !== undefined ? { holidays } : {}) } : null;
+  } catch (err: unknown) {
+    console.error(
+      sanitizeLogPayload({ event: "business_hours_parse_failed", organizationId, error: err }),
+    );
+    return null;
+  }
 }
 
-/**
- * Resolves the highest-precedence enabled SLA policy for `(organizationId, priority)`:
- * exact priority match first, falling back to the default policy (`priority IS NULL`).
- */
-export async function resolveMatchingSlaPolicy(
+function businessHoursQuery(d1: D1Database, organizationId: string): Query<{ value: string }> {
+  return query(
+    d1,
+    "SELECT value FROM organization_settings WHERE organization_id = ? AND key = ? LIMIT 1",
+    organizationId,
+    BUSINESS_HOURS_SETTING_KEY,
+  );
+}
+
+/** Loads the organization's business-hours schedule (see `parseOrgBusinessHours`). */
+export async function loadOrgBusinessHours(
   d1: D1Database,
   organizationId: string,
-  priority: TicketPriority,
-): Promise<SlaPolicyRecord | null> {
-  const res = await d1
-    .prepare(
-      `SELECT id, organization_id, name, priority, first_response_minutes, resolution_minutes, enabled
-       FROM sla_policies
-       WHERE organization_id = ?
-         AND enabled = 1
-         AND (priority = ? OR priority IS NULL)
-       LIMIT 2`,
-    )
-    .bind(organizationId, priority)
-    .all<SlaPolicyDbRow>();
+): Promise<BusinessHoursSchedule | null> {
+  const row = await businessHoursQuery(d1, organizationId).first<{ value: string }>();
+  return parseOrgBusinessHours(organizationId, row?.value);
+}
 
-  const rows = res.results;
-  if (rows.length === 0) {
-    return null;
-  }
+type SlaPolicyRow = Omit<DbRow<SlaPolicyRecord>, "priority"> & { readonly priority: string | null };
 
-  const exact = rows.find((r) => r.priority === priority);
-  const chosen = exact ?? rows.find((r) => r.priority === null) ?? null;
-  if (!chosen) {
-    return null;
-  }
+/** Enabled policies of an organization: at most one per priority plus one default (unique indexes). */
+export function slaPoliciesQuery(d1: D1Database, organizationId: string): Query<SlaPolicyRow> {
+  return query(
+    d1,
+    `SELECT id, organization_id, name, priority, first_response_minutes, resolution_minutes, enabled
+     FROM sla_policies
+     WHERE organization_id = ? AND enabled = 1
+     LIMIT 10`,
+    organizationId,
+  );
+}
 
-  const normalizedPriority: TicketPriority | null =
-    chosen.priority !== null && VALID_PRIORITY_SET.has(chosen.priority)
-      ? (chosen.priority as TicketPriority)
-      : null;
+/** Everything needed to compute SLA targets for any ticket of one organization. */
+export interface SlaContext {
+  readonly businessHours: BusinessHoursSchedule | null;
+  readonly policies: readonly SlaPolicyRecord[];
+}
 
+export function parseSlaContext(
+  organizationId: string,
+  businessHoursValue: string | undefined,
+  policyRows: readonly SlaPolicyRow[],
+): SlaContext {
   return {
-    id: chosen.id,
-    organizationId: chosen.organization_id,
-    name: chosen.name,
-    priority: normalizedPriority,
-    firstResponseMinutes: chosen.first_response_minutes,
-    resolutionMinutes: chosen.resolution_minutes,
-    enabled: chosen.enabled === 1,
+    businessHours: parseOrgBusinessHours(organizationId, businessHoursValue),
+    policies: policyRows.map((row) => ({
+      ...camelRow(row),
+      priority: VALID_PRIORITY_SET.has(row.priority ?? "")
+        ? (row.priority as TicketPriority)
+        : null,
+      enabled: row.enabled === 1,
+    })),
+  };
+}
+
+/** Queries behind an `SlaContext`, for callers that fold them into a larger read batch. */
+export function slaContextQueries(d1: D1Database, organizationId: string) {
+  return {
+    hours: businessHoursQuery(d1, organizationId),
+    policies: slaPoliciesQuery(d1, organizationId),
   };
 }
 
@@ -290,20 +362,16 @@ export function computeTicketSlaTargets(
   businessHours: BusinessHoursSchedule | null,
   ticket: TicketSlaInput,
   nowMs: number,
-  options: ComputeSlaTargetsOptions = {},
 ): ComputedSlaTargets {
-  const hasFrt =
-    policy !== null &&
-    policy.enabled &&
-    policy.firstResponseMinutes !== null &&
-    policy.firstResponseMinutes > 0;
-  const hasRes =
-    policy !== null &&
-    policy.enabled &&
-    policy.resolutionMinutes !== null &&
-    policy.resolutionMinutes > 0;
+  const baseStartMs = ticket.createdAt + Math.max(0, ticket.snoozedTotalMs);
+  const dueAt = (minutes: number | null) =>
+    policy?.enabled
+      ? computeDueAt(policy.organizationId, businessHours, baseStartMs, minutes)
+      : null;
+  const firstResponseDueAt = dueAt(policy?.firstResponseMinutes ?? null);
+  const resolutionDueAt = dueAt(policy?.resolutionMinutes ?? null);
 
-  if (!policy || (!hasFrt && !hasRes)) {
+  if (!policy || (firstResponseDueAt === null && resolutionDueAt === null)) {
     return {
       slaPolicyId: null,
       firstResponseDueAt: null,
@@ -314,14 +382,6 @@ export function computeTicketSlaTargets(
       slaBreachNotifiedAt: null,
     };
   }
-
-  const baseStartMs = ticket.createdAt + Math.max(0, ticket.snoozedTotalMs);
-  const firstResponseDueAt = hasFrt
-    ? addSlaMinutes(businessHours, baseStartMs, policy.firstResponseMinutes as number)
-    : null;
-  const resolutionDueAt = hasRes
-    ? addSlaMinutes(businessHours, baseStartMs, policy.resolutionMinutes as number)
-    : null;
 
   const isTerminal = ticket.status === "resolved" || ticket.status === "closed";
   let nextSlaDueAt: number | null = null;
@@ -356,14 +416,13 @@ export function computeTicketSlaTargets(
   });
   const evalResult = evaluateSla(refreshedState, toUnixSec(nowMs) ?? 0);
 
-  const dueSoonWindowMs = options.dueSoonWindowMs ?? DEFAULT_SLA_DUE_SOON_MS;
   let slaState: SlaState;
 
   if (isTerminal || isActivelySnoozed || nextSlaDueAt === null) {
     slaState = "ok";
   } else if (evalResult !== "ok" || nextSlaDueAt < nowMs) {
     slaState = "breached";
-  } else if (nextSlaDueAt - nowMs <= dueSoonWindowMs) {
+  } else if (nextSlaDueAt - nowMs <= DEFAULT_SLA_DUE_SOON_MS) {
     slaState = "due_soon";
   } else {
     slaState = "ok";
@@ -380,54 +439,87 @@ export function computeTicketSlaTargets(
   };
 }
 
+/**
+ * SLA targets of a ticket under its exact priority policy, falling back to the default policy.
+ * `slaBreachNotifiedAt` mirrors `breachNoticeSql` when the ticket's current target is known.
+ */
+export function computeContextSlaTargets(
+  context: SlaContext,
+  ticket: TicketSlaInput & {
+    readonly priority: TicketPriority;
+    readonly nextSlaKind?: SlaKind | null;
+  },
+  nowMs: number,
+): Omit<ComputedSlaTargets, "slaBreachNotifiedAt"> & {
+  readonly slaBreachNotifiedAt: number | null;
+} {
+  const policy =
+    context.policies.find((p) => p.priority === ticket.priority) ??
+    context.policies.find((p) => p.priority === null) ??
+    null;
+  const targets = computeTicketSlaTargets(policy, context.businessHours, ticket, nowMs);
+  const isKnownBreach =
+    targets.slaState === "breached" && targets.nextSlaKind === ticket.nextSlaKind;
+  return isKnownBreach ? { ...targets, slaBreachNotifiedAt: ticket.slaBreachNotifiedAt } : targets;
+}
+
+/**
+ * SQL for the new `sla_breach_notified_at` when a ticket's targets are rewritten. One breach must
+ * alert once, so the notice stays while the same kind of target is missed, even if a pause moved its
+ * deadline; any other outcome clears it. This lives in SQL because cron stamps the notice without bumping the ticket
+ * version. The arguments are SQL expressions for the new target.
+ */
+export function breachNoticeSql(slaState: string, nextSlaKind: string) {
+  return `CASE WHEN ${slaState} = 'breached'
+      AND tickets.next_sla_kind IS ${nextSlaKind}
+    THEN tickets.sla_breach_notified_at END`;
+}
+
+/** `SET` list for the given ticket fields; `slaBreachNotifiedAt` follows `breachNoticeSql`. */
+export function buildTicketSetClause(fields: object): SqlCondition {
+  const values = fields as Readonly<Record<string, SqlValue>>;
+  const assignments: string[] = [];
+  const params: SqlValue[] = [];
+  for (const [field, value] of Object.entries(values)) {
+    if (field === "slaBreachNotifiedAt") {
+      assignments.push(`sla_breach_notified_at = ${breachNoticeSql("?", "?")}`);
+      params.push(values.slaState ?? null, values.nextSlaKind ?? null);
+    } else {
+      assignments.push(`${columnName(field)} = ?`);
+      params.push(value);
+    }
+  }
+  return { sql: assignments.join(", "), params };
+}
+
 export interface RefreshTicketTargetsInput extends TicketSlaInput {
   readonly id: string;
   readonly priority: TicketPriority;
 }
 
 /**
- * Loads org business hours + matching SLA policy, computes fresh targets via `computeTicketSlaTargets`,
- * and persists them onto `tickets` (resetting `sla_breach_notified_at = NULL`).
+ * Loads org business hours + SLA policies, computes fresh targets via `computeTicketSlaTargets`, and
+ * persists them onto `tickets`.
  */
 export async function refreshTicketTargets(
   d1: D1Database,
   organizationId: string,
   ticket: RefreshTicketTargetsInput,
   nowMs: number = Date.now(),
-  options?: ComputeSlaTargetsOptions,
 ): Promise<ComputedSlaTargets> {
-  const [businessHours, policy] = await Promise.all([
-    loadOrgBusinessHours(d1, organizationId),
-    resolveMatchingSlaPolicy(d1, organizationId, ticket.priority),
-  ]);
-
-  const targets = computeTicketSlaTargets(policy, businessHours, ticket, nowMs, options);
-
-  await d1
-    .prepare(
-      `UPDATE tickets
-       SET sla_policy_id = ?,
-           first_response_due_at = ?,
-           resolution_due_at = ?,
-           next_sla_due_at = ?,
-           next_sla_kind = ?,
-           sla_state = ?,
-           sla_breach_notified_at = NULL,
-           updated_at = ?
-       WHERE organization_id = ? AND id = ?`,
-    )
-    .bind(
-      targets.slaPolicyId,
-      targets.firstResponseDueAt,
-      targets.resolutionDueAt,
-      targets.nextSlaDueAt,
-      targets.nextSlaKind,
-      targets.slaState,
-      nowMs,
-      organizationId,
-      ticket.id,
-    )
-    .run();
-
+  const { hours, policies } = await queryAll(d1, slaContextQueries(d1, organizationId));
+  const context = parseSlaContext(organizationId, hours[0]?.value, policies);
+  const targets = {
+    ...computeContextSlaTargets(context, ticket, nowMs),
+    slaBreachNotifiedAt: null,
+  };
+  const set = buildTicketSetClause({ ...targets, updatedAt: nowMs });
+  await query(
+    d1,
+    `UPDATE tickets SET ${set.sql} WHERE organization_id = ? AND id = ?`,
+    ...set.params,
+    organizationId,
+    ticket.id,
+  ).run();
   return targets;
 }

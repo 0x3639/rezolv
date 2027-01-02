@@ -3,11 +3,12 @@
 
 import type { ComponentPropsWithRef, ReactElement } from "react";
 import { cn } from "../../lib/cn";
+import { STATUS_LABELS } from "../../lib/labels";
 import type { TicketStatus } from "../../types/api";
 
 export type BadgeTone = "neutral" | "green" | "amber" | "red" | "blue" | "violet";
 
-export interface BadgeProps extends ComponentPropsWithRef<"span"> {
+interface BadgeProps extends ComponentPropsWithRef<"span"> {
   readonly tone?: BadgeTone;
 }
 
@@ -15,23 +16,39 @@ export function Badge({ tone = "neutral", className, ...props }: BadgeProps): Re
   return <span className={cn("badge", `badge--${tone}`, className)} {...props} />;
 }
 
-const STATUS_LABELS: Readonly<Record<TicketStatus, string>> = {
-  open: "Open",
-  pending: "Pending",
-  waiting_customer: "Waiting on customer",
-  resolved: "Resolved",
-  closed: "Closed",
-};
-
-export interface StatusDotProps {
-  readonly status: TicketStatus;
-  readonly compact?: boolean;
-  readonly className?: string;
+/** Row of badges for a list of plain values such as scopes, events or key ids. */
+export function BadgeList({
+  values,
+  tone = "neutral",
+  gap = "6px",
+}: {
+  readonly values: readonly string[];
+  readonly tone?: BadgeTone | ((value: string) => BadgeTone);
+  readonly gap?: string;
+}): ReactElement {
+  return (
+    <div className="row" style={{ gap }}>
+      {values.map((value) => (
+        <Badge
+          key={value}
+          tone={typeof tone === "function" ? tone(value) : tone}
+          className="font-mono"
+        >
+          {value}
+        </Badge>
+      ))}
+    </div>
+  );
 }
 
-export function StatusDot({ status, compact = false, className }: StatusDotProps): ReactElement {
+interface StatusDotProps {
+  readonly status: TicketStatus;
+  readonly compact?: boolean;
+}
+
+export function StatusDot({ status, compact = false }: StatusDotProps): ReactElement {
   return (
-    <span className={cn("status-dot-wrap", className)}>
+    <span className="status-dot-wrap">
       <span
         className={cn("status-dot", `status-dot--${status}`, compact && "status-dot--sm")}
         aria-hidden="true"

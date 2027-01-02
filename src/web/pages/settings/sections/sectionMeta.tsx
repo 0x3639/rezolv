@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import type { ReactElement, ReactNode } from "react";
-import type { Role } from "../../../types/api";
+import { Fragment, type ReactElement, type ReactNode } from "react";
+import { QueryView, RefreshButton, type RefreshableQuery } from "../../../components/ui/QueryView";
 
 export const SETTINGS_SECTIONS = [
   { id: "readiness", label: "Readiness" },
@@ -24,52 +24,14 @@ export const SETTINGS_SECTIONS = [
 
 export type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]["id"];
 
-const SECTION_ID_SET = new Set<string>(SETTINGS_SECTIONS.map((s) => s.id));
+const SECTION_TITLES = new Map<string, string>(SETTINGS_SECTIONS.map((s) => [s.id, s.label]));
 
 export function isSettingsSectionId(value: string | undefined): value is SettingsSectionId {
-  return value !== undefined && SECTION_ID_SET.has(value);
+  return value !== undefined && SECTION_TITLES.has(value);
 }
 
-export function isAdminRole(role: Role | undefined): boolean {
-  return role === "owner" || role === "admin";
-}
-
-export function getErrorMessage(
-  error: unknown,
-  fallback = "An unexpected error occurred.",
-): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    return error.message;
-  }
-  if (typeof error === "string" && error.trim().length > 0) {
-    return error;
-  }
-  return fallback;
-}
-
-export async function copyText(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
-/**
- * Safely wraps a string in POSIX single quotes so interpolated API keys or URLs
- * cannot trigger shell expansion when copied into a terminal.
- */
-export function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-export interface SettingsSectionShellProps {
+interface SettingsSectionShellProps {
   readonly id: SettingsSectionId;
-  readonly title: string;
   readonly description: string;
   readonly introExtra?: ReactNode;
   readonly children: ReactNode;
@@ -77,7 +39,6 @@ export interface SettingsSectionShellProps {
 
 export function SettingsSectionShell({
   id,
-  title,
   description,
   introExtra,
   children,
@@ -91,12 +52,81 @@ export function SettingsSectionShell({
     >
       <div className="settings-section-intro">
         <h2 id={headingId} className="settings-section-title">
-          {title}
+          {SECTION_TITLES.get(id)}
         </h2>
         <p className="settings-section-desc">{description}</p>
         {introExtra}
       </div>
       <div className="settings-section-body">{children}</div>
     </section>
+  );
+}
+
+interface SettingsQuerySectionProps<T> extends Omit<
+  SettingsSectionShellProps,
+  "children" | "introExtra"
+> {
+  readonly query: RefreshableQuery<T>;
+  readonly errorTitle: string;
+  readonly skeletonLines?: number;
+  /** Shows a manual refresh button with this label once the data has loaded. */
+  readonly refreshLabel?: string;
+  /** Extra controls next to the refresh button. */
+  readonly actions?: ReactNode;
+  readonly children: (data: T) => ReactNode;
+}
+
+/** Section backed by a query: heading, loading skeleton and retryable error (Spec 03 §2.4). */
+export function SettingsQuerySection<T>({
+  query,
+  errorTitle,
+  skeletonLines = 5,
+  refreshLabel,
+  actions,
+  children,
+  ...shell
+}: SettingsQuerySectionProps<T>): ReactElement {
+  return (
+    <SettingsSectionShell
+      {...shell}
+      introExtra={
+        query.data !== undefined && refreshLabel ? (
+          <div className="row" style={{ marginTop: "8px" }}>
+            <RefreshButton query={query} label={refreshLabel} />
+            {actions}
+          </div>
+        ) : null
+      }
+    >
+      <QueryView query={query} errorTitle={errorTitle} skeletonLines={skeletonLines}>
+        {children}
+      </QueryView>
+    </SettingsSectionShell>
+  );
+}
+
+/** Two-column term/value grid for provider and key facts. */
+export function FactList({
+  items,
+}: {
+  readonly items: readonly (readonly [term: string, value: ReactNode])[];
+}): ReactElement {
+  return (
+    <dl
+      style={{
+        display: "grid",
+        gridTemplateColumns: "minmax(160px, auto) minmax(0, 1fr)",
+        gap: "8px 16px",
+        margin: 0,
+        fontSize: "var(--text-ui)",
+      }}
+    >
+      {items.map(([term, value]) => (
+        <Fragment key={term}>
+          <dt className="body-copy strong">{term}</dt>
+          <dd style={{ margin: 0 }}>{value}</dd>
+        </Fragment>
+      ))}
+    </dl>
   );
 }

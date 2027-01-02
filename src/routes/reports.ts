@@ -20,16 +20,13 @@ export function createReportsRoutes(authGuard: MiddlewareHandler<AppEnv>): Hono<
   routes.use("*", authGuard, requireRole("admin"), requireScope("reports:read"));
 
   routes.get("/summary", async (c) => {
-    const principal = requirePrincipal(c);
     const days = parseReportWindowDays(c.req.query("days"));
-    const summary = await getReportSummary(c.env.DB, principal, days);
-    return c.json(summary, 200);
+    return c.json(await getReportSummary(c.env.DB, requirePrincipal(c), days), 200);
   });
 
   routes.get("/export", async (c) => {
-    const principal = requirePrincipal(c);
     const days = parseReportWindowDays(c.req.query("days"));
-    const stream = createReportCsvStream(c.env.DB, c.get("keyring"), principal, days);
+    const stream = createReportCsvStream(c.env.DB, c.get("keyring"), requirePrincipal(c), days);
 
     return new Response(stream, {
       status: 200,

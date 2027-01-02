@@ -170,7 +170,7 @@ npm run smoke -- https://rezolv.help
    ```
 2. All new writes immediately encrypt under `k2`, while reads, blind-index uniqueness checks, and `blind_tokens` search seamlessly support both `k2` and `k1`.
 3. The 5-minute maintenance cron (`rotateEncryptedFields`) re-encrypts up to **20 rows per tick** (including blind indexes, search tokens, and R2 SSE-C objects). Monitor progress in **Settings -> Security & Encryption**.
-4. Once remaining rows on `k1` reach `0`, remove `k1` from `ENCRYPTION_KEYS` and update the secret.
+4. Once remaining rows on `k1` reach `0`, wait **30 more days** before you remove `k1` from `ENCRYPTION_KEYS` and update the secret. Raw inbound mail that failed to process stays in R2 under the key it was received with for up to 30 days, and could no longer be retried without `k1`. You can skip the wait if **Settings -> Mail Recovery** lists no failed inbound mail.
 
 ---
 
