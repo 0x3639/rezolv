@@ -267,6 +267,7 @@ export async function handleInboundEmail(
 
   const now = () => opts.nowMs ?? Date.now();
   const receivedAt = now();
+  const leaseUntil = receivedAt + INBOUND_STAGING_LEASE_MS;
   const organizationId = inbox.organization_id;
   const eventId = generateId(ID_PREFIXES.inboundMailEvent);
   const stagingObjectKey = `_mail-staging/${eventId}.eml`;
@@ -287,7 +288,7 @@ export async function handleInboundEmail(
       stagingObjectKey,
       message.from?.trim() ?? "",
       recipient.raw,
-      receivedAt + INBOUND_STAGING_LEASE_MS,
+      leaseUntil,
       receivedAt,
       receivedAt,
     )
@@ -338,9 +339,9 @@ export async function handleInboundEmail(
     .prepare(
       `UPDATE inbound_mail_events
        SET status = 'staged', lease_until = 0, updated_at = ?1
-       WHERE id = ?2 AND status = 'processing' AND lease_until > ?1`,
+       WHERE id = ?2 AND status = 'processing' AND lease_until = ?3 AND lease_until > ?1`,
     )
-    .bind(now(), eventId)
+    .bind(now(), eventId, leaseUntil)
     .run();
   if (meta.changes === 0) {
     await env.ATTACHMENTS.delete(stagingObjectKey);
