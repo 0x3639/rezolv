@@ -120,18 +120,18 @@ export async function indexSearchContent(
     return "";
   }
 
-  // Words in order of their first occurrence, each with its mark.
+  // Words in order of their first occurrence, each with its mark. A full document takes no more
+  // words, but still learns from older texts which of its words customers may see.
   const marks = new Map<string, string>();
   for (const text of typeof texts === "string" ? [texts] : texts) {
     const isNote = typeof text !== "string";
     for (const word of extractSearchWords(isNote ? text.internalNote : text)) {
-      marks.set(word, isNote ? (marks.get(word) ?? "") : PUBLIC_WORD_MARK);
-    }
-    if (marks.size >= MAX_SEARCH_DOCUMENT_WORDS) {
-      break;
+      if (marks.has(word) ? !isNote : marks.size < MAX_SEARCH_DOCUMENT_WORDS) {
+        marks.set(word, isNote ? "" : PUBLIC_WORD_MARK);
+      }
     }
   }
-  const words = [...marks].slice(0, MAX_SEARCH_DOCUMENT_WORDS).map(([word, mark]) => mark + word);
+  const words = Array.from(marks, ([word, mark]) => mark + word);
   if (resolvedMode === "plaintext_fts") {
     return words.join(" ");
   }

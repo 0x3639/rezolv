@@ -875,16 +875,26 @@ describe("Phase 2a — Base32 Search Tokens & Real Workerd D1 FTS5 Integration",
       );
       expect(plainContent).toBe("not or near invoice error".replace(/\b(?=\w)/g, "\uE000"));
 
-      // A word keeps its place, and so survives the word cap, when a customer repeats it after a note.
+      // A word of a note keeps its place, and so survives the word cap, when a customer uses it too,
+      // even in a message past the cap.
       const words = (n: number, name: string) =>
         Array.from({ length: n }, (_, i) => `${name}x${i}`).join(" ");
       const capped = await indexSearchContent(rotatedKeyring, "plaintext_fts", "org_p", [
         { internalNote: `gyroscope ${words(9, "note")}` },
         ...Array.from({ length: 7 }, (_, i) => words(250, `text${i}`)),
         `${words(249, "last")} gyroscope`,
+        "notex3 beyond",
       ]);
       expect(capped.split(" ")).toHaveLength(2_000);
-      expect(capped.split(" ")[0]).toBe("\uE000gyroscope");
+      expect(capped.split(" ").slice(0, 6)).toEqual([
+        "\uE000gyroscope",
+        "notex0",
+        "notex1",
+        "notex2",
+        "\uE000notex3",
+        "notex4",
+      ]);
+      expect(capped).not.toContain("beyond");
       await env.DB.prepare(
         "INSERT INTO ticket_search_fts (rowid, organization_id, ticket_id, content) VALUES (?, ?, ?, ?)",
       )

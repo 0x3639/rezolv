@@ -66,6 +66,8 @@ const INBOUND_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MiB per file
 const INBOUND_ATTACHMENT_CHUNK_SIZE = 5;
 const INBOUND_MAX_ATTEMPTS = 6;
 const INBOUND_LEASE_MS = 60_000;
+/** Arriving mail is stored within this time or refused, so that a customer erasure can wait for it. */
+const INBOUND_STAGING_LEASE_MS = 15 * 60_000;
 const INBOUND_MIME_MAX_HEADERS_SIZE = 256 * 1024;
 const INBOUND_MIME_MAX_NESTING_DEPTH = 20;
 /** Tries to store a mail whose ticket, customer or ticket number changed since it was read. */
@@ -228,7 +230,8 @@ class LeaseLostError extends Error {}
  *    with `deriveR2SsecKey(keyring, keyring.activeKeyId, inbox.organization_id)` (M8).
  * 4. On R2 staging failure, persists `status = 'failed', terminal_reason = 'staging_failed'` BEFORE rethrowing
  *    so cron dispatch never enters a 6-attempt retry storm against a missing object.
- * 5. Marks `status = 'staged'` and enqueues `{ eventId }` onto `INBOUND_MAIL_QUEUE`.
+ * 5. Marks `status = 'staged'` and enqueues `{ eventId }` onto `INBOUND_MAIL_QUEUE`, or refuses the mail
+ *    if storing it took longer than `INBOUND_STAGING_LEASE_MS`.
  */
 export async function handleInboundEmail(
   message: ForwardableEmailMessage,
@@ -284,7 +287,7 @@ export async function handleInboundEmail(
       stagingObjectKey,
       message.from?.trim() ?? "",
       recipient.raw,
-      receivedAt + INBOUND_LEASE_MS,
+      receivedAt + INBOUND_STAGING_LEASE_MS,
       receivedAt,
       receivedAt,
     )
@@ -329,18 +332,20 @@ export async function handleInboundEmail(
     throw error;
   }
 
-  // Staging may outlast its lease. By then a consumer may have looked for the object, missed it and
-  // closed the event as `staging_failed`. The object exists now, so the event starts over, unless a
-  // consumer already stored the mail.
-  await d1
+  // Once the lease has run out, a consumer may have given the mail up for lost, or an erasure may
+  // have finished without it. Then it must not come back, and its sender has to send it again.
+  const { meta } = await d1
     .prepare(
       `UPDATE inbound_mail_events
-       SET status = 'staged', terminal_reason = NULL, last_error = NULL, attempts = 0,
-           lease_until = 0, next_attempt_at = 0, updated_at = ?1
-       WHERE id = ?2 AND message_id IS NULL AND status NOT IN ('completed', 'suppressed')`,
+       SET status = 'staged', lease_until = 0, updated_at = ?1
+       WHERE id = ?2 AND status = 'processing' AND lease_until > ?1`,
     )
     .bind(now(), eventId)
     .run();
+  if (meta.changes === 0) {
+    await env.ATTACHMENTS.delete(stagingObjectKey);
+    throw new Error("The mail took too long to store.");
+  }
   await enqueueEvent(env, eventId, organizationId);
   return { accepted: true, eventId, stagingObjectKey };
 }

@@ -14,7 +14,7 @@ import {
   type Keyring,
 } from "../../src/crypto";
 import { enableForeignKeys } from "../../src/db/d1-helpers";
-import { processInboundMailEvent } from "../../src/mail";
+import { handleInboundEmail, processInboundMailEvent } from "../../src/mail";
 import {
   eraseCustomer,
   eraseTicket,
@@ -378,6 +378,59 @@ describe("inbound mail, erasure and key rotation halfway through", () => {
       expect(await isStored(mail)).toEqual(GONE);
       expect((await loadErasure(org))!.status).toBe("completed");
     });
+
+    it.each(["late@example.com", "bounce@example.net"])(
+      "mail from %s that is stored too late for the erasure is refused and leaves nothing",
+      async (envelopeFrom) => {
+        const org = await seedOrg();
+        const customerId = await seedCustomer(k1, org, "late@example.com");
+        const raw = new TextEncoder().encode(mime(org, "late@example.com"));
+        const key = { id: "", object: "" };
+        const slowBucket = new Proxy(env.ATTACHMENTS, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target) as unknown;
+            if (prop === "put") {
+              return async (...args: Parameters<R2Bucket["put"]>) => {
+                key.object = args[0];
+                key.id = args[0].slice("_mail-staging/".length, -".eml".length);
+                expect((await erase(org, customerId)).status).toBe("scheduled");
+                await env.DB.prepare("UPDATE inbound_mail_events SET lease_until = 1 WHERE id = ?")
+                  .bind(key.id)
+                  .run();
+                const task = (await loadErasure(org))!;
+                await processErasureMaintenanceTask(
+                  env.DB,
+                  env.ATTACHMENTS,
+                  task,
+                  Date.now() + 1_000,
+                  { keyring: k1 },
+                );
+                expect((await loadErasure(org))!.status).toBe("completed");
+                return target.put(...args);
+              };
+            }
+            return typeof value === "function" ? (value.bind(target) as unknown) : value;
+          },
+        });
+        const message = {
+          from: envelopeFrom,
+          to: org.inbox,
+          raw: new Response(raw).body!,
+          rawSize: raw.byteLength,
+          headers: new Headers(),
+          setReject: () => undefined,
+        } as unknown as ForwardableEmailMessage;
+        await expect(
+          handleInboundEmail(message, workerEnv(slowBucket), {} as ExecutionContext, {
+            keyring: k1,
+          }),
+        ).rejects.toThrow("took too long");
+
+        expect(await env.ATTACHMENTS.head(key.object)).toBeNull();
+        await process(k1, key.id, Date.now() + 120_000);
+        expect(await count("FROM customers WHERE organization_id = ?", org.orgId)).toBe(0);
+      },
+    );
 
     it("a long list of undelivered mail is searched to its end while more arrives", async () => {
       const org = await seedOrg();
