@@ -179,8 +179,12 @@ export function textSearchFilter(
   columns: readonly string[],
   query: string,
 ): { readonly sql: string; readonly params: readonly string[] } {
-  const needle = query.toLowerCase();
-  const folds = new Map<string, string>();
+  // Letter by letter: a whole word would end in `ς`, which no stored capital `Σ` is folded to.
+  const needle = [...query]
+    .map((char) => char.toLowerCase())
+    .join("")
+    .replaceAll("ς", "σ");
+  const folds = new Map<string, string>(needle.includes("σ") ? [["ς", "σ"]] : []);
   // The query's own letters as well: some fold to several characters, which lead back to no letter.
   for (const char of needle + query) {
     const [upper, lower] = [char.toUpperCase(), char.toLowerCase()];

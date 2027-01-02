@@ -130,6 +130,12 @@ npx wrangler deploy
 npm run smoke -- https://rezolv.help
 ```
 
+Migration `0003_search_rebuild` has the new version index all tickets again, starting one hour after step 2. If the previous version was still live by then, MCP search keeps missing tickets by their words, although it never shows more than it should. In that case, queue the work again once the new version is live:
+
+```bash
+npx wrangler d1 execute DB --remote --file drizzle/migrations/0003_search_rebuild.sql
+```
+
 ### First-Run Single Mode Bootstrap
 
 1. Visit `https://rezolv.help/signup` to create the initial owner account and configure your primary support inbox (e.g., `support@rezolv.help`).

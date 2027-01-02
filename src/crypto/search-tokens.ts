@@ -17,6 +17,16 @@ export const MAX_SEARCH_UNIQUE_WORDS = 250;
 const MAX_SEARCH_DOCUMENT_WORDS = 2_000;
 export const MAX_SEARCH_QUERY_TERMS = 16;
 
+/**
+ * Precedes every indexed word of text that customers may see; words found in internal notes alone
+ * go without, and so do documents from before this mark existed. The `unicode61` tokenizer takes the
+ * private-use character as part of the word, and no query can name it: `extractSearchWords` drops it.
+ */
+const PUBLIC_WORD_MARK = "\uE000";
+
+/** Text to index: a plain string may be seen by customers too, an internal note may not. */
+export type SearchText = string | { readonly internalNote: string };
+
 const SEARCH_TOKEN_TRUNCATED_BYTES = 16; // 128 bits -> exact 26 unpadded RFC 4648 base32 chars
 // Include Unicode combining marks (\p{M}) so Indic, Thai, and combining-diacritic words stay intact.
 const UNICODE_WORD_REGEX = /[\p{L}\p{M}\p{N}]+/gu;
@@ -101,7 +111,7 @@ export async function indexSearchContent(
   keyring: Keyring,
   mode: SearchEncryptionMode | string | undefined | null,
   organizationId: string,
-  texts: string | readonly string[],
+  texts: string | readonly SearchText[],
   keyId: string = keyring.activeKeyId,
 ): Promise<string> {
   assertNonEmptyOrgId(organizationId);
@@ -110,14 +120,18 @@ export async function indexSearchContent(
     return "";
   }
 
-  const seen = new Set<string>();
+  // Words in order of their first occurrence, each with its mark. A full document takes no more
+  // words, but still learns from older texts which of its words customers may see.
+  const marks = new Map<string, string>();
   for (const text of typeof texts === "string" ? [texts] : texts) {
-    extractSearchWords(text).forEach((word) => seen.add(word));
-    if (seen.size >= MAX_SEARCH_DOCUMENT_WORDS) {
-      break;
+    const isNote = typeof text !== "string";
+    for (const word of extractSearchWords(isNote ? text.internalNote : text)) {
+      if (marks.has(word) ? !isNote : marks.size < MAX_SEARCH_DOCUMENT_WORDS) {
+        marks.set(word, isNote ? "" : PUBLIC_WORD_MARK);
+      }
     }
   }
-  const words = [...seen].slice(0, MAX_SEARCH_DOCUMENT_WORDS);
+  const words = Array.from(marks, ([word, mark]) => mark + word);
   if (resolvedMode === "plaintext_fts") {
     return words.join(" ");
   }
@@ -134,12 +148,15 @@ export async function indexSearchContent(
  *   (e.g. `(tok_k2 OR tok_k1) AND (tok2_k2 OR tok2_k1)`) for seamless search during key rotation
  * - `"metadata_only"`: returns `null` (caller skips FTS5)
  * - `"plaintext_fts"`: returns a safely quoted FTS5 prefix query (words hold no quotes to escape)
+ *
+ * With `publicOnly`, words that only occur in internal notes do not match.
  */
 export async function buildFtsQuery(
   keyring: Keyring,
   mode: SearchEncryptionMode | string | undefined | null,
   organizationId: string,
   userQuery: string,
+  publicOnly = false,
 ): Promise<string | null> {
   assertNonEmptyOrgId(organizationId);
   const resolvedMode = resolveSearchEncryptionMode(mode);
@@ -151,8 +168,11 @@ export async function buildFtsQuery(
   if (words.length === 0) {
     return null;
   }
+  const marks = publicOnly ? [PUBLIC_WORD_MARK] : [PUBLIC_WORD_MARK, ""];
+  const anyOf = (terms: readonly string[]) =>
+    terms.length === 1 ? terms[0]! : `(${terms.join(" OR ")})`;
   if (resolvedMode === "plaintext_fts") {
-    return words.map((word) => `"${word}"*`).join(" AND ");
+    return words.map((word) => anyOf(marks.map((mark) => `"${mark}${word}"*`))).join(" AND ");
   }
 
   const keys = await Promise.all(
@@ -161,9 +181,11 @@ export async function buildFtsQuery(
   const terms = await Promise.all(
     words.map(async (word) => {
       const tokens = await Promise.all(
-        keys.map((key) => computeSearchToken(key, organizationId, word)),
+        keys.flatMap((key) =>
+          marks.map((mark) => computeSearchToken(key, organizationId, mark + word)),
+        ),
       );
-      return tokens.length === 1 ? tokens[0] : `(${[...new Set(tokens)].join(" OR ")})`;
+      return anyOf([...new Set(tokens)]);
     }),
   );
   return terms.join(" AND ");

@@ -66,6 +66,8 @@ const INBOUND_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15 MiB per file
 const INBOUND_ATTACHMENT_CHUNK_SIZE = 5;
 const INBOUND_MAX_ATTEMPTS = 6;
 const INBOUND_LEASE_MS = 60_000;
+/** Arriving mail is stored within this time or refused, so that a customer erasure can wait for it. */
+const INBOUND_STAGING_LEASE_MS = 15 * 60_000;
 const INBOUND_MIME_MAX_HEADERS_SIZE = 256 * 1024;
 const INBOUND_MIME_MAX_NESTING_DEPTH = 20;
 /** Tries to store a mail whose ticket, customer or ticket number changed since it was read. */
@@ -228,7 +230,9 @@ class LeaseLostError extends Error {}
  *    with `deriveR2SsecKey(keyring, keyring.activeKeyId, inbox.organization_id)` (M8).
  * 4. On R2 staging failure, persists `status = 'failed', terminal_reason = 'staging_failed'` BEFORE rethrowing
  *    so cron dispatch never enters a 6-attempt retry storm against a missing object.
- * 5. Marks `status = 'staged'` and enqueues `{ eventId }` onto `INBOUND_MAIL_QUEUE`.
+ * 5. Marks `status = 'staged'` and enqueues `{ eventId }` onto `INBOUND_MAIL_QUEUE`, or refuses the mail
+ *    if storing it took longer than `INBOUND_STAGING_LEASE_MS`. Until then the event counts as
+ *    `staging_failed`, so that no consumer takes up a mail that was never accepted.
  */
 export async function handleInboundEmail(
   message: ForwardableEmailMessage,
@@ -273,9 +277,9 @@ export async function handleInboundEmail(
     .prepare(
       `INSERT INTO inbound_mail_events (
          id, inbox_id, organization_id, staging_object_key, envelope_from, envelope_to, status,
-         attachment_cursor, attempts, lease_until, dispatch_until, next_attempt_at, generation,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'processing', 0, 0, ?, 0, 0, 1, ?, ?)`,
+         terminal_reason, attachment_cursor, attempts, lease_until, dispatch_until, next_attempt_at,
+         generation, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'processing', 'staging_failed', 0, 0, ?, 0, 0, 1, ?, ?)`,
     )
     .bind(
       eventId,
@@ -284,7 +288,7 @@ export async function handleInboundEmail(
       stagingObjectKey,
       message.from?.trim() ?? "",
       recipient.raw,
-      receivedAt + INBOUND_LEASE_MS,
+      receivedAt + INBOUND_STAGING_LEASE_MS,
       receivedAt,
       receivedAt,
     )
@@ -329,18 +333,20 @@ export async function handleInboundEmail(
     throw error;
   }
 
-  // Staging may outlast its lease. By then a consumer may have looked for the object, missed it and
-  // closed the event as `staging_failed`. The object exists now, so the event starts over, unless a
-  // consumer already stored the mail.
-  await d1
+  // Once the lease has run out, an erasure may have finished without this mail. Then it must not come
+  // back, and its sender has to send it again.
+  const { meta } = await d1
     .prepare(
       `UPDATE inbound_mail_events
-       SET status = 'staged', terminal_reason = NULL, last_error = NULL, attempts = 0,
-           lease_until = 0, next_attempt_at = 0, updated_at = ?1
-       WHERE id = ?2 AND message_id IS NULL AND status NOT IN ('completed', 'suppressed')`,
+       SET status = 'staged', terminal_reason = NULL, lease_until = 0, updated_at = ?1
+       WHERE id = ?2 AND status = 'processing' AND lease_until > ?1`,
     )
     .bind(now(), eventId)
     .run();
+  if (meta.changes === 0) {
+    await env.ATTACHMENTS.delete(stagingObjectKey);
+    throw new Error("The mail took too long to store.");
+  }
   await enqueueEvent(env, eventId, organizationId);
   return { accepted: true, eventId, stagingObjectKey };
 }
@@ -366,16 +372,18 @@ async function enqueueEvent(
  * A wrong key and an R2 outage both throw, so an error never proves that the mail is lost: only
  * when every read answers `null` is the object missing, otherwise the event is retried.
  */
-async function readStagedMail(run: InboundRun): Promise<ArrayBuffer | null> {
-  const { keyring, event } = run;
+async function readStagedMail(
+  bucket: R2Bucket,
+  keyring: Keyring,
+  organizationId: string,
+  objectKey: string,
+  range?: R2Range,
+): Promise<ArrayBuffer | null> {
   const errors: unknown[] = [];
   for (const keyId of [keyring.activeKeyId, ...keyring.retiredKeyIds(), null]) {
     try {
-      const ssecKey = keyId && (await deriveR2SsecKey(keyring, keyId, run.organizationId)).buffer;
-      const object = await run.env.ATTACHMENTS.get(
-        event.staging_object_key,
-        ssecKey ? { ssecKey } : undefined,
-      );
+      const ssecKey = keyId && (await deriveR2SsecKey(keyring, keyId, organizationId)).buffer;
+      const object = await bucket.get(objectKey, { range, ...(ssecKey ? { ssecKey } : {}) });
       if (object) {
         return await object.arrayBuffer();
       }
@@ -399,13 +407,35 @@ function toMailboxes(entries: readonly (Address | undefined)[] | undefined): Mai
     });
 }
 
-async function parseMail(raw: ArrayBuffer, envelopeFrom: string | null): Promise<InboundMail> {
+async function parseMime(raw: ArrayBuffer): Promise<ParsedPostalEmail> {
   // Lazy dynamic import so HTTP cold starts exclude MIME parsing weight (Spec 01 §1.3)
   const { default: PostalMime } = await import("postal-mime");
-  const parsed = await new PostalMime({
+  return new PostalMime({
     maxHeadersSize: INBOUND_MIME_MAX_HEADERS_SIZE,
     maxNestingDepth: INBOUND_MIME_MAX_NESTING_DEPTH,
   }).parse(raw);
+}
+
+/** Addresses that the headers of a staged mail give as its author, or `null` if there is no mail. */
+export async function readStagedMailAuthors(
+  bucket: R2Bucket,
+  keyring: Keyring,
+  organizationId: string,
+  objectKey: string,
+): Promise<string[] | null> {
+  const raw = await readStagedMail(bucket, keyring, organizationId, objectKey, {
+    offset: 0,
+    length: INBOUND_MIME_MAX_HEADERS_SIZE,
+  });
+  if (!raw) {
+    return null;
+  }
+  const { from, replyTo } = await parseMime(raw);
+  return toMailboxes([from, ...(replyTo ?? [])]).map(({ email }) => email.toLowerCase());
+}
+
+async function parseMail(raw: ArrayBuffer, envelopeFrom: string | null): Promise<InboundMail> {
+  const parsed = await parseMime(raw);
 
   const text = parsed.text?.trim().slice(0, MAX_PLAIN_BODY_CHARS);
   const body = text || (parsed.html?.trim() ? extractPlainText(parsed.html) : "");
@@ -1395,7 +1425,7 @@ export async function processInboundMailEvent(
   let postStepsDone = false;
   try {
     const [raw, selfHosts] = await Promise.all([
-      readStagedMail(run),
+      readStagedMail(env.ATTACHMENTS, keyring, organizationId, event.staging_object_key),
       opts.selfHosts ?? loadSelfHosts(d1, env),
     ]);
     if (!raw) {

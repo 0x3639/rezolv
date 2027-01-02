@@ -1515,7 +1515,7 @@ describe("Audit: mail", () => {
     expect(row?.attempts).toBe(3);
   });
 
-  it("staging slower than its lease does not leave an accepted mail stuck", async () => {
+  it("a consumer that comes while a mail is still being stored leaves it alone", async () => {
     const tenant = await seedTenantWithAdminSession("audslow");
     const keyring = createKeyring(env);
     const t0 = Date.now();
@@ -1525,12 +1525,18 @@ describe("Audit: mail", () => {
         const value = Reflect.get(target, prop, target) as unknown;
         if (prop === "put") {
           return async (...args: Parameters<R2Bucket["put"]>) => {
-            // The lease ends while the upload still runs, so a consumer looks for the mail.
             const eventId = args[0].replace("_mail-staging/", "").replace(".eml", "");
             const res = await processInboundMailEvent(inboundEnv(), env.DB, keyring, eventId, {
               nowMs: t0 + 2 * MIN,
             });
             early = res.outcome;
+            const list = await recoveryApp(t0).fetch(
+              new Request("https://rezolv.help/api/mail-recovery", {
+                headers: { Cookie: tenant.adminCookieHeader },
+              }),
+              { ...env, PUBLIC_RATE_LIMIT: createMockRateLimit(true) } as Env,
+            );
+            expect(await list.json()).toMatchObject({ inboundEvents: [] });
             return target.put(...args);
           };
         }
@@ -1556,7 +1562,7 @@ describe("Audit: mail", () => {
       { nowMs: t0 },
     );
     expect(staged.accepted).toBe(true);
-    expect(early).toBe("failed_terminal");
+    expect(early).toBe("already_terminal");
     const later = await processInboundMailEvent(inboundEnv(), env.DB, keyring, staged.eventId!, {
       nowMs: t0 + 3 * MIN,
     });

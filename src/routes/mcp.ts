@@ -124,9 +124,7 @@ const searchTicketsTool = defineTool(
       env,
       principal.organizationId,
       query,
-      limit,
-      principal.inboxes,
-      status,
+      { limit, inboxes: principal.inboxes, status, publicOnly: true },
     );
     const [tickets, replied] = await Promise.all([
       getTicketsByIds(env.DB, keyring, principal, ticketIds),

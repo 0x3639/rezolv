@@ -14,6 +14,7 @@ import { buildFinishTaskStatement, buildSearchRebuildStatement } from "../cron/t
 import { CryptoIntegrityError, decryptField, decryptRow, type Keyring } from "../crypto";
 import { camelRow, type DbRow } from "../db/rows";
 import type { Env } from "../env";
+import { readStagedMailAuthors } from "../mail";
 import type { RequestWaitUntil, SessionRecord } from "../middleware";
 import {
   buildTicketInboxClause,
@@ -30,6 +31,7 @@ import { buildActivityLogStatement, type ActivityLogInput } from "./primitives";
 /** Tickets erased per request or maintenance slice. */
 export const ERASURE_TASK_BATCH_SIZE = 20;
 const ERASURE_ROW_LIMIT = 100;
+const MAIL_ARRIVAL_MARGIN_MS = 60_000;
 const DSAR_TICKET_CHUNK = 50;
 const R2_DELETE_CHUNK_SIZE = 500;
 
@@ -148,6 +150,7 @@ export interface ErasureMaintenanceTaskRow {
   readonly id: string;
   readonly organization_id: string | null;
   readonly customer_id: string | null;
+  readonly cursor?: string | null;
 }
 
 export interface ProcessErasureTaskOptions {
@@ -669,6 +672,8 @@ interface CustomerErasureScope {
   readonly maxTickets: number;
   readonly keyring?: Keyring;
   readonly remaining?: () => number;
+  /** `[created_at, id]` of the last inbound mail whose headers an earlier slice has read. */
+  readonly mailCursor: string | null;
 }
 
 interface CustomerErasureProgress {
@@ -677,6 +682,7 @@ interface CustomerErasureProgress {
   readonly deletedAttachments: number;
   /** Everything that refers to the customer is gone; only the customer itself is left to delete. */
   readonly readyToDelete: boolean;
+  readonly mailCursor: string | null;
 }
 
 /**
@@ -710,6 +716,7 @@ async function advanceCustomerErasure(
     remainingTickets: (rows[0]?.total ?? 0) - erasedTickets,
     deletedAttachments: objectKeysOf(rows).length,
     readyToDelete: false,
+    mailCursor: scope.mailCursor,
   };
 
   // Each step runs only if its statements, plus one to save the task as pending, still fit.
@@ -721,8 +728,8 @@ async function advanceCustomerErasure(
   if (!foreign.done || remaining() < 7) {
     return progress;
   }
-  const mailDone = await eraseUndeliveredMail(d1, r2, scope);
-  return { ...progress, readyToDelete: mailDone && remaining() >= 4 };
+  const { done, mailCursor } = await eraseUndeliveredMail(d1, r2, scope);
+  return { ...progress, readyToDelete: done && remaining() >= 4, mailCursor };
 }
 
 /** Erases messages the customer wrote on tickets that belong to others (at most 5 statements). */
@@ -800,16 +807,20 @@ async function eraseForeignMessages(
 }
 
 /**
- * Erases inbound mail from the customer's addresses that never became a message (failed or still
- * staged); such events hold the raw mail in R2 and the sender in plaintext (at most 3 statements).
+ * Erases a page of inbound mail that never became a message (at most 3 statements). Its raw copy in
+ * R2 would otherwise outlive the customer by up to 30 days:
+ * - failed or staged mail from the customer, by its envelope or else by its headers, which differ for
+ *   mail sent through a bounce address;
+ * - all suppressed mail of the organization. Nothing uses it any more, and it includes bounces, which
+ *   quote the customer without being from them.
  */
 async function eraseUndeliveredMail(
   d1: D1Database,
   r2: R2Bucket,
-  { organizationId, customerId, keyring, nowMs }: CustomerErasureScope,
-): Promise<boolean> {
+  { organizationId, customerId, keyring, nowMs, mailCursor }: CustomerErasureScope,
+): Promise<{ readonly done: boolean; readonly mailCursor: string | null }> {
   if (!keyring) {
-    return true;
+    return { done: true, mailCursor };
   }
   const { results: rows } = await d1
     .prepare(
@@ -848,18 +859,64 @@ async function eraseUndeliveredMail(
     }
   }
 
+  // Mail from a known address is looked for anew each time. The rest, whose headers must be read, is
+  // searched once, in the order of its arrival.
+  const [afterTime = 0, afterId = ""] = mailCursor
+    ? (JSON.parse(mailCursor) as [number, string])
+    : [];
   const { results: events } = await d1
     .prepare(
-      `SELECT id, staging_object_key AS object_key,
-              status = 'processing' AND lease_until > ? AS is_leased
-       FROM inbound_mail_events
-       WHERE organization_id = ? AND lower(envelope_from) IN (SELECT value FROM json_each(?))
+      `SELECT id, object_key, created_at, is_known, is_leased
+       FROM (
+         SELECT id, staging_object_key AS object_key, created_at,
+                status = 'suppressed' OR (
+                  envelope_from IS NOT NULL
+                  AND lower(envelope_from) IN (SELECT value FROM json_each(?))
+                ) AS is_known,
+                status = 'processing' AND lease_until > ? AS is_leased
+         FROM inbound_mail_events
+         WHERE organization_id = ?
+           AND status IN ('staged', 'processing', 'failed', 'suppressed')
+       )
+       WHERE is_known OR (created_at, id) > (?, ?)
+       ORDER BY is_known DESC, created_at, id
        LIMIT ?`,
     )
-    .bind(nowMs, organizationId, JSON.stringify([...addresses]), ERASURE_ROW_LIMIT)
-    .all<{ id: string; object_key: string; is_leased: number }>();
-  // Mail a worker is storing right now may still become a ticket, which the next slice erases.
-  const erasable = events.filter((event) => event.is_leased === 0);
+    .bind(
+      JSON.stringify([...addresses]),
+      nowMs,
+      organizationId,
+      afterTime,
+      afterId,
+      ERASURE_ROW_LIMIT,
+    )
+    .all<{
+      id: string;
+      object_key: string;
+      created_at: number;
+      is_known: number;
+      is_leased: number;
+    }>();
+
+  const readAuthors = (objectKey: string) =>
+    readStagedMailAuthors(r2, keyring, organizationId, objectKey).catch((err: unknown) => {
+      // Unreadable mail must not block the erasure either.
+      console.error(
+        sanitizeLogPayload({ event: "erasure_mail_unreadable", organizationId, error: err }),
+      );
+      return null;
+    });
+  const mails = await Promise.all(
+    events.map(async (event) => {
+      const authors = event.is_known ? null : await readAuthors(event.object_key);
+      const isTheirs = event.is_known === 1 || authors?.some((a) => addresses.has(a)) === true;
+      // Mail a worker is storing right now may still become a ticket, which the next slice erases.
+      // It may also be too new to have been written to R2, and so to tell whose it is.
+      const isWaiting = event.is_leased === 1 && (isTheirs || authors === null);
+      return { ...event, isTheirs, isWaiting };
+    }),
+  );
+  const erasable = mails.filter((mail) => mail.isTheirs && !mail.isWaiting);
   if (erasable.length > 0) {
     await deleteR2Keys(r2, objectKeysOf(erasable));
     await d1
@@ -867,10 +924,20 @@ async function eraseUndeliveredMail(
         `DELETE FROM inbound_mail_events
          WHERE +organization_id = ? AND id IN (SELECT value FROM json_each(?))`,
       )
-      .bind(organizationId, JSON.stringify(erasable.map((e) => e.id)))
+      .bind(organizationId, JSON.stringify(erasable.map((mail) => mail.id)))
       .run();
   }
-  return events.length < ERASURE_ROW_LIMIT && erasable.length === events.length;
+
+  // Stops short of the last minute, in which mail with an earlier time may still be registered.
+  const searched = mails.filter((mail) => mail.is_known === 0);
+  const end = searched.findIndex(
+    (mail) => mail.isWaiting || mail.created_at > nowMs - MAIL_ARRIVAL_MARGIN_MS,
+  );
+  const last = (end === -1 ? searched : searched.slice(0, end)).at(-1);
+  return {
+    done: events.length < ERASURE_ROW_LIMIT && !mails.some((mail) => mail.isWaiting),
+    mailCursor: last ? JSON.stringify([last.created_at, last.id]) : mailCursor,
+  };
 }
 
 /** Final step. A survey left on a ticket that now belongs to somebody else would block the delete. */
@@ -915,13 +982,14 @@ export async function eraseCustomer(
   }
 
   const actor = principalActor(principal, ctx, nowMs);
-  const { readyToDelete, erasedTickets, remainingTickets, deletedAttachments } =
+  const { readyToDelete, erasedTickets, remainingTickets, deletedAttachments, mailCursor } =
     await advanceCustomerErasure(d1, r2, {
       organizationId: orgId,
       customerId,
       nowMs,
       maxTickets: ERASURE_TASK_BATCH_SIZE,
       keyring: ctx.keyring,
+      mailCursor: null,
     });
 
   if (readyToDelete) {
@@ -939,11 +1007,11 @@ export async function eraseCustomer(
     d1
       .prepare(
         `INSERT INTO maintenance_tasks (
-           id, kind, organization_id, customer_id, generation, status, attempts,
+           id, kind, organization_id, customer_id, cursor, generation, status, attempts,
            lease_until, dispatch_until, next_attempt_at, created_at, updated_at
-         ) VALUES (?1, 'erasure', ?2, ?3, 1, 'pending', 0, 0, 0, ?4, ?4, ?4)`,
+         ) VALUES (?1, 'erasure', ?2, ?3, ?5, 1, 'pending', 0, 0, 0, ?4, ?4, ?4)`,
       )
-      .bind(taskId, orgId, customerId, nowMs),
+      .bind(taskId, orgId, customerId, nowMs, mailCursor),
     buildAuditStatement(d1, actor, "customer_erasure_scheduled", "customer", customerId, scheduled),
   ]);
 
@@ -996,16 +1064,17 @@ export async function processErasureMaintenanceTask(
     };
   }
 
-  const { readyToDelete, ...counts } = await advanceCustomerErasure(d1, r2, {
+  const { readyToDelete, mailCursor, ...counts } = await advanceCustomerErasure(d1, r2, {
     organizationId,
     customerId,
     nowMs,
     maxTickets: Math.min(opts.maxTickets ?? ERASURE_TASK_BATCH_SIZE, ERASURE_TASK_BATCH_SIZE),
     keyring: opts.keyring,
     remaining: opts.remaining,
+    mailCursor: task.cursor ?? null,
   });
   if (!readyToDelete) {
-    await buildFinishTaskStatement(d1, task.id, "pending", nowMs).run();
+    await buildFinishTaskStatement(d1, task.id, "pending", nowMs, mailCursor).run();
     return { taskId: task.id, status: "pending", ...counts };
   }
 
