@@ -13,9 +13,17 @@ import {
 import type { Env } from "../env";
 import { sanitizeLogPayload } from "../security";
 import { query, queryAll } from "../services/primitives/batch";
-import type { InboxLattice, TicketStatus } from "../shared/types";
+import type { InboxLattice, MessageKind, TicketStatus } from "../shared/types";
 
 export type SearchEnv = Pick<Env, "SEARCH_ENCRYPTION_MODE">;
+
+export interface SearchTicketIdsOptions {
+  readonly limit?: number;
+  readonly inboxes?: InboxLattice;
+  readonly status?: TicketStatus;
+  /** Leaves out tickets that match only through the text of an internal note. */
+  readonly publicOnly?: boolean;
+}
 
 export interface SearchTicketIdsResult {
   readonly mode: SearchEncryptionMode;
@@ -160,10 +168,16 @@ export async function refreshTicketSearchDocument(
       organizationId,
       ids,
     ),
-    messages: query<{ id: string; ticket_id: string; body_text: string; created_at: number }>(
+    messages: query<{
+      id: string;
+      ticket_id: string;
+      kind: MessageKind;
+      body_text: string;
+      created_at: number;
+    }>(
       d1,
       // Seeks each ticket's newest messages, so a long thread costs no more than the limits.
-      `SELECT m.id, m.ticket_id, m.body_text, m.created_at
+      `SELECT m.id, m.ticket_id, m.kind, m.body_text, m.created_at
        FROM json_each(?)
        CROSS JOIN messages m ON m.id IN (
          SELECT id FROM (
@@ -200,7 +214,9 @@ export async function refreshTicketSearchDocument(
       const content = await indexSearchContent(keyring, mode, organizationId, [
         ticket.subject,
         ...tags.filter((tag) => tag.ticket_id === row.id).map((tag) => tag.name),
-        ...bodies.map((message) => message.body_text),
+        ...bodies.map(({ kind, body_text: text }) =>
+          kind === "message" ? text : { internalNote: text },
+        ),
       ]);
       return { ticketId: row.id, content };
     }),
@@ -274,9 +290,7 @@ export async function searchTicketIds(
   env: SearchEnv,
   organizationId: string,
   searchText: string,
-  limit = 30,
-  inboxes?: InboxLattice,
-  status?: TicketStatus,
+  { limit = 30, inboxes, status, publicOnly }: SearchTicketIdsOptions = {},
 ): Promise<SearchTicketIdsResult> {
   const mode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
   const trimmed = searchText.trim();
@@ -299,7 +313,7 @@ export async function searchTicketIds(
   const ticketNumber = Number(TICKET_NUMBER_QUERY_RE.exec(trimmed)?.[1] ?? 0);
   const [emailIndexes, ftsQuery] = await Promise.all([
     trimmed.includes("@") ? emailIndexCandidates(keyring, organizationId, trimmed) : null,
-    buildFtsQuery(keyring, mode, organizationId, trimmed),
+    buildFtsQuery(keyring, mode, organizationId, trimmed, publicOnly),
   ]);
 
   const { byNumber, byEmail, byContent } = await queryAll(d1, {

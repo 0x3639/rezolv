@@ -366,16 +366,18 @@ async function enqueueEvent(
  * A wrong key and an R2 outage both throw, so an error never proves that the mail is lost: only
  * when every read answers `null` is the object missing, otherwise the event is retried.
  */
-async function readStagedMail(run: InboundRun): Promise<ArrayBuffer | null> {
-  const { keyring, event } = run;
+async function readStagedMail(
+  bucket: R2Bucket,
+  keyring: Keyring,
+  organizationId: string,
+  objectKey: string,
+  range?: R2Range,
+): Promise<ArrayBuffer | null> {
   const errors: unknown[] = [];
   for (const keyId of [keyring.activeKeyId, ...keyring.retiredKeyIds(), null]) {
     try {
-      const ssecKey = keyId && (await deriveR2SsecKey(keyring, keyId, run.organizationId)).buffer;
-      const object = await run.env.ATTACHMENTS.get(
-        event.staging_object_key,
-        ssecKey ? { ssecKey } : undefined,
-      );
+      const ssecKey = keyId && (await deriveR2SsecKey(keyring, keyId, organizationId)).buffer;
+      const object = await bucket.get(objectKey, { range, ...(ssecKey ? { ssecKey } : {}) });
       if (object) {
         return await object.arrayBuffer();
       }
@@ -399,13 +401,35 @@ function toMailboxes(entries: readonly (Address | undefined)[] | undefined): Mai
     });
 }
 
-async function parseMail(raw: ArrayBuffer, envelopeFrom: string | null): Promise<InboundMail> {
+async function parseMime(raw: ArrayBuffer): Promise<ParsedPostalEmail> {
   // Lazy dynamic import so HTTP cold starts exclude MIME parsing weight (Spec 01 §1.3)
   const { default: PostalMime } = await import("postal-mime");
-  const parsed = await new PostalMime({
+  return new PostalMime({
     maxHeadersSize: INBOUND_MIME_MAX_HEADERS_SIZE,
     maxNestingDepth: INBOUND_MIME_MAX_NESTING_DEPTH,
   }).parse(raw);
+}
+
+/** Addresses that the headers of a staged mail give as its author; none if it no longer exists. */
+export async function readStagedMailAuthors(
+  bucket: R2Bucket,
+  keyring: Keyring,
+  organizationId: string,
+  objectKey: string,
+): Promise<string[]> {
+  const raw = await readStagedMail(bucket, keyring, organizationId, objectKey, {
+    offset: 0,
+    length: INBOUND_MIME_MAX_HEADERS_SIZE,
+  });
+  if (!raw) {
+    return [];
+  }
+  const { from, replyTo } = await parseMime(raw);
+  return toMailboxes([from, ...(replyTo ?? [])]).map(({ email }) => email.toLowerCase());
+}
+
+async function parseMail(raw: ArrayBuffer, envelopeFrom: string | null): Promise<InboundMail> {
+  const parsed = await parseMime(raw);
 
   const text = parsed.text?.trim().slice(0, MAX_PLAIN_BODY_CHARS);
   const body = text || (parsed.html?.trim() ? extractPlainText(parsed.html) : "");
@@ -1395,7 +1419,7 @@ export async function processInboundMailEvent(
   let postStepsDone = false;
   try {
     const [raw, selfHosts] = await Promise.all([
-      readStagedMail(run),
+      readStagedMail(env.ATTACHMENTS, keyring, organizationId, event.staging_object_key),
       opts.selfHosts ?? loadSelfHosts(d1, env),
     ]);
     if (!raw) {

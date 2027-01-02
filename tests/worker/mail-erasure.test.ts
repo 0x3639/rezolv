@@ -8,6 +8,7 @@ import { rotateEncryptedFields } from "../../src/cron";
 import {
   computeBlindIndex,
   createKeyring,
+  deriveR2SsecKey,
   encodeBase64Url,
   encryptField,
   type Keyring,
@@ -253,6 +254,133 @@ describe("inbound mail, erasure and key rotation halfway through", () => {
     }
     expect(await count("FROM customers WHERE organization_id = ?", org.orgId)).toBe(0);
     expect(await count("FROM tickets WHERE organization_id = ?", org.orgId)).toBe(0);
+  });
+
+  describe("raw mail that names an erased customer in other ways than its envelope", () => {
+    const erase = (org: Org, customerId: string, nowMs = Date.now(), k = k1) =>
+      eraseCustomer(env.DB, env.ATTACHMENTS, NO_QUEUE, principalOf(org), customerId, {
+        keyring: k,
+        nowMs,
+      });
+    const loadErasure = (org: Org) =>
+      env.DB.prepare(
+        "SELECT * FROM maintenance_tasks WHERE organization_id = ? AND kind = 'erasure'",
+      )
+        .bind(org.orgId)
+        .first<ErasureMaintenanceTaskRow & { status: string }>();
+    const isStored = async (mail: { id: string; key: string }) => ({
+      row: (await count("FROM inbound_mail_events WHERE id = ?", mail.id)) > 0,
+      raw: (await env.ATTACHMENTS.head(mail.key)) !== null,
+    });
+    const GONE = { row: false, raw: false };
+    const KEPT = { row: true, raw: true };
+
+    it("suppressed automatic replies and bounces are erased", async () => {
+      const org = await seedOrg();
+      const customerId = await seedCustomer(k1, org, "away@example.com");
+      const reply = await seedEvent(
+        org,
+        mime(org, "away@example.com", 0, ["Auto-Submitted: auto-replied"]),
+        "away@example.com",
+      );
+      const bounce = await seedEvent(org, mime(org, "mailer-daemon@mx.example.net"), "");
+      for (const mail of [reply, bounce]) {
+        expect((await process(k1, mail.id)).outcome).toBe("suppressed");
+        expect(await isStored(mail)).toEqual(KEPT);
+      }
+      const other = await seedOrg();
+      const elsewhere = await seedEvent(other, mime(other, "x@example.com"), "", {
+        status: "suppressed",
+      });
+
+      expect((await erase(org, customerId)).status).toBe("completed");
+      expect([await isStored(reply), await isStored(bounce)]).toEqual([GONE, GONE]);
+      expect(await isStored(elsewhere)).toEqual(KEPT);
+    });
+
+    it("failed mail sent through a bounce address is found by its headers", async () => {
+      const org = await seedOrg();
+      const customerId = await seedCustomer(k1k2, org, "shop@example.com");
+      const failed = { status: "failed", terminal: "max_retries_exhausted" };
+      const bounceAddress = "bounce-123@lists.example.net";
+      const byFrom = await seedEvent(
+        org,
+        mime(org, "Shop <SHOP@example.com>"),
+        bounceAddress,
+        failed,
+      );
+      const byReplyTo = await seedEvent(
+        org,
+        mime(org, "forms@example.net", 0, ["Reply-To: shop@example.com"]),
+        bounceAddress,
+        failed,
+      );
+      // Encrypted in R2 under a key that has been rotated out since.
+      const encrypted = await seedEvent(org, "", bounceAddress, failed);
+      const ssecKey = (await deriveR2SsecKey(k1, "k1", org.orgId)).buffer as ArrayBuffer;
+      await env.ATTACHMENTS.put(encrypted.key, mime(org, "shop@example.com", 3), { ssecKey });
+      const somebodyElse = await seedEvent(
+        org,
+        mime(org, "other@example.com", 0, ["X-Note: shop@example.com"]),
+        bounceAddress,
+        failed,
+      );
+      const lost = await seedEvent(org, "", bounceAddress, failed);
+      await env.ATTACHMENTS.delete(lost.key);
+
+      expect((await erase(org, customerId, Date.now(), k1k2)).status).toBe("completed");
+      expect([await isStored(byFrom), await isStored(byReplyTo)]).toEqual([GONE, GONE]);
+      expect(await count("FROM inbound_mail_events WHERE id = ?", encrypted.id)).toBe(0);
+      const objects = await env.ATTACHMENTS.list({ prefix: encrypted.key });
+      expect(objects.objects).toEqual([]);
+      expect(await isStored(somebodyElse)).toEqual(KEPT);
+      expect(await isStored(lost)).toEqual({ row: true, raw: false });
+    });
+
+    it("the erasure waits for such mail while a worker is storing it", async () => {
+      const org = await seedOrg();
+      const customerId = await seedCustomer(k1, org, "slow@example.com");
+      const now = Date.now();
+      const mail = await seedEvent(org, mime(org, "slow@example.com"), "bounce@example.net", {
+        status: "processing",
+        leaseUntil: now + 30_000,
+      });
+      expect((await erase(org, customerId, now)).status).toBe("scheduled");
+      expect(await isStored(mail)).toEqual(KEPT);
+
+      const task = (await loadErasure(org))!;
+      const opts = { keyring: k1 };
+      await processErasureMaintenanceTask(env.DB, env.ATTACHMENTS, task, now + 60_000, opts);
+      expect(await isStored(mail)).toEqual(GONE);
+      expect((await loadErasure(org))!.status).toBe("completed");
+    });
+
+    it("a long list of undelivered mail is searched to its end, page by page", async () => {
+      const org = await seedOrg();
+      const customerId = await seedCustomer(k1, org, "last@example.com");
+      const failed = { status: "failed", terminal: "max_retries_exhausted" };
+      const mails = await Promise.all(
+        Array.from({ length: 205 }, () =>
+          seedEvent(org, mime(org, "other@example.com"), "bounce@example.net", failed),
+        ),
+      );
+      const last = mails.reduce((a, b) => (a.id > b.id ? a : b));
+      await env.ATTACHMENTS.put(last.key, mime(org, "last@example.com"));
+
+      expect((await erase(org, customerId)).status).toBe("scheduled");
+      for (let slice = 0; slice < 2; slice++) {
+        const task = (await loadErasure(org))!;
+        expect(task.status).toBe("pending");
+        await processErasureMaintenanceTask(env.DB, env.ATTACHMENTS, task, Date.now(), {
+          keyring: k1,
+        });
+      }
+      expect((await loadErasure(org))!.status).toBe("completed");
+      expect(await isStored(last)).toEqual(GONE);
+      expect(await count("FROM inbound_mail_events WHERE organization_id = ?", org.orgId)).toBe(
+        204,
+      );
+    });
   });
 
   it("one attachment that cannot be stored does not hide the others of the mail", async () => {

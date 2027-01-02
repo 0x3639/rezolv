@@ -17,8 +17,11 @@ import { api, ApiError, UNAUTHENTICATED_EVENT } from "../lib/api";
 import { purgeAllClientState } from "../lib/queryClient";
 import type { AuthSession, OkResponse, SwitchWorkspaceResponse } from "../types/api";
 
-/** `error` means the session could not be checked, which says nothing about being signed out. */
-type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "error";
+/**
+ * `error` means the session could not be checked, which says nothing about being signed out.
+ * `signed_out` follows a sign-out by the user, who does not expect to return to the same page.
+ */
+type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "signed_out" | "error";
 
 interface AuthContextValue {
   readonly status: AuthStatus;
@@ -87,11 +90,13 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
   }, []);
   const refresh = useCallback(() => probe(true), [probe]);
 
+  const isSigningOutRef = useRef(false);
   const clearSession = useCallback(async (): Promise<void> => {
     probeIdRef.current += 1;
     await purgeAllClientState(queryClient);
     setSession(null);
-    setStatus("unauthenticated");
+    // Requests cut off by the sign-out report an expired session before it has finished.
+    setStatus(isSigningOutRef.current ? "signed_out" : "unauthenticated");
     setError(null);
   }, [queryClient]);
 
@@ -102,12 +107,14 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
 
   const logout = useCallback(async (): Promise<void> => {
     probeIdRef.current += 1;
+    isSigningOutRef.current = true;
     try {
       await api<OkResponse>("/api/auth/logout", { method: "POST", skipUnauthEvent: true });
     } catch {
       // Even if the session was already revoked or offline, purge all client state unconditionally.
     }
     await clearSession();
+    isSigningOutRef.current = false;
   }, [clearSession]);
 
   const switchWorkspace = useCallback(

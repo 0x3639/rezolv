@@ -25,7 +25,6 @@ import {
   utf8Encode,
   type Keyring,
 } from "../../src/crypto";
-import type { MaintenanceTaskRow } from "../../src/cron/maintenance";
 import { enableForeignKeys } from "../../src/db/d1-helpers";
 import type { Env } from "../../src/env";
 import { processOutboundMailJob } from "../../src/mail";
@@ -887,16 +886,10 @@ describe("audit: data (cron, backups, privacy, rotation)", () => {
 
       const find = async (status?: "open" | "resolved") =>
         (
-          await searchTicketIds(
-            env.DB,
-            k,
-            SEARCH_ENV,
-            org.orgId,
-            "zanzibar",
-            100,
-            undefined,
+          await searchTicketIds(env.DB, k, SEARCH_ENV, org.orgId, "zanzibar", {
+            limit: 100,
             status,
-          )
+          })
         ).ticketIds;
       expect(await find()).not.toContain(resolved);
       expect(await find("resolved")).toEqual([resolved]);
@@ -1108,6 +1101,7 @@ describe("audit: data (cron, backups, privacy, rotation)", () => {
           .run();
       }
       let failsNext = false;
+      const errors: unknown[] = [];
       const bucket = {
         // One object per page, so that the sweep needs several slices.
         list: (options: R2ListOptions) => env.ATTACHMENTS.list({ ...options, limit: 1 }),
@@ -1120,35 +1114,46 @@ describe("audit: data (cron, backups, privacy, rotation)", () => {
         },
       } as unknown as R2Bucket;
 
-      const taskId = await seedTask("staging", null);
       const at = now + 2 * 3_600_000;
-      for (let slice = 0; slice < 12; slice++) {
-        const task = await env.DB.prepare("SELECT * FROM maintenance_tasks WHERE id = ?")
-          .bind(taskId)
-          .first<MaintenanceTaskRow>();
-        if (task?.status !== "pending") break;
-        await processMaintenanceTask(buildTestEnv(), env.DB, bucket, ring(RING_K1), task, at).catch(
-          () => undefined,
-        );
-        if (slice === 0) {
-          // The mails are finished only after the sweep has passed the first object.
-          await env.DB.prepare(
-            "UPDATE inbound_mail_events SET status = 'completed' WHERE organization_id = ?",
-          )
-            .bind(org.orgId)
-            .run();
-          failsNext = true;
+      const sweep = async (afterFirstSlice?: () => Promise<unknown>) => {
+        const taskId = await seedTask("staging", null);
+        for (let slice = 0; slice < 40; slice++) {
+          const task = await loadTask(taskId);
+          if (task.status !== "pending") return task.status;
+          try {
+            await processMaintenanceTask(buildTestEnv(), env.DB, bucket, ring(RING_K1), task, at);
+          } catch (err: unknown) {
+            errors.push(err);
+          }
+          if (slice === 0) await afterFirstSlice?.();
         }
-      }
-      for (const key of keys) {
-        const row = await env.DB.prepare(
-          "SELECT id FROM inbound_mail_events WHERE staging_object_key = ?",
+        return "unfinished";
+      };
+      const leftovers = async () => {
+        const { results } = await env.DB.prepare(
+          "SELECT staging_object_key AS key FROM inbound_mail_events WHERE organization_id = ?",
         )
-          .bind(key)
-          .first();
-        const isOrphan = row === null && (await env.ATTACHMENTS.head(key)) !== null;
-        expect({ key, isOrphan }).toEqual({ key, isOrphan: false });
-      }
+          .bind(org.orgId)
+          .all<{ key: string }>();
+        const stored = await Promise.all(keys.map((key) => env.ATTACHMENTS.head(key)));
+        return {
+          raw: stored.filter(Boolean).length,
+          withoutRow: keys.filter((key, i) => stored[i] && !results.some((r) => r.key === key)),
+        };
+      };
+
+      // The mails are finished, and R2 fails, only after the sweep has passed the first object.
+      const first = await sweep(async () => {
+        await env.DB.prepare(
+          "UPDATE inbound_mail_events SET status = 'completed' WHERE organization_id = ?",
+        )
+          .bind(org.orgId)
+          .run();
+        failsNext = true;
+      });
+      expect([first, (await leftovers()).withoutRow]).toEqual(["completed", []]);
+      expect([await sweep(), await leftovers()]).toEqual(["completed", { raw: 0, withoutRow: [] }]);
+      expect(errors).toEqual([new Error("delete: internal error (10001)")]);
     });
   });
 

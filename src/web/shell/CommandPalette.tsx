@@ -119,7 +119,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps): Rea
       icon: <LogOut size={15} aria-hidden="true" />,
       onSelect: () => {
         handleOpenChange(false);
-        void logout().then(() => navigate("/login", { replace: true }));
+        void logout();
       },
     },
   ];

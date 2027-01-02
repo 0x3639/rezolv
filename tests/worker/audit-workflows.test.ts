@@ -17,6 +17,7 @@ import {
   hashSessionToken,
   type Keyring,
 } from "../../src/crypto";
+import { processMaintenanceTask, type MaintenanceTaskRow } from "../../src/cron/maintenance";
 import { runScheduledMaintenance } from "../../src/cron/scheduler";
 import { enableForeignKeys } from "../../src/db/d1-helpers";
 import type { Env } from "../../src/env";
@@ -29,7 +30,14 @@ import {
   requireSessionAuth,
   SESSION_COOKIE_HOST,
 } from "../../src/middleware";
-import { addTicketMessage, createCustomer, createTicket, snoozeTicket } from "../../src/repos";
+import {
+  addTicketMessage,
+  createCustomer,
+  createTicket,
+  refreshTicketSearchDocument,
+  searchTicketIds,
+  snoozeTicket,
+} from "../../src/repos";
 import { createAssistantRoutes } from "../../src/routes/assistant";
 import { createAutomationsRoutes } from "../../src/routes/automations";
 import { createHelpCenterRoutes } from "../../src/routes/help-center";
@@ -524,6 +532,94 @@ describe("audit: workflows", () => {
     }
     expect(counts).toEqual({ resolved: 1, open: 1 });
   });
+
+  it.each(["blind_tokens", "plaintext_fts"] as const)(
+    "mcp: search_tickets cannot tell which words internal notes contain (%s)",
+    async (SEARCH_ENCRYPTION_MODE) => {
+      const testEnv = makeTestEnv({ SEARCH_ENCRYPTION_MODE });
+      const keyring = createKeyring(testEnv);
+      const fx = await seedOrgFixture(env.DB, keyring, `aud-probe-${SEARCH_ENCRYPTION_MODE[0]}`);
+      const principal = makePrincipal(fx.orgId, fx.admin.userId);
+      const cust = await seedCustomer(testEnv, keyring, principal, "probe@customer.org");
+      const { ticket } = await createTicket(
+        env.DB,
+        keyring,
+        testEnv,
+        principal,
+        {
+          customerId: cust.id,
+          inboxId: fx.inboxA,
+          subject: "Gyroscope",
+          body: "It wobbles at breakfast.",
+          sendEmail: false,
+        },
+        { selfHosts: SELF_HOSTS },
+      );
+      const add = (kind: "message" | "internal_note", body: string) =>
+        addTicketMessage(
+          env.DB,
+          keyring,
+          testEnv,
+          principal,
+          ticket.id,
+          { kind, body, sendEmail: false },
+          { selfHosts: SELF_HOSTS },
+        );
+      await add("internal_note", "Suspected fraudster, wobbles too, will mention a refund");
+      await add("message", "You get a refund.");
+      await refreshTicketSearchDocument(env.DB, keyring, testEnv, fx.orgId, ticket.id);
+
+      const key = await createScopedApiKey(
+        env.DB,
+        keyring,
+        fx.orgId,
+        fx.admin.userId,
+        ["mcp:read"],
+        null,
+      );
+      const byMcp = async (query: string) =>
+        (await callTool(testEnv, key, { name: "search_tickets", arguments: { query } })).result
+          ?.structuredContent.count;
+      const byTeam = async (query: string) =>
+        (await searchTicketIds(env.DB, keyring, testEnv, fx.orgId, query)).ticketIds.length;
+      // Words of the note only, also together with words that may be found or behind the mark.
+      for (const query of ["fraudster", "gyroscope fraudster", "\uE000fraudster"]) {
+        expect({ query, mcp: await byMcp(query), team: await byTeam(query) }).toEqual({
+          query,
+          mcp: 0,
+          team: 1,
+        });
+      }
+      for (const query of ["gyroscope", "breakfast", "wobbles", "refund", "refund gyroscope"]) {
+        expect({ query, mcp: await byMcp(query), team: await byTeam(query) }).toEqual({
+          query,
+          mcp: 1,
+          team: 1,
+        });
+      }
+
+      if (SEARCH_ENCRYPTION_MODE === "plaintext_fts") {
+        // A document from before the mark existed may hold words of notes: only the team finds it.
+        await env.DB.prepare("UPDATE ticket_search_fts SET content = ? WHERE ticket_id = ?")
+          .bind("gyroscope fraudster", ticket.id)
+          .run();
+        expect([await byMcp("gyroscope"), await byTeam("gyroscope")]).toEqual([0, 1]);
+
+        // The migration that came with the mark queues the work that brings it up to date.
+        await env.DB.prepare(
+          migrationSqlFiles["../../drizzle/migrations/0003_search_rebuild.sql"]!,
+        ).run();
+        const task = await env.DB.prepare(
+          "SELECT * FROM maintenance_tasks WHERE organization_id = ? AND kind = 'search'",
+        )
+          .bind(fx.orgId)
+          .first<MaintenanceTaskRow & { next_attempt_at: number }>();
+        expect(task!.next_attempt_at).toBeGreaterThan(Date.now() + 3_500_000);
+        await processMaintenanceTask(testEnv, env.DB, env.ATTACHMENTS, keyring, task!);
+        expect([await byMcp("gyroscope"), await byMcp("fraudster")]).toEqual([1, 0]);
+      }
+    },
+  );
 
   it("mcp: get_ticket includes the latest message of a thread longer than 30 messages", async () => {
     const testEnv = makeTestEnv();
@@ -1136,6 +1232,8 @@ describe("audit: workflows", () => {
       ["Pangram", alphabet.toUpperCase()],
       // Lower case of this letter is two characters.
       ["\u0130stanbul", "Opening hours"],
+      // So is the last letter of this word, depending on where it stands.
+      ["\u03A3\u039F\u03A6\u039F\u03A3", "\u03C3\u03BF\u03C6\u03CC\u03C2"],
     ] as const) {
       const res = await ctx.send("POST", "/api/knowledge-base", {
         title,
@@ -1173,6 +1271,14 @@ describe("audit: workflows", () => {
     expect(await search("cr\u00E8me BR\u00DBL\u00C9E")).toEqual(["\u00C9clair"]);
     expect(await search(alphabet)).toEqual(["Pangram"]);
     expect(await search("\u0130STANBUL")).toEqual(["\u0130stanbul"]);
+    for (const wise of [
+      "\u03A3\u039F\u03A6\u039F\u03A3",
+      "\u03C3\u03BF\u03C6\u03BF\u03C2",
+      "\u03C3\u03BF\u03C6\u03BF\u03C3",
+      "\u03C3\u03BF\u03C6\u03CC\u03C2",
+    ]) {
+      expect(await search(wise)).toEqual(["\u03A3\u039F\u03A6\u039F\u03A3"]);
+    }
     expect(await search("100%")).toEqual(["Discount"]);
     expect(await search("save%today")).toEqual([]);
     // The separator between the searched columns cannot be matched across.

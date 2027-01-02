@@ -223,7 +223,11 @@ class TicketDraft {
   }
 }
 
-onPurgeClientState(() => openDrafts.forEach((draft) => draft.destroy()));
+let purgeCount = 0;
+onPurgeClientState(() => {
+  purgeCount += 1;
+  openDrafts.forEach((draft) => draft.destroy());
+});
 
 interface UseDraftResult extends DraftState {
   readonly setBody: (body: string, bodyFormat?: BodyFormat) => void;
@@ -235,12 +239,18 @@ interface UseDraftResult extends DraftState {
 export function useDraft({ ticketId }: { readonly ticketId: string }): UseDraftResult {
   const draft = useMemo(() => TicketDraft.for(ticketId), [ticketId]);
   const state = useSyncExternalStore(draft.subscribe, draft.getState);
+  const purgesSoFar = purgeCount;
   return {
     ...state,
     setBody: draft.setBody,
     setKind: draft.setKind,
     retry: draft.save,
-    // Looked up again because the agent may have left this ticket and reopened it meanwhile.
-    clear: (sentBody) => TicketDraft.for(ticketId).clear(sentBody),
+    // Looked up again because the agent may have left this ticket and reopened it meanwhile. After a
+    // sign-out the draft on the server may be somebody else's.
+    clear: async (sentBody) => {
+      if (purgesSoFar === purgeCount) {
+        await TicketDraft.for(ticketId).clear(sentBody);
+      }
+    },
   };
 }

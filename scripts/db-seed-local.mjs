@@ -57,6 +57,7 @@ const MIN_SEARCH_WORD_LENGTH = 2;
 const MAX_SEARCH_WORD_LENGTH = 64;
 
 const UNICODE_WORD_REGEX = /[\p{L}\p{M}\p{N}]+/gu;
+const PUBLIC_WORD_MARK = "\uE000";
 const HAS_LETTER_OR_NUMBER_REGEX = /[\p{L}\p{N}]/u;
 const HEX_ONLY_REGEX = /^[0-9a-fA-F]+$/;
 
@@ -423,7 +424,7 @@ async function createSeedCrypto(seedEnv) {
           word.length <= MAX_SEARCH_WORD_LENGTH &&
           HAS_LETTER_OR_NUMBER_REGEX.test(word)
         ) {
-          seen.add(word);
+          seen.add(PUBLIC_WORD_MARK + word); // No seeded message is an internal note.
           if (seen.size >= MAX_SEARCH_UNIQUE_WORDS) {
             break;
           }

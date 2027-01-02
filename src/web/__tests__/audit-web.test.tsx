@@ -14,13 +14,13 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef, useState, type ReactElement, type ReactNode } from "react";
+import { createRef, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useConversation } from "../hooks/useConversation";
 import { useDraft } from "../hooks/useDraft";
 import { useInboxShortcuts } from "../hooks/useInboxShortcuts";
-import { api } from "../lib/api";
+import { api, UNAUTHENTICATED_EVENT } from "../lib/api";
 import { createAppQueryClient, purgeAllClientState } from "../lib/queryClient";
 import { AutomationsPage } from "../pages/AutomationsPage";
 import { CustomerDetailSheet } from "../pages/CustomerDetailSheet";
@@ -564,6 +564,27 @@ describe("composer drafts", () => {
     open();
     await send();
     expect(sent[1]).not.toBe(sent[0]);
+  });
+
+  it("a reply that arrives after signing out leaves the next agent's draft alone", async () => {
+    const calls = mockFetch((c) => (c.url.endsWith("/draft") ? json({ draft: null }) : undefined));
+    const answer = deferred<undefined>();
+    const onSend = vi.fn(() => answer.promise);
+    const view = render(
+      <Providers>
+        <Composer orgId={ORG_ID} ticketId="tkt_late" customerName="Jane" onSendMessage={onSend} />
+      </Providers>,
+    );
+    await screen.findByRole("button", { name: "Bold" });
+    await wait(50);
+    typeInEditor("On its way");
+    fireEvent.click(screen.getByRole("button", { name: /Send reply/ }));
+    await waitFor(() => expect(onSend).toHaveBeenCalled());
+    await act(() => purgeAllClientState(createAppQueryClient()));
+    view.unmount();
+    answer.resolve(undefined);
+    await wait(50);
+    expect(calls.filter((c) => c.method === "DELETE")).toEqual([]);
   });
 });
 
@@ -1484,6 +1505,40 @@ describe("routes", () => {
       </Providers>,
     );
     await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent("/login"));
+  });
+
+  it("remembers the page when a session expires, but not when the agent signs out", async () => {
+    mockFetch(() => undefined);
+    const visited: string[] = [];
+    function Trail(): null {
+      const { pathname, search } = useLocation();
+      useEffect(() => void visited.push(pathname + search), [pathname, search]);
+      return null;
+    }
+    const open = () => {
+      visited.length = 0;
+      return render(
+        <Providers path="/team">
+          <Trail />
+          <AppRoutes />
+        </Providers>,
+      );
+    };
+    const expired = open();
+    await screen.findByRole("navigation", { name: "Primary" });
+    act(() => void window.dispatchEvent(new CustomEvent(UNAUTHENTICATED_EVENT)));
+    await screen.findByRole("heading", { name: "Sign in to Rezolv" });
+    expect(visited).toEqual(["/team", "/login?next=%2Fteam"]);
+    expired.unmount();
+
+    open();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Account menu for/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Sign out" }));
+    // A request cut off by the sign-out.
+    act(() => void window.dispatchEvent(new CustomEvent(UNAUTHENTICATED_EVENT)));
+    await screen.findByRole("heading", { name: "Sign in to Rezolv" });
+    expect(visited).toEqual(["/team", "/login"]);
   });
 
   it("opens an agent's settings on a section the agent may read", async () => {

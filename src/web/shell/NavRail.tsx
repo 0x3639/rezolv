@@ -59,10 +59,9 @@ export function NavRail({
     }
   };
 
-  const handleSignOut = async (): Promise<void> => {
+  const handleSignOut = (): void => {
     onCloseMobile();
-    await logout();
-    navigate("/login", { replace: true });
+    void logout();
   };
 
   return (
@@ -211,7 +210,7 @@ export function NavRail({
               </span>
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem danger onSelect={() => void handleSignOut()}>
+            <DropdownMenuItem danger onSelect={handleSignOut}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
                 <LogOut size={14} aria-hidden="true" />
                 Sign out

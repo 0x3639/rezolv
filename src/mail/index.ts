@@ -29,7 +29,7 @@ export {
   type OutboundMailEnvelopeAttachmentRef,
 } from "./outbound";
 
-export { handleInboundEmail, processInboundMailEvent } from "./inbound";
+export { handleInboundEmail, processInboundMailEvent, readStagedMailAuthors } from "./inbound";
 
 export {
   applyNormalizedDeliveryEvent,

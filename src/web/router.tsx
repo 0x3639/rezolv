@@ -158,6 +158,10 @@ function RequireAuth(): ReactElement {
     );
   }
 
+  if (status === "signed_out") {
+    return <Navigate to="/login" replace />;
+  }
+
   if (status !== "authenticated") {
     const nextTarget = `${location.pathname}${location.search}`;
     const loginPath =
