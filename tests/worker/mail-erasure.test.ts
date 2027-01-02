@@ -406,11 +406,10 @@ describe("inbound mail, erasure and key rotation halfway through", () => {
                   { keyring: k1 },
                 );
                 expect((await loadErasure(org))!.status).toBe("completed");
-                // A consumer that looks for the mail holds the event, if it still exists.
-                await env.DB.prepare("UPDATE inbound_mail_events SET lease_until = ? WHERE id = ?")
-                  .bind(Date.now() + 60_000, key.id)
-                  .run();
-                return target.put(...args);
+                const stored = await target.put(...args);
+                // A consumer comes before the handler has refused the mail.
+                await process(k1, key.id, Date.now() + 2_000);
+                return stored;
               };
             }
             return typeof value === "function" ? (value.bind(target) as unknown) : value;

@@ -177,8 +177,10 @@ export function createMailRecoveryRoutes(deps: MailRecoveryRoutesDeps = {}): Hon
     const failedRows = (table: string, columns: string) =>
       d1
         .prepare(
+          // Mail that is arriving right now is `processing` and counts as failed until it is stored.
           `SELECT ${columns} FROM ${table}
-           WHERE organization_id = ? AND (status = 'failed' OR terminal_reason IS NOT NULL)
+           WHERE organization_id = ?
+             AND (status = 'failed' OR (terminal_reason IS NOT NULL AND status <> 'processing'))
            ORDER BY updated_at DESC, id DESC
            LIMIT 50`,
         )

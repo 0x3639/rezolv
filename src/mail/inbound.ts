@@ -231,7 +231,8 @@ class LeaseLostError extends Error {}
  * 4. On R2 staging failure, persists `status = 'failed', terminal_reason = 'staging_failed'` BEFORE rethrowing
  *    so cron dispatch never enters a 6-attempt retry storm against a missing object.
  * 5. Marks `status = 'staged'` and enqueues `{ eventId }` onto `INBOUND_MAIL_QUEUE`, or refuses the mail
- *    if storing it took longer than `INBOUND_STAGING_LEASE_MS`.
+ *    if storing it took longer than `INBOUND_STAGING_LEASE_MS`. Until then the event counts as
+ *    `staging_failed`, so that no consumer takes up a mail that was never accepted.
  */
 export async function handleInboundEmail(
   message: ForwardableEmailMessage,
@@ -267,7 +268,6 @@ export async function handleInboundEmail(
 
   const now = () => opts.nowMs ?? Date.now();
   const receivedAt = now();
-  const leaseUntil = receivedAt + INBOUND_STAGING_LEASE_MS;
   const organizationId = inbox.organization_id;
   const eventId = generateId(ID_PREFIXES.inboundMailEvent);
   const stagingObjectKey = `_mail-staging/${eventId}.eml`;
@@ -277,9 +277,9 @@ export async function handleInboundEmail(
     .prepare(
       `INSERT INTO inbound_mail_events (
          id, inbox_id, organization_id, staging_object_key, envelope_from, envelope_to, status,
-         attachment_cursor, attempts, lease_until, dispatch_until, next_attempt_at, generation,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'processing', 0, 0, ?, 0, 0, 1, ?, ?)`,
+         terminal_reason, attachment_cursor, attempts, lease_until, dispatch_until, next_attempt_at,
+         generation, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'processing', 'staging_failed', 0, 0, ?, 0, 0, 1, ?, ?)`,
     )
     .bind(
       eventId,
@@ -288,7 +288,7 @@ export async function handleInboundEmail(
       stagingObjectKey,
       message.from?.trim() ?? "",
       recipient.raw,
-      leaseUntil,
+      receivedAt + INBOUND_STAGING_LEASE_MS,
       receivedAt,
       receivedAt,
     )
@@ -333,15 +333,15 @@ export async function handleInboundEmail(
     throw error;
   }
 
-  // Once the lease has run out, a consumer may have given the mail up for lost, or an erasure may
-  // have finished without it. Then it must not come back, and its sender has to send it again.
+  // Once the lease has run out, an erasure may have finished without this mail. Then it must not come
+  // back, and its sender has to send it again.
   const { meta } = await d1
     .prepare(
       `UPDATE inbound_mail_events
-       SET status = 'staged', lease_until = 0, updated_at = ?1
-       WHERE id = ?2 AND status = 'processing' AND lease_until = ?3 AND lease_until > ?1`,
+       SET status = 'staged', terminal_reason = NULL, lease_until = 0, updated_at = ?1
+       WHERE id = ?2 AND status = 'processing' AND lease_until > ?1`,
     )
-    .bind(now(), eventId, leaseUntil)
+    .bind(now(), eventId)
     .run();
   if (meta.changes === 0) {
     await env.ATTACHMENTS.delete(stagingObjectKey);

@@ -1530,6 +1530,13 @@ describe("Audit: mail", () => {
               nowMs: t0 + 2 * MIN,
             });
             early = res.outcome;
+            const list = await recoveryApp(t0).fetch(
+              new Request("https://rezolv.help/api/mail-recovery", {
+                headers: { Cookie: tenant.adminCookieHeader },
+              }),
+              { ...env, PUBLIC_RATE_LIMIT: createMockRateLimit(true) } as Env,
+            );
+            expect(await list.json()).toMatchObject({ inboundEvents: [] });
             return target.put(...args);
           };
         }
@@ -1555,7 +1562,7 @@ describe("Audit: mail", () => {
       { nowMs: t0 },
     );
     expect(staged.accepted).toBe(true);
-    expect(early).toBe("leased_by_other");
+    expect(early).toBe("already_terminal");
     const later = await processInboundMailEvent(inboundEnv(), env.DB, keyring, staged.eventId!, {
       nowMs: t0 + 3 * MIN,
     });
