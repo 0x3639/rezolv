@@ -409,6 +409,8 @@ describe("format utilities", () => {
     expect(validateAttachmentFile({ name: "xss.svg", size: 200, type: "image/svg+xml" }).ok).toBe(
       false,
     );
+    expect(validateAttachmentFile({ name: ".svg", size: 200, type: "" }).ok).toBe(false);
+    expect(validateAttachmentFile({ name: "README", size: 200, type: "" }).ok).toBe(true);
     expect(
       validateAttachmentFile({ name: "payload.html", size: 200, type: "application/octet-stream" })
         .ok,

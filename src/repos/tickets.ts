@@ -396,32 +396,45 @@ async function toListItem(
   return { ...ticket, customerName: customer.name };
 }
 
-/** Selects tickets for a list, with the name of the customer each one belongs to. */
+/**
+ * Selects tickets for a list, with the name of the customer each one belongs to. The names are looked
+ * up for the tickets of the page only, not for every ticket that matches.
+ */
 function ticketListQuery(
   d1: D1Database,
   conditions: string,
   params: readonly SqlValue[],
-  updatedAt = "t.updated_at",
+  { updatedAt = "t.updated_at", index = "" } = {},
 ) {
   return query<TicketListRow>(
     d1,
     `SELECT ${TICKET_COLUMNS}, c.name AS customer_name
-     FROM tickets t
+     FROM (
+       SELECT ${TICKET_COLUMNS}
+       FROM tickets t ${index}
+       WHERE ${conditions}
+       ORDER BY ${updatedAt} DESC, t.id DESC
+       LIMIT ?
+     ) t
      LEFT JOIN customers c ON c.id = t.customer_id AND c.organization_id = t.organization_id
-     WHERE ${conditions}
-     ORDER BY ${updatedAt} DESC, t.id DESC
-     LIMIT ?`,
+     ORDER BY t.updated_at DESC, t.id DESC`,
     ...params,
   );
 }
 
-/** Queues of few tickets, which are found through their assignee or status and then sorted. */
-const NARROW_QUEUES: ReadonlySet<TicketQueue> = new Set([
-  "overdue",
-  "due_soon",
-  "unassigned",
-  "mine",
-]);
+/** Queues of a few active tickets among many. */
+const ACTIVE_QUEUES: ReadonlySet<TicketQueue> = new Set(["overdue", "due_soon", "unassigned"]);
+
+/**
+ * How to find the tickets of a list. SQLite has no statistics, and left to itself would walk all
+ * tickets in list order to find the few that match, or read the closed ones too.
+ */
+function ticketListPlan(queue: TicketQueue, options: ListTicketsOptions) {
+  if (queue === "mine" || options.assignedUserId || options.customerId) {
+    return { updatedAt: "+t.updated_at" };
+  }
+  return ACTIVE_QUEUES.has(queue) ? { index: "INDEXED BY tickets_org_status_updated_idx" } : {};
+}
 
 /** Selects those of the given tickets the principal may see. */
 function scopedTicketsQuery(d1: D1Database, principal: Principal, ticketIds: readonly string[]) {
@@ -497,17 +510,16 @@ export async function listTickets(
 ): Promise<PaginatedResponse<TicketListItem>> {
   const limit = clampPaginationLimit(options.limit, 30, 50);
   const queue = options.queue ?? "all";
-  // Without the unary plus SQLite would walk all tickets in list order to find the few that match.
-  const updatedAt =
-    NARROW_QUEUES.has(queue) || options.assignedUserId || options.customerId
-      ? "+t.updated_at"
-      : "t.updated_at";
+  const plan = ticketListPlan(queue, options);
   const clauses: SqlCondition[] = [
     { sql: "t.organization_id = ?", params: [principal.organizationId] },
     // Filtering by an inbox outside this scope yields an empty list; it never leaks existence.
     buildTicketInboxClause(principal, "t"),
     buildTicketQueueClause(queue, principal, options.nowMs ?? Date.now(), "t"),
-    buildKeysetClause(decodeKeysetCursor(options.cursor), `${updatedAt}, t.id`),
+    buildKeysetClause(
+      decodeKeysetCursor(options.cursor),
+      `${plan.updatedAt ?? "t.updated_at"}, t.id`,
+    ),
   ];
   const addFilter = (sql: string, value: string | undefined) => {
     if (value) {
@@ -532,7 +544,7 @@ export async function listTickets(
     d1,
     clauses.map((clause) => clause.sql).join(" AND "),
     [...clauses.flatMap((clause) => clause.params), limit + 1],
-    updatedAt,
+    plan,
   ).all<TicketListRow>();
   const { rows, ...page } = buildKeysetPage(results, limit, (row) => ({
     sortKey: row.updated_at,
@@ -1259,20 +1271,12 @@ export async function snoozeTicket(
     }
     assertVersion(before, input.version);
     const context = parseWriteContext(op.organizationId, found);
-    const snooze = planSnooze(before, until, op.nowMs);
-    const bankedMs = snooze.snoozedTotalMs - before.snoozedTotalMs;
-    const postpone = (dueAt: number | null) => (dueAt === null ? null : dueAt + bankedMs);
     const change = planTicketChange(
       before,
       {
-        ...snooze,
+        ...planSnooze(before, until, op.nowMs),
         ...(reason !== undefined ? { snoozeReason: reason?.trim() || null } : {}),
-        firstResponseDueAt: postpone(before.firstResponseDueAt),
-        resolutionDueAt: postpone(before.resolutionDueAt),
-        nextSlaDueAt: postpone(before.nextSlaDueAt),
-        slaState: before.slaState === "none" ? "none" : "ok",
       },
-      // The policies may have changed since; a snooze only pauses the targets the ticket has.
       null,
       op.nowMs,
     );
@@ -1733,6 +1737,13 @@ async function afterTagChange(
   await refreshSearch(op, ticket.id);
 }
 
+function ticketTagLink(organizationId: string, ticketId: string, tagId: string): SqlCondition {
+  return {
+    sql: "organization_id = ? AND ticket_id = ? AND tag_id = ?",
+    params: [organizationId, ticketId, tagId],
+  };
+}
+
 /**
  * Attaches a tag (by `tagId` or auto-creating by normalized `name`) to an in-scope ticket
  * and refreshes its FTS5 search index.
@@ -1771,10 +1782,19 @@ export async function addTicketTag(
     (await ensureTag(d1, organizationId, name ?? "", input.color ?? DEFAULT_TAG_COLOR, op.nowMs));
 
   const rows = new TicketRows();
-  rows.add("ticket_tags", ticket, { organizationId, ticketId, tagId: id });
+  // First: the guard holds only until the tag is attached.
   addActivity(op, rows, ticket, "ticket.tag_added", { tagId: id });
-  await d1.batch(rows.inserts(d1));
-  await afterTagChange(op, env, ticket);
+  rows.add("ticket_tags", ticket, { organizationId, ticketId, tagId: id });
+  const link = ticketTagLink(organizationId, ticketId, id);
+  const [logged] = await d1.batch(
+    rows.inserts(d1, {
+      sql: `NOT EXISTS (SELECT 1 FROM ticket_tags WHERE ${link.sql})`,
+      params: link.params,
+    }),
+  );
+  if (getChangedRowCount(logged) > 0) {
+    await afterTagChange(op, env, ticket);
+  }
   return { id, name: tag.name, color };
 }
 
@@ -1795,10 +1815,7 @@ export async function removeTicketTag(
   const { results } = await scopedTicketsQuery(d1, principal, [ticketId]).all<TicketRow>();
   const ticket = await requireTicket(keyring, principal, results[0]);
 
-  const link: SqlCondition = {
-    sql: "organization_id = ? AND ticket_id = ? AND tag_id = ?",
-    params: [organizationId, ticketId, tagId],
-  };
+  const link = ticketTagLink(organizationId, ticketId, tagId);
   const rows = new TicketRows();
   addActivity(op, rows, ticket, "ticket.tag_removed", { tagId });
   const [logged] = await d1.batch([

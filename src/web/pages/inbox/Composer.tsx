@@ -24,6 +24,7 @@ import { createId, userLanguage } from "../../lib/browser";
 import { cn } from "../../lib/cn";
 import { formatBytes, formatTimeHHMM } from "../../lib/format";
 import { AI_PROVIDER_LABELS } from "../../lib/labels";
+import { onPurgeClientState } from "../../lib/queryClient";
 import { useToast } from "../../providers/ToastProvider";
 import type {
   AiProviderKind,
@@ -59,6 +60,7 @@ type AiAction = "draft" | "summarize" | "translate";
  * survive switching tickets before trying again.
  */
 const failedSends = new Map<string, { readonly content: string; readonly id: string }>();
+onPurgeClientState(() => failedSends.clear());
 
 function clientMessageIdFor(ticketId: string, content: string): string {
   const failed = failedSends.get(ticketId);
@@ -181,7 +183,7 @@ function TicketComposer({
     setEditorText(null);
     setBeforeTranslation(null);
     uploads.clear();
-    await draft.clear();
+    await draft.clear(draft.body);
   };
 
   useImperativeHandle(ref, () => ({

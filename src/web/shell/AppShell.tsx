@@ -7,6 +7,7 @@ import { useChords } from "../hooks/useChords";
 import { useIdlePreload } from "../hooks/useIdlePreload";
 import { cn } from "../lib/cn";
 import { lazyNamed } from "../lib/lazyNamed";
+import { useToast } from "../providers/ToastProvider";
 import { MobileNav } from "./MobileNav";
 import { NavRail } from "./NavRail";
 import { ariaCurrentPage } from "./navigation";
@@ -18,16 +19,24 @@ const CommandPalette = lazyNamed(loadCommandPalette, "CommandPalette");
 export function AppShell(): ReactElement {
   const { pathname } = useLocation();
   const navigate = useNavigate();
+  const toast = useToast();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // null until first opened: the palette is neither loaded nor mounted before that.
   const [paletteOpen, setPaletteOpen] = useState<boolean | null>(null);
 
   useIdlePreload(loadCommandPalette);
 
+  // Loaded before it is mounted: a download that fails while mounting would take down the shell.
+  const openPalette = () =>
+    void loadCommandPalette().then(
+      () => setPaletteOpen(true),
+      () => toast.error("Could not load the command palette. Please try again."),
+    );
+
   useChords({
     enabled: !mobileMenuOpen,
     onNavigate: (path) => void navigate(path),
-    onOpenCommandPalette: () => setPaletteOpen(true),
+    onOpenCommandPalette: openPalette,
   });
 
   useEffect(() => {
@@ -57,7 +66,7 @@ export function AppShell(): ReactElement {
       <NavRail
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenCommandPalette={openPalette}
       />
 
       <main

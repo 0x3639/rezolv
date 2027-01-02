@@ -25,6 +25,7 @@ import {
   utf8Encode,
   type Keyring,
 } from "../../src/crypto";
+import type { MaintenanceTaskRow } from "../../src/cron/maintenance";
 import { enableForeignKeys } from "../../src/db/d1-helpers";
 import type { Env } from "../../src/env";
 import { processOutboundMailJob } from "../../src/mail";
@@ -1088,6 +1089,66 @@ describe("audit: data (cron, backups, privacy, rotation)", () => {
         trackingCtx().ctx,
       );
       expect(await rowExists("inbound_mail_events", eventId)).toBe(true);
+    });
+
+    it("S2: no raw mail is left without its row when R2 fails in the middle of a sweep", async () => {
+      const org = await seedOrg();
+      const now = Date.now();
+      const keys: string[] = [];
+      for (const name of ["a", "b", "c"]) {
+        const id = generateId(ID_PREFIXES.inboundMailEvent);
+        const key = `_mail-staging/${name}-${id}.eml`;
+        keys.push(key);
+        await env.ATTACHMENTS.put(key, "From: a@example.com\r\n\r\nhello");
+        await env.DB.prepare(
+          `INSERT INTO inbound_mail_events (id, inbox_id, organization_id, staging_object_key, envelope_to, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'support@rezolv.help', 'processing', ?, ?)`,
+        )
+          .bind(id, org.inboxId, org.orgId, key, now, now)
+          .run();
+      }
+      let failsNext = false;
+      const bucket = {
+        // One object per page, so that the sweep needs several slices.
+        list: (options: R2ListOptions) => env.ATTACHMENTS.list({ ...options, limit: 1 }),
+        delete: async (objects: string | string[]) => {
+          if (failsNext) {
+            failsNext = false;
+            throw new Error("delete: internal error (10001)");
+          }
+          return env.ATTACHMENTS.delete(objects);
+        },
+      } as unknown as R2Bucket;
+
+      const taskId = await seedTask("staging", null);
+      const at = now + 2 * 3_600_000;
+      for (let slice = 0; slice < 12; slice++) {
+        const task = await env.DB.prepare("SELECT * FROM maintenance_tasks WHERE id = ?")
+          .bind(taskId)
+          .first<MaintenanceTaskRow>();
+        if (task?.status !== "pending") break;
+        await processMaintenanceTask(buildTestEnv(), env.DB, bucket, ring(RING_K1), task, at).catch(
+          () => undefined,
+        );
+        if (slice === 0) {
+          // The mails are finished only after the sweep has passed the first object.
+          await env.DB.prepare(
+            "UPDATE inbound_mail_events SET status = 'completed' WHERE organization_id = ?",
+          )
+            .bind(org.orgId)
+            .run();
+          failsNext = true;
+        }
+      }
+      for (const key of keys) {
+        const row = await env.DB.prepare(
+          "SELECT id FROM inbound_mail_events WHERE staging_object_key = ?",
+        )
+          .bind(key)
+          .first();
+        const isOrphan = row === null && (await env.ATTACHMENTS.head(key)) !== null;
+        expect({ key, isOrphan }).toEqual({ key, isOrphan: false });
+      }
     });
   });
 

@@ -2126,7 +2126,10 @@ describe("Phase 4b — Cron Engine <=35 D1 Queries/Tick, Maintenance Queue Route
       expect(
         details.some(
           (d) =>
-            d !== "SCAN CONSTANT ROW" && !/^SCAN\s+json_each\b/i.test(d) && /\bSCAN\b/i.test(d),
+            d !== "SCAN CONSTANT ROW" &&
+            // Derived tables hold what the queries inside them found, which are checked as well.
+            !/^SCAN\s+(json_each\b|\(subquery-\d+\)$)/i.test(d) &&
+            /\bSCAN\b/i.test(d),
         ),
         `Live cron SELECT performed table SCAN!\nSQL: ${captured.sql}\nPlan: ${planText}`,
       ).toBe(false);

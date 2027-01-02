@@ -31,6 +31,7 @@ import {
   planStatusChange,
   slaContextQueries,
   type SlaContext,
+  type SlaDeadlines,
 } from "./sla-targets";
 import {
   deriveTicketEvents,
@@ -121,7 +122,7 @@ export const automationActionsListSchema = z
   .min(1)
   .max(MAX_AUTOMATION_ACTIONS);
 
-export interface ApplyAutomationsTicket {
+export interface ApplyAutomationsTicket extends SlaDeadlines {
   readonly id: string;
   readonly number?: number;
   readonly inboxId: string | null;
@@ -591,7 +592,7 @@ export async function applyAutomations<T extends ApplyAutomationsTicket>(
 
     const ticketUpdates: D1PreparedStatement[] = [];
     if (Object.keys(changes).length > 0) {
-      if ("priority" in changes || "status" in changes || "snoozedUntil" in changes) {
+      if ("priority" in changes || "status" in changes) {
         const targets = computeContextSlaTargets(refs.sla, next, nowMs);
         changes = { ...changes, ...targets };
         next = { ...next, ...targets };

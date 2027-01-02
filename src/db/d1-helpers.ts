@@ -71,6 +71,14 @@ export function isUniqueConstraintError(err: unknown, columnOrConstraint?: strin
 }
 
 /**
+ * D1 batches cannot branch, so a guarded write yields NULL for a NOT NULL column when its
+ * precondition no longer holds. That aborts and rolls back the whole batch, which this detects.
+ */
+export function isGuardAbort(err: unknown): boolean {
+  return /NOT NULL constraint failed/i.test(collectErrorMessages(err));
+}
+
+/**
  * Rows of one `d1.batch()` result; a batch of mixed statements cannot be typed as a whole.
  */
 export function resultRows<T>(result: D1Result | undefined): readonly T[] {

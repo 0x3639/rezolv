@@ -6,6 +6,7 @@ import {
   decryptRow,
   indexSearchContent,
   resolveSearchEncryptionMode,
+  utf8Encode,
   type Keyring,
   type SearchEncryptionMode,
 } from "../crypto";
@@ -24,11 +25,34 @@ export interface SearchTicketIdsResult {
 const TICKET_NUMBER_QUERY_RE = /^#?(\d{1,12})$/;
 const MAX_SEARCH_RESULT_LIMIT = 100;
 const MAX_INDEXED_MESSAGES_PER_TICKET = 200;
+/** Length of the stored (encrypted) bodies; keeps a batch of long threads within a Worker's memory. */
+const MAX_INDEXED_CHARS_PER_TICKET = 1_000_000;
+/** Well below the 2 MB that D1 accepts as one string. */
+const MAX_DOCUMENTS_PAYLOAD_BYTES = 1_500_000;
 
 interface SearchDocument {
   readonly ticketId: string;
   /** Output of `indexSearchContent`; empty when nothing may be indexed. */
   readonly content: string;
+}
+
+/** JSON lists of `[ticketId, content]`, as few as their size allows. */
+function documentPayloads(documents: readonly SearchDocument[]): string[] {
+  const payloads: string[] = [];
+  let group: string[] = [];
+  let groupBytes = 0;
+  for (const { ticketId, content } of documents) {
+    const item = JSON.stringify([ticketId, content]);
+    const bytes = utf8Encode(item).byteLength + 1;
+    if (group.length > 0 && groupBytes + bytes > MAX_DOCUMENTS_PAYLOAD_BYTES) {
+      payloads.push(`[${group.join(",")}]`);
+      group = [];
+      groupBytes = 0;
+    }
+    group.push(item);
+    groupBytes += bytes;
+  }
+  return group.length > 0 ? [...payloads, `[${group.join(",")}]`] : payloads;
 }
 
 /**
@@ -41,11 +65,10 @@ async function writeSearchDocuments(
   organizationId: string,
   documents: readonly SearchDocument[],
 ): Promise<void> {
-  const payload = JSON.stringify(documents.map((doc) => [doc.ticketId, doc.content]));
   const mappedDocuments = `json_each(?) doc
     CROSS JOIN ticket_search_rowid_map map
       ON map.organization_id = ? AND map.ticket_id = doc.value ->> 0`;
-  await d1.batch([
+  const statements = documentPayloads(documents).flatMap((payload) => [
     query(
       d1,
       `INSERT INTO ticket_search_rowid_map (organization_id, ticket_id)
@@ -70,6 +93,9 @@ async function writeSearchDocuments(
       organizationId,
     ),
   ]);
+  if (statements.length > 0) {
+    await d1.batch(statements);
+  }
 }
 
 /**
@@ -136,18 +162,24 @@ export async function refreshTicketSearchDocument(
     ),
     messages: query<{ id: string; ticket_id: string; body_text: string; created_at: number }>(
       d1,
-      // Seeks each ticket's newest messages, so a long thread costs no more than the limit.
+      // Seeks each ticket's newest messages, so a long thread costs no more than the limits.
       `SELECT m.id, m.ticket_id, m.body_text, m.created_at
        FROM json_each(?)
        CROSS JOIN messages m ON m.id IN (
-         SELECT id FROM messages
-         WHERE organization_id = ? AND ticket_id = json_each.value
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?
+         SELECT id FROM (
+           SELECT id, chars, SUM(chars) OVER (ORDER BY created_at DESC, id DESC) AS total
+           FROM (
+             SELECT id, created_at, length(body_text) AS chars FROM messages
+             WHERE organization_id = ? AND ticket_id = json_each.value
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?
+           )
+         ) WHERE total - chars < ?
        )`,
       ids,
       organizationId,
       MAX_INDEXED_MESSAGES_PER_TICKET,
+      MAX_INDEXED_CHARS_PER_TICKET,
     ),
   });
   // The index holds a limited number of words, and the newest messages come first.

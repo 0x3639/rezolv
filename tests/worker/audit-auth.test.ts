@@ -480,17 +480,18 @@ describe("audit: auth, organization and API keys", () => {
     // The old key is still live.
     expect((await call("GET", "/v1/tickets", { bearer: oldKey })).status).toBe(200);
 
-    const res = await call("GET", "/organization/api-keys?limit=100", { jar: owner.jar });
-    const body = (await res.json()) as {
-      items: { id: string }[];
-      nextCursor?: string | null;
-      hasMore?: boolean;
-    };
-    const reachable =
-      body.items.some((k) => k.id === oldest!.id) ||
-      body.hasMore === true ||
-      typeof body.nextCursor === "string";
-    expect(reachable).toBe(true);
+    const listed: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const query = new URLSearchParams({ limit: "100", ...(cursor ? { cursor } : {}) });
+      const res = await call("GET", `/organization/api-keys?${query}`, { jar: owner.jar });
+      expect(res.status).toBe(200);
+      const page = (await res.json()) as { items: { id: string }[]; nextCursor: string | null };
+      listed.push(...page.items.map((k) => k.id));
+      cursor = page.nextCursor;
+    } while (cursor !== null && listed.length < 500);
+    expect(listed).toContain(oldest!.id);
+    expect(new Set(listed).size).toBe(listed.length);
   });
 
   it("keeps the CSAT delay when satisfaction is toggled through organization settings", async () => {
@@ -534,5 +535,56 @@ describe("audit: auth, organization and API keys", () => {
     expect((await call("GET", "/v1/tickets", { bearer: key })).status).toBe(401);
     expect(await setDisabled(false)).toBe(200);
     expect((await call("GET", "/v1/tickets", { bearer: key })).status).toBe(200);
+  });
+
+  it("changes neither password nor workspace for a session revoked during the request", async () => {
+    const owner = await bootstrap();
+    const state = () =>
+      env.DB.prepare(
+        `SELECT password_hash AS hash,
+           (SELECT COUNT(*) FROM sessions) AS sessions,
+           (SELECT COUNT(*) FROM activity_logs
+            WHERE event_type IN ('auth.password_changed', 'auth.workspace_switched')) AS logged
+         FROM users WHERE id = ?`,
+      )
+        .bind(owner.userId)
+        .first<{ hash: string; sessions: number; logged: number }>();
+    const before = await state();
+    const sessions = await env.DB.prepare("SELECT * FROM sessions").all<Record<string, unknown>>();
+    const revoke = async () => void (await env.DB.prepare("DELETE FROM sessions").run());
+
+    const changed = await call("POST", "/auth/change-password", {
+      jar: owner.jar,
+      body: { currentPassword: PASSWORD, newPassword: "Another-Correct-Horse-2026!" },
+      env: makeTestEnv({
+        DB: interleaveAfterRead(env.DB, (sql) => sql.startsWith("SELECT password_hash"), revoke),
+      }),
+    });
+    expect(changed.status).toBe(401);
+    expect(changed.headers.getSetCookie()).toEqual([]);
+    expect(await state()).toEqual({ ...before, sessions: 0 });
+
+    const [row] = sessions.results;
+    await env.DB.prepare(
+      `INSERT INTO sessions (${Object.keys(row!).join(", ")})
+       VALUES (${Object.keys(row!)
+         .map(() => "?")
+         .join(", ")})`,
+    )
+      .bind(...Object.values(row!))
+      .run();
+    const switched = await call("POST", "/auth/switch-workspace", {
+      jar: owner.jar,
+      body: { organizationId: owner.orgId },
+      env: makeTestEnv({
+        DB: interleaveAfterRead(
+          env.DB,
+          (sql) => sql.includes("m.organization_id = ? LIMIT 1"),
+          revoke,
+        ),
+      }),
+    });
+    expect(switched.status).toBe(401);
+    expect(await state()).toEqual({ ...before, sessions: 0 });
   });
 });

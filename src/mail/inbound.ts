@@ -1177,14 +1177,11 @@ async function runPostSteps(
       })
     : refreshSearch(ticket.id);
 
-  const record = {
-    ...camelRow(ticket),
-    snoozedUntil: null,
-    snoozeStartedAt: null,
-    slaBreachNotifiedAt: null,
-  };
+  let record;
   try {
-    await refreshTicketTargets(d1, organizationId, record, nowMs);
+    // On a retry an agent may have snoozed the ticket meanwhile, so its own fields count.
+    const stored = { ...camelRow(ticket), slaBreachNotifiedAt: null };
+    record = { ...stored, ...(await refreshTicketTargets(d1, organizationId, stored, nowMs)) };
   } finally {
     await search;
   }

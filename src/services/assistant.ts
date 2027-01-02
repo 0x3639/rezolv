@@ -281,7 +281,7 @@ const aiResponseSchema = z.object({
 
 interface AiOutput {
   readonly text: string;
-  /** The provider stopped at the token limit instead of at the end of its answer. */
+  /** The answer was longer than the token limit or `MAX_AI_OUTPUT_CHARS`, so its end is missing. */
   readonly cutOff: boolean;
 }
 
@@ -296,10 +296,13 @@ function readAiResponse(raw: unknown, maxTokens: number): AiOutput {
       502,
     );
   }
+  const answer = text.trim();
   return {
-    text: text.trim().slice(0, MAX_AI_OUTPUT_CHARS),
+    text: answer.slice(0, MAX_AI_OUTPUT_CHARS),
     cutOff:
-      choice?.finish_reason === "length" || (body?.usage?.completion_tokens ?? 0) >= maxTokens,
+      answer.length > MAX_AI_OUTPUT_CHARS ||
+      choice?.finish_reason === "length" ||
+      (body?.usage?.completion_tokens ?? 0) >= maxTokens,
   };
 }
 

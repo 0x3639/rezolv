@@ -93,7 +93,10 @@ export function TextField({
   );
 }
 
-type SearchInputProps = Omit<TextFieldProps, "label" | "hint" | "compact" | "addon" | "type">;
+type SearchInputProps = Omit<
+  TextFieldProps,
+  "label" | "hint" | "compact" | "addon" | "type" | "fieldStyle"
+>;
 
 /** Full-width search box with a magnifier; give it a label with `Field` or `sr-only` text. */
 export function SearchInput({ onChange, ...input }: SearchInputProps): ReactElement {
@@ -138,7 +141,6 @@ export function SecretField({
           variant="ghost"
           size="icon"
           aria-label={`${visible ? "Hide" : "Show"} ${secretName}`}
-          aria-pressed={visible}
           onClick={() => setVisible((prev) => !prev)}
         >
           <Icon size={16} aria-hidden="true" />

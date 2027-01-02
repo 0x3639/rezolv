@@ -5,8 +5,12 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import journal from "../../drizzle/migrations/meta/_journal.json";
 import { runScheduledMaintenance } from "../../src/cron/scheduler";
+import { createKeyring } from "../../src/crypto";
 import { enableForeignKeys } from "../../src/db/client";
+import { camelRow, type DbRow } from "../../src/db/rows";
 import type { Env } from "../../src/env";
+import type { TicketRecord } from "../../src/repos";
+import { applyAutomations } from "../../src/services/primitives";
 import { createApp } from "../../src/worker/app";
 
 const migrationSqlFiles = import.meta.glob("../../drizzle/migrations/*.sql", {
@@ -230,5 +234,38 @@ describe("snoozing and the SLA clock", () => {
       firstDueAfterMin: 300,
       dueAfterMin: 540,
     });
+  });
+
+  it("an automation's snooze only pauses the targets, too, and keeps the breach notice", async () => {
+    await alertOnBreach();
+    const { policy } = await call("POST", "/sla/policies", { name: "P", resolutionMinutes: 60 });
+    const id = await newTicket();
+    advance(3 * HOUR);
+    await tick();
+    await tick();
+    expect(await alerts(id)).toBe(1);
+    await call("POST", "/automations", {
+      name: "Sleep",
+      enabled: true,
+      conditions: [],
+      actions: [{ type: "snooze_minutes", value: 60 }],
+    });
+    const row = (await env.DB.prepare("SELECT * FROM tickets WHERE id = ?")
+      .bind(id)
+      .first<DbRow<TicketRecord>>())!;
+    await applyAutomations(env.DB, createKeyring(testEnv), {
+      organizationId: row.organization_id,
+      eventKey: "test",
+      ticket: camelRow(row),
+      nowMs: now,
+    });
+    expect(await sla(id)).toMatchObject({ hasPolicy: 1, state: "ok", dueAfterMin: 60 });
+    advance(HOUR);
+    await tick();
+    await tick();
+    await tick();
+    expect(await sla(id)).toMatchObject({ state: "breached" });
+    expect(await alerts(id)).toBe(1);
+    expect(policy.id).toBeTruthy();
   });
 });

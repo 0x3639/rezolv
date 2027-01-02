@@ -13,10 +13,9 @@ import {
   ConfirmTargetDialog,
   EmptyState,
   FormError,
-  QueryError,
+  QueryView,
   SecretField,
   SelectField,
-  SkeletonLines,
   TextField,
   type BadgeTone,
 } from "../../../components/ui";
@@ -63,57 +62,49 @@ function WebhookDeliveriesPanel({ endpointId }: { readonly endpointId: string })
       }),
   });
 
-  if (!query.data) {
-    return (
-      <div style={{ paddingTop: "10px" }}>
-        {query.isError ? (
-          <QueryError title="Could not load deliveries" query={query} />
-        ) : (
-          <SkeletonLines lines={3} />
-        )}
-      </div>
-    );
-  }
-
-  if (query.data.items.length === 0) {
-    return (
-      <p className="field-hint" style={{ paddingTop: "10px" }}>
-        No delivery attempts recorded yet. Click Test to send a sample event.
-      </p>
-    );
-  }
-
   return (
-    <div className="table-scroll" style={{ marginTop: "10px" }}>
-      <table className="data-table" aria-label="Webhook delivery attempts">
-        <thead>
-          <tr>
-            <th scope="col">Event</th>
-            <th scope="col">Status</th>
-            <th scope="col">HTTP</th>
-            <th scope="col">Attempts</th>
-            <th scope="col">Updated</th>
-          </tr>
-        </thead>
-        <tbody>
-          {query.data.items.map((delivery) => (
-            <tr key={delivery.id}>
-              <td className="font-mono">{delivery.event}</td>
-              <td>
-                <Badge tone={DELIVERY_TONE[delivery.status]}>{delivery.status}</Badge>
-                {delivery.lastError ? (
-                  <div className="field-hint" style={{ color: "var(--badge-red-ink)" }}>
-                    {delivery.lastError}
-                  </div>
-                ) : null}
-              </td>
-              <td className="font-mono">{delivery.responseCode ?? "—"}</td>
-              <td>{delivery.attempts}</td>
-              <td>{formatDateTime(delivery.updatedAt)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div style={{ paddingTop: "10px" }}>
+      <QueryView query={query} errorTitle="Could not load deliveries" skeletonLines={3}>
+        {({ items }) =>
+          items.length === 0 ? (
+            <p className="field-hint">
+              No delivery attempts recorded yet. Click Test to send a sample event.
+            </p>
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table" aria-label="Webhook delivery attempts">
+                <thead>
+                  <tr>
+                    <th scope="col">Event</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">HTTP</th>
+                    <th scope="col">Attempts</th>
+                    <th scope="col">Updated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((delivery) => (
+                    <tr key={delivery.id}>
+                      <td className="font-mono">{delivery.event}</td>
+                      <td>
+                        <Badge tone={DELIVERY_TONE[delivery.status]}>{delivery.status}</Badge>
+                        {delivery.lastError ? (
+                          <div className="field-hint" style={{ color: "var(--badge-red-ink)" }}>
+                            {delivery.lastError}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="font-mono">{delivery.responseCode ?? "—"}</td>
+                      <td>{delivery.attempts}</td>
+                      <td>{formatDateTime(delivery.updatedAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        }
+      </QueryView>
     </div>
   );
 }

@@ -16,11 +16,7 @@ import {
   validatePasswordPolicy,
   verifyPasswordOrDecoy,
 } from "../crypto";
-import {
-  assertSingleRowChanged,
-  collectErrorMessages,
-  isUniqueConstraintError,
-} from "../db/d1-helpers";
+import { isGuardAbort, isUniqueConstraintError } from "../db/d1-helpers";
 import { resolveDeploymentMode, type Env } from "../env";
 import {
   assertSameOrigin,
@@ -255,14 +251,6 @@ async function limitD1(
   await checkD1RateLimit(c.env.DB, { key: await buildRateLimitKey(prefix, part), limit, windowMs });
 }
 
-/**
- * D1 batches cannot branch, so a guarded write yields NULL for a NOT NULL column when its
- * precondition no longer holds. That aborts and rolls back the whole batch, which this detects.
- */
-export function isGuardAbort(err: unknown): boolean {
-  return /NOT NULL constraint failed/i.test(collectErrorMessages(err));
-}
-
 /** Maps a unique violation on one of the named tables to its API error; other errors pass through. */
 function mapUniqueViolation(err: unknown, byTable: Readonly<Record<string, AppError>>): unknown {
   const match = Object.entries(byTable).find(([table]) => isUniqueConstraintError(err, table));
@@ -323,26 +311,47 @@ async function insertSession(
 }
 
 /** Replaces the tokens of the caller's session, optionally moving it to another workspace. */
-function rotateSession(
+async function rotateSession(
   c: Context<AppEnv>,
-  tokens: SessionTokens,
   session: SessionRecord,
   organizationId: string,
   now: number,
-): D1PreparedStatement {
-  return c.env.DB.prepare(
-    `UPDATE sessions
-     SET organization_id = ?, token_hash = ?, csrf_token_hash = ?, last_seen_at = ?, expires_at = ?
-     WHERE id = ? AND user_id = ?`,
-  ).bind(
-    organizationId,
-    tokens.tokenHash,
-    tokens.csrfTokenHash,
-    now,
-    now + SESSION_TTL_MS,
-    session.id,
-    session.userId,
-  );
+  writes: readonly D1PreparedStatement[],
+): Promise<void> {
+  const db = c.env.DB;
+  const tokens = await issueSessionTokens(c);
+  try {
+    await db.batch([
+      // Rolls everything back (`isGuardAbort`) if the session was revoked since the request began.
+      db
+        .prepare(
+          `UPDATE users
+           SET name = CASE WHEN EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND user_id = ?2)
+                 THEN name END
+           WHERE id = ?2`,
+        )
+        .bind(session.id, session.userId),
+      db
+        .prepare(
+          `UPDATE sessions
+           SET organization_id = ?, token_hash = ?, csrf_token_hash = ?, last_seen_at = ?,
+               expires_at = ?
+           WHERE id = ?`,
+        )
+        .bind(
+          organizationId,
+          tokens.tokenHash,
+          tokens.csrfTokenHash,
+          now,
+          now + SESSION_TTL_MS,
+          session.id,
+        ),
+      ...writes,
+    ]);
+  } catch (err: unknown) {
+    throw isGuardAbort(err) ? new UnauthorizedError("Session is no longer active.") : err;
+  }
+  sendSessionCookies(c, tokens);
 }
 
 function insertUser(
@@ -1225,9 +1234,7 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
       throw new ForbiddenError("You do not have an active membership in that workspace.");
     }
 
-    const tokens = await issueSessionTokens(c);
-    const [rotated] = await db.batch([
-      rotateSession(c, tokens, session, target.organization_id, Date.now()),
+    await rotateSession(c, session, target.organization_id, Date.now(), [
       auditStatement(
         c,
         { id: session.userId, name: session.userName },
@@ -1237,8 +1244,6 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
         { fromOrganizationId: session.organizationId },
       ),
     ]);
-    assertSingleRowChanged(rotated, () => new UnauthorizedError("Session is no longer active."));
-    sendSessionCookies(c, tokens);
 
     return c.json({ organization: toOrganization(target), role: target.role });
   });
@@ -1270,10 +1275,8 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
     }
 
     const passwordHash = await hashPassword(keyring, newPassword);
-    const tokens = await issueSessionTokens(c);
     const now = Date.now();
-    const [rotated] = await db.batch([
-      rotateSession(c, tokens, session, session.organizationId, now),
+    await rotateSession(c, session, session.organizationId, now, [
       db
         .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(passwordHash, now, session.userId),
@@ -1289,8 +1292,6 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
         { type: "user", id: session.userId },
       ),
     ]);
-    assertSingleRowChanged(rotated, () => new UnauthorizedError("Session is no longer active."));
-    sendSessionCookies(c, tokens);
 
     return c.json({ ok: true });
   });

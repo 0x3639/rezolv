@@ -114,8 +114,9 @@ async function cleanOrphanAttachments({ d1, r2, nowMs }: SliceContext): Promise<
 
 /** Deletes inbound mail events past their retention, then raw mail without an event. */
 async function cleanMailStaging({ d1, r2, task, nowMs }: SliceContext): Promise<SliceResult> {
-  // Rows go first: if R2 fails afterwards, the sweep below still finds the objects.
-  const deleted = await d1.batch<{ staging_object_key: string }>([
+  // Rows go first: if R2 fails afterwards, the sweep below still finds the objects. That needs a
+  // sweep from the start, so no rows are deleted once one has begun.
+  const deletions = [
     d1
       .prepare(
         `DELETE FROM inbound_mail_events
@@ -130,13 +131,14 @@ async function cleanMailStaging({ d1, r2, task, nowMs }: SliceContext): Promise<
          RETURNING staging_object_key`,
       )
       .bind(nowMs - OUTBOX_RETENTION_MS, MAINTENANCE_BATCH_SIZE),
-  ]);
+  ];
+  const deleted = task.cursor ? [] : await d1.batch<{ staging_object_key: string }>(deletions);
   const keys = deleted
     .flatMap(({ results }) => results.map((row) => row.staging_object_key))
     .filter((key) => key.startsWith(STAGING_PREFIX));
   const deletedObjects = await deleteR2Keys(r2, keys);
   if (deleted.some(({ results }) => results.length === MAINTENANCE_BATCH_SIZE)) {
-    return { processed: keys.length, deletedObjects, more: true, nextCursor: task.cursor };
+    return { processed: keys.length, deletedObjects, more: true, nextCursor: null };
   }
 
   const listed = await r2.list({

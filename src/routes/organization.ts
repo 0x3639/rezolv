@@ -12,7 +12,7 @@ import {
   isR2SsecEnabled,
   resolveSearchEncryptionMode,
 } from "../crypto";
-import { assertSingleRowChanged, isUniqueConstraintError } from "../db/d1-helpers";
+import { assertSingleRowChanged, isGuardAbort, isUniqueConstraintError } from "../db/d1-helpers";
 import { camelRow } from "../db/rows";
 import { resolveDeploymentMode } from "../env";
 import {
@@ -51,7 +51,6 @@ import {
 import {
   auditStatement,
   INVITATION_TTL_MS,
-  isGuardAbort,
   ONE_DAY_MS,
   parseEmailParts,
   parseJsonBody,

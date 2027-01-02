@@ -180,18 +180,21 @@ export function textSearchFilter(
   query: string,
 ): { readonly sql: string; readonly params: readonly string[] } {
   const needle = query.toLowerCase();
-  const folds = [...new Set(needle)]
-    .filter((char) => char > "\x7f")
-    .map((char) => [char.toUpperCase(), char] as const)
-    .filter(([upper, lower]) => upper !== lower)
-    .slice(0, MAX_FOLDED_LETTERS);
+  const folds = new Map<string, string>();
+  // The query's own letters as well: some fold to several characters, which lead back to no letter.
+  for (const char of needle + query) {
+    const [upper, lower] = [char.toUpperCase(), char.toLowerCase()];
+    if (char > "\x7f" && upper !== lower && !folds.has(upper) && folds.size < MAX_FOLDED_LETTERS) {
+      folds.set(upper, lower);
+    }
+  }
 
   // The separator keeps a query from matching across two columns.
-  const haystack = folds.reduce(
+  const haystack = [...folds].reduce(
     (sql) => `replace(${sql}, ?, ?)`,
     `lower(${columns.join(" || char(31) || ")})`,
   );
-  return { sql: `instr(${haystack}, ?) > 0`, params: [...folds.flat(), needle] };
+  return { sql: `instr(${haystack}, ?) > 0`, params: [...[...folds].flat(), needle] };
 }
 
 /** Filters, order and page size shared by the staff and the public article list. */

@@ -35,12 +35,20 @@ export function createAppQueryClient(): QueryClient {
   });
 }
 
+const purgeListeners: (() => void)[] = [];
+
+/** For state kept outside React and TanStack Query that belongs to the signed-in user. */
+export function onPurgeClientState(listener: () => void): void {
+  purgeListeners.push(listener);
+}
+
 /**
- * Atomically cancels in-flight queries, clears all cached TanStack Query data, and removes
+ * Atomically cancels in-flight queries, clears everything cached for the signed-in user, and removes
  * transient auth tokens from `sessionStorage` on every auth/workspace transition (Spec 03 §3.1).
  */
 export async function purgeAllClientState(queryClient: QueryClient): Promise<void> {
   await queryClient.cancelQueries();
   queryClient.clear();
+  purgeListeners.forEach((listener) => listener());
   safeSessionStorage.removeItem(PENDING_INVITE_TOKEN_KEY);
 }

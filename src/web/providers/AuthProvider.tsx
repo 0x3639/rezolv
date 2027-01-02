@@ -25,6 +25,7 @@ interface AuthContextValue {
   readonly session: AuthSession | null;
   /** What went wrong while `status` is `error`; `refresh` tries again. */
   readonly error: unknown;
+  /** Reloads the session. A signed-in agent stays signed in when the server cannot be reached. */
   readonly refresh: () => Promise<AuthSession | null>;
   /**
    * Defense-in-depth atomic state purge + fresh session fetch after Login, Signup,
@@ -55,8 +56,12 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
 
   // Only the latest probe may write state; signing out invalidates probes in flight.
   const probeIdRef = useRef(0);
+  const sessionRef = useRef(session);
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
 
-  const refresh = useCallback(async (): Promise<AuthSession | null> => {
+  const probe = useCallback(async (isSameSession: boolean): Promise<AuthSession | null> => {
     const probeId = ++probeIdRef.current;
     const settle = (nextStatus: AuthStatus, nextSession: AuthSession | null, cause?: unknown) => {
       if (probeIdRef.current === probeId) {
@@ -72,11 +77,15 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
         await api<AuthSession>("/api/auth/me", { skipUnauthEvent: true }),
       );
     } catch (err: unknown) {
-      return err instanceof ApiError && err.status === 401
-        ? settle("unauthenticated", null)
+      if (err instanceof ApiError && err.status === 401) {
+        return settle("unauthenticated", null);
+      }
+      return isSameSession && sessionRef.current
+        ? settle("authenticated", sessionRef.current)
         : settle("error", null, err);
     }
   }, []);
+  const refresh = useCallback(() => probe(true), [probe]);
 
   const clearSession = useCallback(async (): Promise<void> => {
     probeIdRef.current += 1;
@@ -88,8 +97,8 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
 
   const completeAuthTransition = useCallback(async (): Promise<AuthSession | null> => {
     await purgeAllClientState(queryClient);
-    return refresh();
-  }, [queryClient, refresh]);
+    return probe(false);
+  }, [queryClient, probe]);
 
   const logout = useCallback(async (): Promise<void> => {
     probeIdRef.current += 1;

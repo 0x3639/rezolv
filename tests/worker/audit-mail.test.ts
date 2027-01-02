@@ -455,7 +455,7 @@ async function seedTicketAndOutboundJob(options: {
       `INSERT INTO tickets (
          id, organization_id, number, customer_id, inbox_id, subject, status, priority,
          enc_key_version, message_count, version, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'open', 'normal', ?, 1, 1, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, 'open', 'normal', ?, ?, 1, ?, ?)`,
     ).bind(
       ticketId,
       options.orgId,
@@ -464,6 +464,7 @@ async function seedTicketAndOutboundJob(options: {
       options.inboxId,
       encSubj,
       keyring.activeKeyId,
+      options.priorCustomerRfcId ? 2 : 1,
       now,
       now,
     ),
@@ -1633,7 +1634,7 @@ describe("Audit: mail", () => {
     )
       .bind(seed.ticketId)
       .first();
-    expect(ticket).toEqual({ status: "open", closed_at: null, message_count: 2 });
+    expect(ticket).toEqual({ status: "open", closed_at: null, message_count: 3 });
   });
 
   it("a hard bounce whose suppression cannot be stored is delivered again, not swallowed", async () => {
@@ -1757,5 +1758,58 @@ describe("Audit: mail", () => {
     });
     expect(last.outcome).toBe("sent");
     expect(resend.delivered).toHaveLength(3);
+  });
+
+  it("a retried mail does not wake a ticket an agent has snoozed meanwhile", async () => {
+    const tenant = await seedTenantWithAdminSession("aud-retry-snooze");
+    const keyring = createKeyring(env);
+    const t0 = Date.now();
+    await env.DB.prepare(
+      `INSERT INTO sla_policies (id, organization_id, name, resolution_minutes, enabled, created_at, updated_at)
+       VALUES (?, ?, 'P', 60, 1, ?, ?)`,
+    )
+      .bind(generateId(ID_PREFIXES.slaPolicy), tenant.orgId, t0, t0)
+      .run();
+    const eventId = await stageMail({
+      from: tenant.customerEmail,
+      to: tenant.inboxEmail,
+      raw: plainMime({
+        from: tenant.customerEmail,
+        to: tenant.inboxEmail,
+        subject: "Sleepy",
+        messageId: "<aud-retry-snooze@external-mail.org>",
+        text: "Hello",
+      }),
+    });
+    // The mail is stored, then the steps after it fail.
+    const failing = new Proxy(env.DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop) as unknown;
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("FROM sla_policies")) throw new Error("D1_ERROR: connection lost");
+            return target.prepare(sql);
+          };
+        }
+        return typeof value === "function" ? (value.bind(target) as unknown) : value;
+      },
+    });
+    const first = await processInboundMailEvent(inboundEnv(), failing, keyring, eventId);
+    expect(first.outcome).toBe("retry_scheduled");
+    const snoozedUntil = t0 + 6 * 3_600_000;
+    const ticket = await env.DB.prepare(
+      `UPDATE tickets SET snoozed_until = ?, snooze_started_at = ?
+       WHERE organization_id = ? RETURNING id`,
+    )
+      .bind(snoozedUntil, t0 + 60_000, tenant.orgId)
+      .first<{ id: string }>();
+    const later = await processInboundMailEvent(inboundEnv(), env.DB, keyring, eventId, {
+      nowMs: t0 + 3 * 3_600_000,
+    });
+    expect(later.outcome).toBe("completed");
+    const stored = await env.DB.prepare("SELECT snoozed_until, sla_state FROM tickets WHERE id = ?")
+      .bind(ticket!.id)
+      .first();
+    expect(stored).toEqual({ snoozed_until: snoozedUntil, sla_state: "ok" });
   });
 });

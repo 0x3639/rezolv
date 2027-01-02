@@ -22,6 +22,11 @@ import {
   requireSessionAuth,
   SESSION_COOKIE_HOST,
 } from "../../src/middleware";
+import {
+  addCustomerIdentity,
+  setPrimaryCustomerIdentity,
+  updateCustomer,
+} from "../../src/repos/customers";
 import { createCustomersRoutes } from "../../src/routes/customers";
 import { createOperationsRoutes } from "../../src/routes/operations";
 import { createSavedRepliesRoutes } from "../../src/routes/saved-replies";
@@ -29,6 +34,7 @@ import { createSearchRoutes } from "../../src/routes/search";
 import { createTagsRoutes } from "../../src/routes/tags";
 import { createTicketsRoutes } from "../../src/routes/tickets";
 import { generateId, ID_PREFIXES } from "../../src/shared/ids";
+import type { Principal } from "../../src/shared/types";
 import { createApp } from "../../src/worker/app";
 
 const ORIGIN = "https://rezolv.help";
@@ -759,6 +765,109 @@ describe("Audit: customers, tags, operations", () => {
         category: null,
       });
       expect(cleared.json.savedReply).toMatchObject({ category: null, content: "Hello!" });
+    });
+
+    describe("C13 a customer or identity deleted while it is being changed", () => {
+      /** Runs `between` after the repo function has read and before it writes. */
+      const racing = (between: () => Promise<unknown>): D1Database => {
+        let batches = 0;
+        return {
+          prepare: (sql: string) => env.DB.prepare(sql),
+          batch: async (statements: D1PreparedStatement[]) => {
+            batches += 1;
+            if (batches === 2) await between();
+            return env.DB.batch(statements);
+          },
+        } as unknown as D1Database;
+      };
+      const setUp = async (suffix: string) => {
+        const h = await makeHarness(suffix);
+        const customer = await newCustomer(h, { name: "Jane", email: "jane@example.org" });
+        const principal: Principal = {
+          authMethod: "session",
+          organizationId: h.orgId,
+          userId: h.adminId,
+          role: "admin",
+          scopes: "session_full",
+          inboxes: { kind: "all" },
+        };
+        const keyring = createKeyring(h.testEnv);
+        const second = await addCustomerIdentity(
+          env.DB,
+          keyring,
+          h.testEnv,
+          principal,
+          customer.id,
+          { address: "jane@work.example" },
+        );
+        const remove = (table: "customers" | "customer_identities", id: string) => () =>
+          env.DB.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(id).run();
+        const primaries = () =>
+          env.DB.prepare(
+            `SELECT COUNT(*) AS cnt, (SELECT updated_at FROM customers WHERE id = ?1) AS touched
+             FROM customer_identities WHERE customer_id = ?1 AND is_primary = 1`,
+          )
+            .bind(customer.id)
+            .first();
+        return { h, customer, principal, keyring, second, remove, primaries };
+      };
+
+      it.each([false, true])(
+        "adding an identity (primary: %s) says the customer is gone",
+        async (isPrimary) => {
+          const t = await setUp(`aud-race-add-${isPrimary}`);
+          const db = racing(t.remove("customers", t.customer.id));
+          await expect(
+            addCustomerIdentity(db, t.keyring, t.h.testEnv, t.principal, t.customer.id, {
+              address: "new@example.org",
+              isPrimary,
+            }),
+          ).rejects.toMatchObject({ code: "not_found" });
+        },
+      );
+
+      it("editing a customer says the customer is gone", async () => {
+        const t = await setUp("aud-race-edit");
+        const db = racing(t.remove("customers", t.customer.id));
+        await expect(
+          updateCustomer(db, t.keyring, t.h.testEnv, t.principal, t.customer.id, { name: "J" }),
+        ).rejects.toMatchObject({ code: "not_found" });
+      });
+
+      it("promoting a deleted identity keeps the current primary", async () => {
+        const t = await setUp("aud-race-promote");
+        const before = await t.primaries();
+        expect(before).toMatchObject({ cnt: 1 });
+        const promote = (db: D1Database) =>
+          setPrimaryCustomerIdentity(
+            db,
+            t.keyring,
+            t.h.testEnv,
+            t.principal,
+            t.customer.id,
+            t.second.id,
+          );
+        await expect(
+          promote(racing(t.remove("customer_identities", t.second.id))),
+        ).rejects.toMatchObject({ code: "conflict" });
+        expect(await t.primaries()).toEqual(before);
+      });
+
+      it("changing the email to a deleted identity keeps the current primary", async () => {
+        const t = await setUp("aud-race-email");
+        const before = await t.primaries();
+        await expect(
+          updateCustomer(
+            racing(t.remove("customer_identities", t.second.id)),
+            t.keyring,
+            t.h.testEnv,
+            t.principal,
+            t.customer.id,
+            { email: "jane@work.example" },
+          ),
+        ).rejects.toMatchObject({ code: "conflict" });
+        expect(await t.primaries()).toEqual(before);
+      });
     });
   });
 });

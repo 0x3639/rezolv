@@ -460,7 +460,9 @@ async function dispatchJsonRpcRequest(
     return makeError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
   }
   const { jsonrpc, id = null, method, params } = item as Record<string, unknown>;
-  if (id !== null && typeof id !== "string" && typeof id !== "number") {
+  const isValidId =
+    id === null || typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+  if (!isValidId) {
     return makeError(null, JSONRPC_INVALID_REQUEST, "Invalid Request: invalid id type.");
   }
   if (jsonrpc !== "2.0" || typeof method !== "string" || method.length === 0) {

@@ -286,12 +286,12 @@ export function TicketLedger({
     key: selectionKey,
     ids: [],
   });
+  if (selection.key !== selectionKey) {
+    setSelection({ key: selectionKey, ids: [] });
+  }
   const selectedIds = useMemo(
-    () =>
-      selection.key === selectionKey
-        ? selection.ids.filter((id) => visibleTicketIds.includes(id))
-        : [],
-    [selection, selectionKey, visibleTicketIds],
+    () => selection.ids.filter((id) => visibleTicketIds.includes(id)),
+    [selection, visibleTicketIds],
   );
   const selectTickets = (ids: readonly string[]) => setSelection({ key: selectionKey, ids });
 

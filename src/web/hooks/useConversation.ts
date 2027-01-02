@@ -126,6 +126,12 @@ export function useConversation({ orgId, ticketId, onDeleted }: UseConversationO
     }
   };
 
+  /** Tags have no version: when two changes cross, only a fresh read shows what was kept. */
+  const refreshTags = () => {
+    void queryClient.invalidateQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey: ["tickets"] });
+  };
+
   const versionedWrite = async <T extends { readonly ticket: TicketRecord }>(
     send: (version: number | undefined) => Promise<T>,
     merge: (detail: TicketDetailResponse, result: T) => TicketDetailResponse = (detail) => detail,
@@ -220,6 +226,7 @@ export function useConversation({ orgId, ticketId, onDeleted }: UseConversationO
         ...detail,
         tags: [...detail.tags.filter((t) => t.id !== tag.id), tag],
       }));
+      refreshTags();
       void queryClient.invalidateQueries({ queryKey: ["tags"] });
     },
   });
@@ -228,8 +235,13 @@ export function useConversation({ orgId, ticketId, onDeleted }: UseConversationO
     mutationFn: (tagId: string) =>
       api(`${ticketPath}/tags/${encodePathSegment(tagId)}`, { method: "DELETE" }),
     errorFallback: "Failed to remove tag.",
-    onSuccess: (_result, tagId) =>
-      updateCache((detail) => ({ ...detail, tags: detail.tags.filter((t) => t.id !== tagId) })),
+    onSuccess: async (_result, tagId) => {
+      await updateCache((detail) => ({
+        ...detail,
+        tags: detail.tags.filter((t) => t.id !== tagId),
+      }));
+      refreshTags();
+    },
   });
 
   const deletion = useAppMutation({

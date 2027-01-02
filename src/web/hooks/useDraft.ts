@@ -3,6 +3,7 @@
 
 import { useMemo, useSyncExternalStore } from "react";
 import { api, ApiError, encodePathSegment } from "../lib/api";
+import { onPurgeClientState } from "../lib/queryClient";
 import type { BodyFormat, MessageKind, TicketDraftResponse } from "../types/api";
 
 const SAVE_DELAY_MS = 700;
@@ -15,7 +16,9 @@ interface DraftState {
   readonly savedAt: number | null;
 }
 
-/** Drafts on screen or with requests still running, by ticket id. */
+const EMPTY_DRAFT = { body: "", bodyFormat: "html", savedAt: null } as const;
+
+/** Drafts on screen, with requests still running or with text the server lacks, by ticket id. */
 const openDrafts = new Map<string, TicketDraft>();
 
 /**
@@ -31,17 +34,15 @@ class TicketDraft {
   private readonly ticketId: string;
   private readonly path: string;
   private readonly listeners = new Set<() => void>();
-  private state: DraftState = {
-    body: "",
-    bodyFormat: "html",
-    kind: "message",
-    status: "hydrating",
-    savedAt: null,
-  };
+  private state: DraftState = { ...EMPTY_DRAFT, kind: "message", status: "hydrating" };
   private revision = 0;
-  private hasUnsavedEdit = false;
+  /** Counts the changes made here; the server has all of them while both numbers are equal. */
+  private editCount = 0;
+  private savedEditCount = 0;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private hydration: AbortController | undefined;
+  /** Aborted for good once the agent has signed out or switched workspace. */
+  private readonly lifetime = new AbortController();
   /** Requests run one at a time, so that a read never overtakes the write before it. */
   private queue = Promise.resolve();
   private queueLength = 0;
@@ -62,10 +63,7 @@ class TicketDraft {
     return () => {
       this.listeners.delete(listener);
       this.hydration?.abort();
-      if (this.hasUnsavedEdit) {
-        void this.save();
-      }
-      this.closeWhenDone();
+      void this.save();
     };
   };
 
@@ -83,36 +81,68 @@ class TicketDraft {
   readonly save = (): Promise<void> => {
     clearTimeout(this.saveTimer);
     return this.enqueue(async () => {
-      if (!this.hasUnsavedEdit) {
+      const { editCount } = this;
+      if (editCount === this.savedEditCount) {
         return;
       }
-      this.hasUnsavedEdit = false;
       this.update({ status: "saving" });
+      let result: Partial<DraftState>;
       try {
         const draft = await this.put();
         this.revision = draft?.revision ?? 0;
-        const savedAt = draft?.updatedAt ?? null;
-        this.update(this.hasUnsavedEdit ? { savedAt } : { status: "saved", savedAt });
+        this.savedEditCount = Math.max(this.savedEditCount, editCount);
+        result = { status: "saved", savedAt: draft?.updatedAt ?? null };
       } catch {
-        this.hasUnsavedEdit = true;
-        this.update({ status: "error" });
+        result = { status: "error" };
+      }
+      // Text typed or sent in the meantime has a status of its own.
+      if (editCount === this.editCount) {
+        this.update(result);
       }
     });
   };
 
-  /** Empties the composer after a send. Reply or note mode stays as the agent left it. */
-  clear(): Promise<void> {
-    clearTimeout(this.saveTimer);
-    this.hasUnsavedEdit = false;
-    this.update({ body: "", bodyFormat: "html", status: "idle", savedAt: null });
+  /**
+   * Empties the composer after `sentBody` was sent, but keeps anything that took its place while it
+   * was on its way. Reply or note mode stays as the agent left it.
+   */
+  clear(sentBody: string): Promise<void> {
+    const isSent = () => this.state.status !== "hydrating" && this.state.body === sentBody;
+    const empty = () => {
+      clearTimeout(this.saveTimer);
+      this.editCount += 1;
+      this.savedEditCount = this.editCount;
+      this.update({ ...EMPTY_DRAFT, status: "idle" });
+    };
+    const isEmptied = isSent();
+    if (isEmptied) {
+      empty();
+    }
     return this.enqueue(async () => {
+      if (!isEmptied) {
+        if (isSent()) {
+          empty();
+        } else if (this.state.status !== "hydrating") {
+          return;
+        }
+        // Still hydrating: the agent has left the ticket, and the server holds what was sent.
+      }
       try {
-        await api(this.path, { method: "DELETE" });
+        await api(this.path, { method: "DELETE", signal: this.lifetime.signal });
         this.revision = 0;
       } catch {
         // Non-fatal: draft may already be absent on the server.
       }
     });
+  }
+
+  /** Forgets everything at once; nothing is read or saved for this agent any more. */
+  destroy(): void {
+    this.lifetime.abort();
+    this.hydration?.abort();
+    clearTimeout(this.saveTimer);
+    openDrafts.delete(this.ticketId);
+    this.update({ ...EMPTY_DRAFT, status: "idle" });
   }
 
   private hydrate(): void {
@@ -124,7 +154,9 @@ class TicketDraft {
         const { draft } = await api<TicketDraftResponse>(this.path, { signal: controller.signal });
         this.revision = draft?.revision ?? 0;
         if (draft) {
-          const { body, bodyFormat, kind, updatedAt } = draft;
+          const { body, bodyFormat, updatedAt } = draft;
+          // Whichever side says internal note wins, so that a note never turns into a reply.
+          const kind = this.state.kind === "internal_note" ? this.state.kind : draft.kind;
           loaded = { body, bodyFormat, kind, status: "saved", savedAt: updatedAt };
         }
       } catch {
@@ -139,9 +171,11 @@ class TicketDraft {
 
   private async put(): Promise<TicketDraftResponse["draft"]> {
     const { body, bodyFormat, kind } = this.state;
+    const { signal } = this.lifetime;
     const send = (revision: number) =>
       api<TicketDraftResponse>(this.path, {
         method: "PUT",
+        signal,
         body: { kind, bodyFormat, body, revision },
       });
     try {
@@ -151,13 +185,13 @@ class TicketDraft {
         throw error;
       }
       // Saved from another tab: the text typed last wins.
-      const latest = await api<TicketDraftResponse>(this.path);
+      const latest = await api<TicketDraftResponse>(this.path, { signal });
       return (await send(latest.draft?.revision ?? 0)).draft;
     }
   }
 
   private edit(change: Partial<DraftState>): void {
-    this.hasUnsavedEdit = true;
+    this.editCount += 1;
     this.update({ ...change, status: "idle" });
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => void this.save(), SAVE_DELAY_MS);
@@ -170,27 +204,32 @@ class TicketDraft {
 
   /** `operation` must not reject. */
   private enqueue(operation: () => Promise<void>): Promise<void> {
+    const { signal } = this.lifetime;
+    if (signal.aborted) {
+      return Promise.resolve();
+    }
     openDrafts.set(this.ticketId, this);
     this.queueLength += 1;
-    this.queue = this.queue.then(operation).finally(() => {
-      this.queueLength -= 1;
-      this.closeWhenDone();
-    });
+    this.queue = this.queue
+      .then(() => (signal.aborted ? undefined : operation()))
+      .finally(() => {
+        this.queueLength -= 1;
+        const isSaved = this.editCount === this.savedEditCount;
+        if (this.listeners.size === 0 && this.queueLength === 0 && isSaved) {
+          openDrafts.delete(this.ticketId);
+        }
+      });
     return this.queue;
   }
-
-  private closeWhenDone(): void {
-    if (this.listeners.size === 0 && this.queueLength === 0) {
-      openDrafts.delete(this.ticketId);
-    }
-  }
 }
+
+onPurgeClientState(() => openDrafts.forEach((draft) => draft.destroy()));
 
 interface UseDraftResult extends DraftState {
   readonly setBody: (body: string, bodyFormat?: BodyFormat) => void;
   readonly setKind: (kind: MessageKind) => void;
   readonly retry: () => Promise<void>;
-  readonly clear: () => Promise<void>;
+  readonly clear: (sentBody: string) => Promise<void>;
 }
 
 export function useDraft({ ticketId }: { readonly ticketId: string }): UseDraftResult {
@@ -202,6 +241,6 @@ export function useDraft({ ticketId }: { readonly ticketId: string }): UseDraftR
     setKind: draft.setKind,
     retry: draft.save,
     // Looked up again because the agent may have left this ticket and reopened it meanwhile.
-    clear: () => TicketDraft.for(ticketId).clear(),
+    clear: (sentBody) => TicketDraft.for(ticketId).clear(sentBody),
   };
 }

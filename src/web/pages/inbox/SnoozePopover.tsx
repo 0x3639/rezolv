@@ -101,7 +101,8 @@ function SnoozeForm({
             key={preset.id}
             type="button"
             className="menu-item menu-item--button"
-            disabled={isSnoozing}
+            // Until the business hours are known, the presets follow the default ones.
+            disabled={isSnoozing || sla.isLoading}
             onClick={() => applySnooze(preset.untilMs)}
           >
             <span>{preset.label}</span>

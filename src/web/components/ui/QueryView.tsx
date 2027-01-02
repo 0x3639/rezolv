@@ -51,7 +51,7 @@ export function QueryView<T>({
   }
   const skeleton = <SkeletonLines lines={skeletonLines} />;
   return loadingLabel ? (
-    <div className="card" aria-busy="true" aria-label={loadingLabel}>
+    <div className="card" role="status" aria-busy="true" aria-label={loadingLabel}>
       {skeleton}
     </div>
   ) : (

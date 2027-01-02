@@ -350,7 +350,7 @@ export function validateAttachmentFile({
       error: `Files of type "${mimeType}" cannot be attached for security reasons.`,
     };
   }
-  const extension = /.(\.[^.]*)$/.exec(name.trim().toLowerCase())?.[1] ?? "";
+  const extension = /\.[^.]*$/.exec(name.trim().toLowerCase())?.[0] ?? "";
   if (BLOCKED_ATTACHMENT_EXTENSIONS.has(extension)) {
     return {
       ok: false,

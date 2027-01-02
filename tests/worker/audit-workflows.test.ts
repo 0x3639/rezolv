@@ -38,6 +38,7 @@ import { createMcpRoutes } from "../../src/routes/mcp";
 import { createSatisfactionRoutes, createSlaRoutes } from "../../src/routes/sla";
 import { getCsatSurveyState } from "../../src/services/csat";
 import { markCsatSurveySent, reserveCsatSurveyForSend } from "../../src/services/primitives";
+import { updateSlaPolicy } from "../../src/services/sla";
 import { createWebhookEndpoint, updateWebhookEndpoint } from "../../src/services/webhooks-out";
 import { generateId, ID_PREFIXES } from "../../src/shared/ids";
 import type { ApiScope, Principal, Role } from "../../src/shared/types";
@@ -459,6 +460,26 @@ describe("audit: workflows", () => {
     });
     expect(body.error).toBeUndefined();
     expect(body.result).toBeDefined();
+  });
+
+  it("mcp: refuses a request id that JSON cannot send back", async () => {
+    const testEnv = makeTestEnv();
+    const keyring = createKeyring(testEnv);
+    const fx = await seedOrgFixture(env.DB, keyring, "aud-rpc-id");
+    const key = await createScopedApiKey(
+      env.DB,
+      keyring,
+      fx.orgId,
+      fx.admin.userId,
+      ["mcp:read"],
+      null,
+    );
+    const init = jsonInit("POST", { Authorization: `Bearer ${key}` }, {});
+    const res = await req(testEnv, "/api/mcp", {
+      ...init,
+      body: '{"jsonrpc":"2.0","id":1e400,"method":"ping"}',
+    });
+    expect(await res.json()).toMatchObject({ id: null, error: { code: -32600 } });
   });
 
   it("mcp: search_tickets applies the status filter before the limit", async () => {
@@ -1113,6 +1134,8 @@ describe("audit: workflows", () => {
       ["\u00C9clair", "CR\u00C8ME br\u00FBl\u00E9e"],
       ["Discount", "Save 100% today"],
       ["Pangram", alphabet.toUpperCase()],
+      // Lower case of this letter is two characters.
+      ["\u0130stanbul", "Opening hours"],
     ] as const) {
       const res = await ctx.send("POST", "/api/knowledge-base", {
         title,
@@ -1149,6 +1172,7 @@ describe("audit: workflows", () => {
     expect(await search("\u00E9CLAIR")).toEqual(["\u00C9clair"]);
     expect(await search("cr\u00E8me BR\u00DBL\u00C9E")).toEqual(["\u00C9clair"]);
     expect(await search(alphabet)).toEqual(["Pangram"]);
+    expect(await search("\u0130STANBUL")).toEqual(["\u0130stanbul"]);
     expect(await search("100%")).toEqual(["Discount"]);
     expect(await search("save%today")).toEqual([]);
     // The separator between the searched columns cannot be matched across.
@@ -1246,6 +1270,48 @@ describe("audit: workflows", () => {
     expect((await seedTicket(ctx, "hi")).id).toBeTruthy();
   });
 
+  it("sla: a policy enabled while its target is edited keeps the target that was checked", async () => {
+    const ctx = await setUp("aud-sla-race");
+    await ctx.send("PUT", "/api/sla/business-hours", {
+      enabled: true,
+      timeZone: "UTC",
+      days: [{ dayOfWeek: 1, enabled: true, startMinute: 0, endMinute: 1 }],
+    });
+    const created = await ctx.send("POST", "/api/sla/policies", {
+      name: "P",
+      resolutionMinutes: 5,
+      enabled: false,
+    });
+    const { id } = ((await created.json()) as { policy: { id: string } }).policy;
+    const path = `/api/sla/policies/${id}`;
+    let edited = false;
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            if (!edited) {
+              edited = true;
+              // Allowed by itself, because the policy is still disabled.
+              const res = await ctx.send("PATCH", path, { resolutionMinutes: 525_600 });
+              expect(res.status).toBe(200);
+            }
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const policy = await updateSlaPolicy(
+      db,
+      { principal: ctx.principal, actorLabel: "Admin" },
+      id,
+      { enabled: true },
+    );
+    expect(edited).toBe(true);
+    expect(policy).toMatchObject({ enabled: true, resolutionMinutes: 5 });
+  });
+
   it("webhooks: editing an endpoint does not undo a concurrent auto-disable", async () => {
     const ctx = await setUp("aud-dis");
     const { testEnv, keyring, principal } = ctx;
@@ -1330,11 +1396,12 @@ describe("audit: workflows", () => {
 
   it("assistant: a translation is complete or refused", async () => {
     let usage = {};
+    let response = "ok";
     const calls: Array<{ max_tokens: number; messages: Array<{ content: string }> }> = [];
     const ai = {
       run: async (_model: string, input: (typeof calls)[number]) => {
         calls.push(input);
-        return { response: "ok", usage };
+        return { response, usage };
       },
     } as unknown as Ai;
     const ctx = await setUp("aud-trl", { AI: ai });
@@ -1353,6 +1420,10 @@ describe("audit: workflows", () => {
     expect((await translate({ text: `${"y".repeat(9_990)}TAIL` })).status).toBe(200);
     expect(calls[0]!.messages[1]!.content).toContain("TAIL");
     usage = { completion_tokens: calls[0]!.max_tokens };
+    expect((await translate({ text: "hello" })).status).toBe(502);
+
+    usage = {};
+    response = "z".repeat(16_001);
     expect((await translate({ text: "hello" })).status).toBe(502);
   });
 

@@ -138,13 +138,34 @@ function bankSnooze(current: SnoozeState, nowMs: number) {
   );
 }
 
-/** Ticket fields that put a ticket to sleep; re-snoozing banks the pause so far. */
-export function planSnooze(current: SnoozeState, untilMs: number, nowMs: number): SnoozeState {
+/** The SLA targets a ticket was given. */
+export interface SlaDeadlines {
+  readonly firstResponseDueAt: number | null;
+  readonly resolutionDueAt: number | null;
+  readonly nextSlaDueAt: number | null;
+  readonly slaState: SlaState;
+}
+
+/**
+ * Ticket fields that put a ticket to sleep; re-snoozing banks the pause so far. The policies may
+ * have changed since the targets were set, and a snooze only pauses those the ticket has.
+ */
+export function planSnooze(
+  current: SnoozeState & SlaDeadlines,
+  untilMs: number,
+  nowMs: number,
+): SnoozeState & SlaDeadlines {
   const clock = applySnooze(bankSnooze(current, nowMs), nowMs);
+  const bankedMs = clock.snoozedTotalMin - current.snoozedTotalMs;
+  const postpone = (dueAt: number | null) => (dueAt === null ? null : dueAt + bankedMs);
   return {
     snoozedUntil: untilMs,
     snoozeStartedAt: clock.snoozeStartedAt,
     snoozedTotalMs: clock.snoozedTotalMin,
+    firstResponseDueAt: postpone(current.firstResponseDueAt),
+    resolutionDueAt: postpone(current.resolutionDueAt),
+    nextSlaDueAt: postpone(current.nextSlaDueAt),
+    slaState: current.slaState === "none" ? "none" : "ok",
   };
 }
 
@@ -190,13 +211,9 @@ export interface TicketSlaInput {
   readonly slaBreachNotifiedAt: number | null;
 }
 
-export interface ComputedSlaTargets {
+export interface ComputedSlaTargets extends SlaDeadlines {
   readonly slaPolicyId: string | null;
-  readonly firstResponseDueAt: number | null;
-  readonly resolutionDueAt: number | null;
-  readonly nextSlaDueAt: number | null;
   readonly nextSlaKind: SlaKind | null;
-  readonly slaState: SlaState;
   readonly slaBreachNotifiedAt: null;
 }
 

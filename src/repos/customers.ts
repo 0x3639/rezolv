@@ -16,7 +16,12 @@ import {
   resolveSearchEncryptionMode,
   type Keyring,
 } from "../crypto";
-import { getChangedRowCount, isUniqueConstraintError, resultRows } from "../db/d1-helpers";
+import {
+  getChangedRowCount,
+  isGuardAbort,
+  isUniqueConstraintError,
+  resultRows,
+} from "../db/d1-helpers";
 import { camelRow, type DbRow } from "../db/rows";
 import type { Env } from "../env";
 import type { SessionRecord } from "../middleware";
@@ -408,12 +413,19 @@ async function updateCustomerStatement(
   keyring: Keyring,
   env: CustomerRepoEnv,
   customer: CustomerRecord,
+  options: { readonly changesPrimary?: boolean } = {},
 ): Promise<D1PreparedStatement> {
+  // Rolls the batch back (`isGuardAbort`) if the identity it promoted was deleted meanwhile.
+  const name = options.changesPrimary
+    ? `CASE WHEN EXISTS (
+         SELECT 1 FROM customer_identities ci WHERE ci.customer_id = customers.id AND ci.is_primary = 1
+       ) THEN ? END`
+    : "?";
   // `last_contacted_at` only moves forward: mail may have advanced it since `customer` was read.
   return d1
     .prepare(
       `UPDATE customers
-       SET name = ?, email = ?, primary_email_blind_idx = ?, company = ?, phone = ?, notes = ?,
+       SET name = ${name}, email = ?, primary_email_blind_idx = ?, company = ?, phone = ?, notes = ?,
            normalized_search = ?, enc_key_version = ?,
            last_contacted_at = nullif(max(coalesce(last_contacted_at, 0), ?), 0),
            updated_at = ?
@@ -686,7 +698,19 @@ async function batchClaimingEmail(
         "This email address is already in use by a customer.",
       );
     }
-    throw err;
+    throw isGuardAbort(err)
+      ? new ConflictError(
+          ERROR_CODES.CONFLICT,
+          "The email addresses of this customer were changed meanwhile. Please try again.",
+        )
+      : err;
+  }
+}
+
+/** For a write that applies to nothing if the customer was erased since it was read. */
+function assertCustomerWritten(result: D1Result | undefined): void {
+  if (getChangedRowCount(result) === 0) {
+    throw new NotFoundError("Customer not found.");
   }
 }
 
@@ -946,8 +970,9 @@ export async function updateCustomer(
     throw new ValidationError("Customer name cannot be empty.");
   }
 
-  const statements = [await updateCustomerStatement(d1, keyring, env, next)];
-  if (next.email !== current.email.toLowerCase()) {
+  const changesPrimary = next.email !== current.email.toLowerCase();
+  const statements = [await updateCustomerStatement(d1, keyring, env, next, { changesPrimary })];
+  if (changesPrimary) {
     const owner = resultRows<EmailOwnerRow>(ownerRes)[0];
     if (owner && owner.customer_id !== customerId) {
       throw await identityInUse(
@@ -970,7 +995,8 @@ export async function updateCustomer(
           ),
     );
   }
-  await batchClaimingEmail(d1, keyring, principal, next.email, statements);
+  const results = await batchClaimingEmail(d1, keyring, principal, next.email, statements);
+  assertCustomerWritten(results.at(-1));
   return next;
 }
 
@@ -1019,7 +1045,9 @@ export async function addCustomerIdentity(
     statements.unshift(demotePrimaryStatement(d1, next));
     statements.push(await updateCustomerStatement(d1, keyring, env, next));
   }
-  await batchClaimingEmail(d1, keyring, principal, address, statements);
+  // Ends with the customer's own row if the identity is primary, otherwise with the identity.
+  const results = await batchClaimingEmail(d1, keyring, principal, address, statements);
+  assertCustomerWritten(results.at(-1));
   return identity;
 }
 
@@ -1105,9 +1133,10 @@ export async function setPrimaryCustomerIdentity(
   const results = await batchClaimingEmail(d1, keyring, principal, customer.email, [
     demotePrimaryStatement(d1, customer),
     promoteIdentityStatement(d1, customer, identityId),
-    await updateCustomerStatement(d1, keyring, env, customer),
+    await updateCustomerStatement(d1, keyring, env, customer, { changesPrimary: true }),
     identitiesStatement(d1, principal.organizationId, customerId),
   ]);
+  assertCustomerWritten(results[2]);
   return {
     customer,
     identities: await Promise.all(

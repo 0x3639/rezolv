@@ -9,6 +9,7 @@ import { createKeyring, signCsatToken } from "../../src/crypto";
 import { enableForeignKeys } from "../../src/db/client";
 import type { Env } from "../../src/env";
 import { CSRF_COOKIE_HOST, SESSION_COOKIE_HOST } from "../../src/middleware";
+import { CSAT_RATINGS } from "../../src/shared/types";
 import { createApp } from "../../src/worker/app";
 import sharedTypesSource from "../../src/shared/types.ts?raw";
 import webTypesSource from "../../src/web/types/api.ts?raw";
@@ -169,7 +170,14 @@ function readTypes(source: string): (type: string) => Check {
       if (bound) return bound;
       const declared = declarations.get(token);
       // Enums are imported from src/shared/types.ts.
-      if (!declared) return typeOf(token === "CsatRating" ? "number" : "string");
+      if (token === "CsatRating") {
+        return (value, path, errors) => {
+          if (!CSAT_RATINGS.some((rating) => rating === value)) {
+            errors.push(`${path}: expected a rating, got ${String(value)}`);
+          }
+        };
+      }
+      if (!declared) return typeOf("string");
       let compiled: Check | undefined;
       return (value, path, errors) => {
         compiled ??= compile(
@@ -690,7 +698,9 @@ describe("web app requests against the Worker", () => {
     await web("GET", `/api/help-center/${slug}/${article.slug}`, "PublicHelpCenterDetailResponse");
     await web("DELETE", articlePath, "unknown");
 
-    const tag = (await web<{ items: { id: string }[] }>("GET", "/api/tags", "unknown")).items[0]!;
+    const { tag } = await web<{ tag: { id: string } }>("POST", "/api/tags", "unknown", {
+      name: "automation-target",
+    });
     const rules: string[] = [];
     for (const name of ["one", "two", "three"]) {
       const { rule } = await web<{ rule: { id: string } }>(
@@ -937,8 +947,12 @@ describe("web app requests against the Worker", () => {
       tags: unknown[];
     }>("GET", path, "TicketDetailResponse");
     expect(detail.messages).toHaveLength(detail.ticket.messageCount);
+    // Every message reported as saved is there, and there once.
+    const savedIds = statuses
+      .slice(0, 8)
+      .flatMap((status, i) => (status < 300 ? `client-message-${i % 6}` : []));
     const clientIds = detail.messages.flatMap((m) => m.clientMessageId ?? []);
-    expect(new Set(clientIds).size).toBe(clientIds.length);
+    expect(clientIds.sort()).toEqual([...new Set(savedIds)].sort());
     expect(detail.tags).toHaveLength(1);
     expect(takeProblems()).toEqual([]);
   });

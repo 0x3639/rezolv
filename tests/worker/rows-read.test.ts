@@ -165,6 +165,7 @@ describe("rows read in a workspace with thousands of tickets and customers", () 
     const duplicate = { name: "Duplicate", email: "duplicate@example.com" };
     ids.duplicate = (await call("POST", "/customers", duplicate)).body.customer!.id;
 
+    await env.DB.prepare("UPDATE tickets SET sla_state = 'breached'").run();
     const isOriginal = `t.customer_id = '${ids.customer}'`;
     await multiply("customers", `t.id = '${ids.customer}'`, {
       id: "'cus_' || n.i",
@@ -179,7 +180,8 @@ describe("rows read in a workspace with thousands of tickets and customers", () 
     await multiply("tickets", isOriginal, {
       id: "'tkt_' || n.i",
       number: "100000 + n.i",
-      status: "'closed'",
+      // One in eight is still active, and like the original unassigned and overdue.
+      status: "CASE WHEN n.i % 8 = 0 THEN t.status ELSE 'closed' END",
       customer_id: "'cus_' || n.i",
       updated_at: "t.updated_at - n.i",
       created_at: "t.created_at - n.i",
@@ -201,6 +203,7 @@ describe("rows read in a workspace with thousands of tickets and customers", () 
     "ticket list": () => ["GET", "/tickets?queue=all&limit=1"],
     "open tickets": () => ["GET", "/tickets?queue=open&limit=1"],
     "my tickets": () => ["GET", "/tickets?queue=mine&limit=1"],
+    "unassigned tickets": () => ["GET", "/tickets?queue=unassigned&limit=1"],
     "overdue tickets": () => ["GET", "/tickets?queue=overdue&limit=1"],
     "tickets of a customer": () => ["GET", `/tickets?customerId=${ids.customer}`],
     "customer list": () => ["GET", "/customers?limit=1"],

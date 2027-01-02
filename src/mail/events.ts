@@ -122,8 +122,8 @@ function formatSafeSmtpCode(
 }
 
 /**
- * Only a permanent failure may suppress a customer for good: soft / transient categories and 4xx
- * SMTP codes are temporary, while a bounce without any detail counts as permanent.
+ * Only a permanent failure may suppress a customer for good. The provider's category decides; without
+ * one, 4xx SMTP codes are temporary and everything else counts as permanent.
  */
 export function isHardBounceSignal(
   kind: NormalizedDeliveryKind,

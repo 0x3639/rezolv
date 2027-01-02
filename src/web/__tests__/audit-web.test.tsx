@@ -21,7 +21,7 @@ import { useConversation } from "../hooks/useConversation";
 import { useDraft } from "../hooks/useDraft";
 import { useInboxShortcuts } from "../hooks/useInboxShortcuts";
 import { api } from "../lib/api";
-import { createAppQueryClient } from "../lib/queryClient";
+import { createAppQueryClient, purgeAllClientState } from "../lib/queryClient";
 import { AutomationsPage } from "../pages/AutomationsPage";
 import { CustomerDetailSheet } from "../pages/CustomerDetailSheet";
 import { Composer } from "../pages/inbox/Composer";
@@ -39,9 +39,10 @@ import { ApiKeysSection } from "../pages/settings/sections/ApiKeysSection";
 import { BackupsSection } from "../pages/settings/sections/BackupsSection";
 import { InboxesSection } from "../pages/settings/sections/InboxesSection";
 import { SlaSection } from "../pages/settings/sections/SlaSection";
+import { WebhooksSection } from "../pages/settings/sections/WebhooksSection";
 import { SettingsPage } from "../pages/settings/SettingsPage";
 import { TeamPage } from "../pages/TeamPage";
-import { AuthProvider } from "../providers/AuthProvider";
+import { AuthProvider, useAuth } from "../providers/AuthProvider";
 import { ThemeProvider } from "../providers/ThemeProvider";
 import { ToastProvider } from "../providers/ToastProvider";
 import { AppShell } from "../shell/AppShell";
@@ -358,9 +359,10 @@ describe("composer drafts", () => {
     fireEvent.click(screen.getByRole("button", { name: /Send reply/ }));
     await waitFor(() => expect(onSend).toHaveBeenCalled());
     const html = onSend.mock.calls[0]?.[0].bodyHtml ?? "";
-    expect(html).toContain("Use the link.");
     // Outside a <pre>, a raw "\n" renders as a space in the customer's mail client.
     expect(html).not.toContain("\n");
+    const lines = html.split(/<br\s*\/?>|<\/p>/).map((line) => line.replace(/<[^>]*>/g, "").trim());
+    expect(lines.filter(Boolean)).toEqual(["Hi there,", "Use the link.", "Thanks"]);
   });
 
   it("reuses the same clientMessageId when the agent retries a failed send", async () => {
@@ -403,6 +405,7 @@ describe("composer drafts", () => {
     fireEvent.click(screen.getByRole("button", { name: /Send reply/ }));
     await waitFor(() => expect(posts()).toHaveLength(2));
     expect(posts()[1]?.body.bodyText).toBe("Refund issued");
+    expect(posts()[0]?.body.clientMessageId).toEqual(expect.stringMatching(/.{8,}/));
     expect(posts()[1]?.body.clientMessageId).toBe(posts()[0]?.body.clientMessageId);
   });
 
@@ -431,6 +434,136 @@ describe("composer drafts", () => {
     rerender({ id: "tkt_a" });
     await wait(600);
     expect(result.current.body).toBe("<p>important</p>");
+  });
+
+  const openDraft = (ticketId: string) =>
+    renderHook(({ id }: { id: string }) => useDraft({ ticketId: id }), {
+      initialProps: { id: ticketId },
+    });
+
+  it("keeps text whose save failed until the agent comes back to the ticket", async () => {
+    let isOffline = true;
+    const calls = mockFetch((c) => {
+      if (!c.url.includes("tkt_offline") || c.method === "GET") return json({ draft: null });
+      return isOffline
+        ? errorJson(503, "unavailable", "Try later.")
+        : json(serverDraft(String(c.body.body)));
+    });
+    const { result, rerender } = openDraft("tkt_offline");
+    await waitFor(() => expect(result.current.status).toBe("idle"));
+    act(() => result.current.setBody("<p>do not lose me</p>", "html"));
+    rerender({ id: "tkt_other" });
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+    await wait(50);
+    rerender({ id: "tkt_offline" });
+    await wait(50);
+    expect(result.current).toMatchObject({ body: "<p>do not lose me</p>", status: "error" });
+    isOffline = false;
+    await act(() => result.current.retry());
+    expect(result.current.status).toBe("saved");
+  });
+
+  it("does not call an emptied composer saved when a slow save ends after the send", async () => {
+    const gate = deferred<Response>();
+    const calls = mockFetch((c) => {
+      if (c.method === "PUT") return gate.promise;
+      return json(c.method === "DELETE" ? { ok: true } : { draft: null });
+    });
+    const { result } = openDraft("tkt_slow");
+    await waitFor(() => expect(result.current.status).toBe("idle"));
+    act(() => result.current.setBody("<p>sent</p>", "html"));
+    act(() => void result.current.retry());
+    await waitFor(() => expect(result.current.status).toBe("saving"));
+    let cleared!: Promise<void>;
+    act(() => {
+      cleared = result.current.clear("<p>sent</p>");
+    });
+    gate.resolve(json(serverDraft("<p>sent</p>")));
+    await act(() => cleared);
+    expect(result.current).toMatchObject({ body: "", status: "idle", savedAt: null });
+    expect(calls.at(-1)?.method).toBe("DELETE");
+  });
+
+  it("keeps text that replaced the sent message while it was on its way", async () => {
+    const calls = mockFetch((c) =>
+      json(c.method === "PUT" ? serverDraft(String(c.body.body)) : { draft: null }),
+    );
+    const { result } = openDraft("tkt_ai");
+    await waitFor(() => expect(result.current.status).toBe("idle"));
+    act(() => result.current.setBody("<p>sent</p>", "html"));
+    act(() => result.current.setBody("An AI draft that arrived during the send", "plain"));
+    await act(() => result.current.clear("<p>sent</p>"));
+    expect(result.current.body).toBe("An AI draft that arrived during the send");
+    expect(calls.map((c) => c.method)).not.toContain("DELETE");
+  });
+
+  it("deletes the stored draft when the agent left the ticket during the send", async () => {
+    const calls = mockFetch((c) =>
+      json(c.method === "GET" ? serverDraft("<p>sent</p>") : { draft: null }),
+    );
+    const { result, unmount } = openDraft("tkt_left");
+    await waitFor(() => expect(result.current.body).toBe("<p>sent</p>"));
+    const { clear } = result.current;
+    unmount();
+    await wait(20);
+    await clear("<p>sent</p>");
+    expect(calls.at(-1)?.method).toBe("DELETE");
+  });
+
+  it.each([
+    { chosen: "internal_note", stored: "message" },
+    { chosen: "message", stored: "internal_note" },
+  ] as const)(
+    "stays an internal note when $chosen is chosen while a stored $stored loads",
+    async ({ chosen, stored }) => {
+      const gate = deferred<Response>();
+      mockFetch((c) => (c.method === "GET" ? gate.promise : undefined));
+      const { result } = openDraft(`tkt_kind_${stored}`);
+      act(() => result.current.setKind(chosen));
+      gate.resolve(json(serverDraft("<p>He sounds angry</p>", { kind: stored })));
+      await waitFor(() => expect(result.current.body).toBe("<p>He sounds angry</p>"));
+      expect(result.current.kind).toBe("internal_note");
+    },
+  );
+
+  it("forgets unsent text and failed sends when the agent signs out", async () => {
+    const calls = mockFetch((c) => (c.url.endsWith("/draft") ? json({ draft: null }) : undefined));
+    const sent: string[] = [];
+    const onSend = vi.fn(async ({ clientMessageId }: { clientMessageId: string }) => {
+      sent.push(clientMessageId);
+      throw new TypeError("Failed to fetch");
+    });
+    const open = () =>
+      render(
+        <Providers>
+          <Composer
+            orgId={ORG_ID}
+            ticketId="tkt_private"
+            customerName="Jane"
+            onSendMessage={onSend}
+          />
+        </Providers>,
+      );
+    const send = async () => {
+      await screen.findByRole("button", { name: "Bold" });
+      await wait(50);
+      expect(screen.getByRole("textbox", { name: "Reply message" })).toHaveTextContent("");
+      typeInEditor("My private words");
+      fireEvent.click(screen.getByRole("button", { name: /Send reply/ }));
+      await waitFor(() => expect(onSend).toHaveBeenCalled());
+      await wait(20);
+    };
+    const first = open();
+    await send();
+    await act(() => purgeAllClientState(createAppQueryClient()));
+    first.unmount();
+    await wait(800);
+    expect(calls.filter((c) => c.method === "PUT")).toEqual([]);
+
+    onSend.mockClear();
+    open();
+    await send();
+    expect(sent[1]).not.toBe(sent[0]);
   });
 });
 
@@ -560,8 +693,24 @@ describe("inbox", () => {
     const view = render(ui(false));
     vi.setSystemTime(new Date("2026-03-04T13:00:00Z"));
     view.rerender(ui(true));
-    fireEvent.click(await screen.findByRole("button", { name: /In 2 hours/ }));
+    const preset = await screen.findByRole("button", { name: /In 2 hours/ });
+    await waitFor(() => expect(preset).toBeEnabled());
+    fireEvent.click(preset);
     expect(onSnooze.mock.calls[0]?.[0].until).toBeGreaterThan(Date.now());
+  });
+
+  it("offers no snooze presets before the workspace's business hours are known", async () => {
+    const gate = deferred<Response>();
+    mockFetch((c) => (c.url.startsWith("/api/sla") ? gate.promise : undefined));
+    render(
+      <Providers>
+        <SnoozePopover orgId={ORG_ID} open onOpenChange={vi.fn()} onSnooze={vi.fn()} />
+      </Providers>,
+    );
+    const preset = await screen.findByRole("button", { name: /In 2 hours/ });
+    expect(preset).toBeDisabled();
+    gate.resolve(json({ businessHours: null, policies: [] }));
+    await waitFor(() => expect(preset).toBeEnabled());
   });
 
   it("keeps a trailing space in the ticket search box after the debounce", async () => {
@@ -1093,6 +1242,41 @@ describe("settings", () => {
     expect(screen.queryByText("Old inbox")).toBeInTheDocument();
   });
 
+  it("says so when refreshing the webhook deliveries fails", async () => {
+    let reads = 0;
+    mockFetch((c) => {
+      if (c.url === "/api/organization/webhooks") {
+        return list([
+          {
+            id: "whk_1",
+            kind: "generic",
+            url: "https://hooks.example.com/x",
+            events: ["ticket.created"],
+            enabled: true,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]);
+      }
+      if (c.url.endsWith("/deliveries")) {
+        reads += 1;
+        return reads === 1 ? list([]) : errorJson(400, "bad_request", "Deliveries are down.");
+      }
+      return undefined;
+    });
+    const client = createAppQueryClient();
+    render(
+      <Providers client={client}>
+        <WebhooksSection />
+      </Providers>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /deliveries/i }));
+    await screen.findByText(/No delivery attempts recorded yet/);
+    await act(() => client.invalidateQueries({ queryKey: ["webhook-deliveries"] }));
+    expect(await screen.findByText("Deliveries are down.")).toBeInTheDocument();
+    expect(screen.getByText(/No delivery attempts recorded yet/)).toBeInTheDocument();
+  });
+
   it("keeps an open inbox edit form when another inbox is made default", async () => {
     mockFetch((c) => {
       if (c.method === "PATCH")
@@ -1214,6 +1398,25 @@ describe("settings", () => {
 });
 
 describe("command palette", () => {
+  it("keeps the workspace on screen when the palette cannot be downloaded", async () => {
+    mockFetch(() => undefined);
+    vi.doMock("../shell/CommandPalette", () => {
+      throw new TypeError("Failed to fetch dynamically imported module");
+    });
+    try {
+      render(
+        <Providers>
+          <AppShell />
+        </Providers>,
+      );
+      fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+      expect(await screen.findByText(/Could not load the command palette/)).toBeInTheDocument();
+      expect(screen.getByRole("navigation", { name: "Primary" })).toBeInTheDocument();
+    } finally {
+      vi.doUnmock("../shell/CommandPalette");
+    }
+  });
+
   it("keeps the keyboard-selected command when ticket results arrive", async () => {
     mockFetch((c) =>
       c.url.startsWith("/api/search")
@@ -1257,6 +1460,17 @@ describe("routes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("navigation", { name: "Primary" })).toBeInTheDocument();
     expect(screen.getByTestId("path")).toHaveTextContent("/team");
+  });
+
+  it("keeps the agent signed in when reloading the session fails, unless it belongs to a new one", async () => {
+    mockFetch((c) =>
+      c.url === "/api/auth/me" ? errorJson(503, "unavailable", "Try later.") : undefined,
+    );
+    const { result } = renderHook(() => useAuth(), { wrapper: Providers });
+    await act(() => result.current.refresh());
+    expect(result.current).toMatchObject({ status: "authenticated", session: SESSION });
+    await act(() => result.current.switchWorkspace("org_other"));
+    expect(result.current).toMatchObject({ status: "error", session: null });
   });
 
   it("sends a signed-out visitor to /login", async () => {
@@ -1320,6 +1534,58 @@ describe("inbox actions", () => {
     expect(await screen.findByText(/1 ticket skipped/)).toBeInTheDocument();
     expect(screen.getByLabelText("Select ticket #101")).not.toBeChecked();
     expect(screen.getByLabelText("Select ticket #102")).toBeChecked();
+  });
+
+  it("does not bring a selection back with the filters it was made with", async () => {
+    mockFetch((c) =>
+      c.url.startsWith("/api/tickets?") ? list([ticket({ number: 101 })]) : undefined,
+    );
+    const ledger = (filters: InboxFilters) => (
+      <Providers client={client}>
+        <TicketLedger
+          orgId={ORG_ID}
+          searchEncryptionMode="blind_tokens"
+          filters={filters}
+          selectedTicketId={null}
+          counts={undefined}
+          membersById={new Map()}
+          searchInputRef={createRef<HTMLInputElement>()}
+          onChangeFilters={() => undefined}
+          onOpenCreateDialog={() => undefined}
+        />
+      </Providers>
+    );
+    const client = createAppQueryClient();
+    const view = render(ledger(FILTERS));
+    fireEvent.click(await screen.findByLabelText("Select ticket #101"));
+    expect(screen.getByLabelText("Select ticket #101")).toBeChecked();
+    view.rerender(ledger({ ...FILTERS, priority: "high" }));
+    expect(await screen.findByLabelText("Select ticket #101")).not.toBeChecked();
+    view.rerender(ledger(FILTERS));
+    expect(await screen.findByLabelText("Select ticket #101")).not.toBeChecked();
+  });
+
+  it("reads the thread and the lists again after a tag change", async () => {
+    const calls = mockFetch((c) => {
+      if (c.url === "/api/tickets/tkt_1") return json(detail());
+      if (c.url.endsWith("/tags")) return json({ tag: { id: "tag_1", name: "vip", color: "red" } });
+      return undefined;
+    });
+    const client = createAppQueryClient();
+    const invalidated = vi.spyOn(client, "invalidateQueries");
+    const { result } = renderHook(() => useConversation({ orgId: ORG_ID, ticketId: "tkt_1" }), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <Providers client={client}>{children}</Providers>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    const reads = () => calls.filter((c) => c.url === "/api/tickets/tkt_1").length;
+    await act(() => result.current.addTag({ tagId: "tag_1" }));
+    await waitFor(() => expect(reads()).toBe(2));
+    act(() => result.current.removeTag("tag_1"));
+    await waitFor(() => expect(reads()).toBe(3));
+    const listReads = invalidated.mock.calls.filter(([f]) => f?.queryKey?.[0] === "tickets");
+    expect(listReads).toHaveLength(2);
   });
 
   it("stays in note mode after an internal note, so the next one is not emailed", async () => {

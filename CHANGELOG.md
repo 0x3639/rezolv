@@ -33,5 +33,6 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 - **Backups and maintenance:** scheduled and large backups run to completion, retention and pruning reach every organization, and key rotation continues past a damaged row.
 - **Privacy:** exports and erasures cover every ticket, messages written on other customers' tickets, and undelivered mail.
 - **Tickets and search:** retried replies are saved once, customers' original words stay searchable on long tickets, and snoozing no longer moves a ticket to a different SLA policy or repeats a breach alert.
-- **Accounts:** overlapping edits no longer re-enable a disabled member or inbox, and a temporary failure no longer uses up an invitation or password reset link.
-- **Web app:** drafts survive ticket switches and retries, internal-note mode stays on after a note, attachments with non-Latin names upload, and lists reach items beyond the first page.
+- **Accounts:** overlapping edits no longer re-enable a disabled member or inbox, a temporary failure no longer uses up an invitation or password reset link, and a session revoked during a password change can no longer complete it.
+- **Customers:** deleting an email address while it is being made the primary one no longer leaves a customer without a primary address.
+- **Web app:** drafts survive ticket switches, retries, and failed saves, and are forgotten on sign-out, internal-note mode stays on after a note, attachments with non-Latin names upload, and lists reach items beyond the first page.

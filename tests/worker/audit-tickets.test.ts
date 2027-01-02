@@ -24,7 +24,7 @@ import {
   requireSessionAuth,
   SESSION_COOKIE_HOST,
 } from "../../src/middleware";
-import type { TicketRecord } from "../../src/repos";
+import { refreshTicketSearchDocument, type TicketRecord } from "../../src/repos";
 import { createCustomersRoutes } from "../../src/routes/customers";
 import { createMcpRoutes } from "../../src/routes/mcp";
 import { createSearchRoutes } from "../../src/routes/search";
@@ -592,7 +592,9 @@ describe("Audit: tickets, customers, search, tags", () => {
   it("T11 the message preview never ends in a broken emoji", async () => {
     const h = await makeHarness("aud-preview-emoji");
     const { ticket } = await newTicket(h, { body: `${"a".repeat(159)}😀 tail` });
-    expect(ticket.lastMessagePreview).not.toContain("\uFFFD");
+    expect(ticket.lastMessagePreview).toMatch(/^a{159}/);
+    // Neither replaced nor cut in half.
+    expect(ticket.lastMessagePreview).not.toMatch(/\uFFFD|\p{Surrogate}/u);
   });
 
   it("T12 the org search sweep keeps message words for every ticket it rebuilds", async () => {
@@ -707,5 +709,101 @@ describe("Audit: tickets, customers, search, tags", () => {
       .bind(ticket.id, h.tenant.orgId)
       .first();
     expect(stored).toEqual({ messages: 1, jobs: 1, counted: 1 });
+  });
+
+  it("adding a tag the ticket already has changes and logs nothing", async () => {
+    const h = await makeHarness("aud-tag-twice");
+    const { ticket } = await newTicket(h, {});
+    const add = () =>
+      h.call<{ tag: { id: string } }>("POST", `/api/tickets/${ticket.id}/tags`, { name: "vip" });
+    const first = await add();
+    const again = await add();
+    expect(again.status).toBe(first.status);
+    expect(again.json.tag).toEqual(first.json.tag);
+    const logged = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM activity_logs WHERE ticket_id = ? AND event_type = 'ticket.tag_added'",
+    )
+      .bind(ticket.id)
+      .first<{ n: number }>();
+    expect(logged?.n).toBe(1);
+  });
+
+  it("plaintext_fts indexes a batch of documents larger than one D1 string", async () => {
+    const h = await makeHarness("aud-fts-large", { SEARCH_ENCRYPTION_MODE: "plaintext_fts" });
+    // 64 CJK characters per word: 250 words take 48 KB, and a document up to 384 KB.
+    const word = (n: number) => String.fromCodePoint(0x4e00 + n).padEnd(64, "\u6f22");
+    const body = (from: number) =>
+      Array.from({ length: 250 }, (_, i) => word(from * 250 + i)).join(" ");
+    const ids: string[] = [];
+    for (let t = 0; t < 8; t++) {
+      const { ticket } = await newTicket(h, { subject: `Large ${t}` });
+      ids.push(ticket.id);
+      await insertCustomerMessages(
+        h,
+        ticket.id,
+        Array.from({ length: 8 }, (_, i) => body(i)),
+        Date.now(),
+      );
+    }
+    // Local D1 accepts longer strings than the 2,000,000 bytes that the real one allows.
+    let longest = 0;
+    const measuring = {
+      batch: (statements: D1PreparedStatement[]) => env.DB.batch(statements),
+      prepare: (sql: string) => {
+        const statement = env.DB.prepare(sql);
+        return {
+          bind: (...values: unknown[]) => {
+            for (const value of values) {
+              longest = Math.max(longest, new TextEncoder().encode(String(value)).byteLength);
+            }
+            return statement.bind(...values);
+          },
+        };
+      },
+    } as unknown as D1Database;
+    await refreshTicketSearchDocument(
+      measuring,
+      createKeyring(h.testEnv),
+      h.testEnv,
+      h.tenant.orgId,
+      ...ids,
+    );
+    expect(longest).toBeGreaterThan(1_000_000);
+    expect(longest).toBeLessThan(2_000_000);
+    expect((await searchIds(h, word(1_999))).sort()).toEqual([...ids].sort());
+  });
+
+  it("indexes the newest part of a thread that is too large to load", async () => {
+    const h = await makeHarness("aud-fts-bounded");
+    const { ticket } = await newTicket(h, {});
+    const filler = "lorem ipsum ".repeat(30_000);
+    const names = ["oldest", "older", "middle", "newer", "newest"];
+    await insertCustomerMessages(
+      h,
+      ticket.id,
+      names.map((name) => `${name} ${filler}`),
+      Date.now(),
+    );
+    const loaded: number[] = [];
+    const counting = {
+      prepare: (sql: string) => env.DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        const results = await env.DB.batch<Record<string, unknown>>(statements);
+        const bodies = results.flatMap((r) => r.results.flatMap((row) => row.body_text ?? []));
+        loaded.push(bodies.reduce<number>((sum, text) => sum + String(text).length, 0));
+        return results;
+      },
+    } as unknown as D1Database;
+    await refreshTicketSearchDocument(
+      counting,
+      createKeyring(h.testEnv),
+      h.testEnv,
+      h.tenant.orgId,
+      ticket.id,
+    );
+    expect(loaded[0]).toBeGreaterThan(1_000_000);
+    expect(loaded[0]).toBeLessThan(1_600_000);
+    expect(await searchIds(h, "newest")).toEqual([ticket.id]);
+    expect(await searchIds(h, "oldest")).toEqual([]);
   });
 });

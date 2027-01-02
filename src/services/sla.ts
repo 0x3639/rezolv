@@ -326,15 +326,16 @@ export async function updateSlaPolicy(
     assertTargetsReachable(businessHours, [next]);
   }
 
-  const targetsGiven =
-    input.firstResponseMinutes !== undefined || input.resolutionMinutes !== undefined;
+  const targetsGiven = [input.firstResponseMinutes, input.resolutionMinutes, input.enabled].some(
+    (value) => value !== undefined,
+  );
   const set = assignColumns({
     name: input.name,
     priority: input.priority,
-    // Checked as a pair above, so written as a pair.
+    // Checked together above, so written together: another edit may have changed one meanwhile.
     first_response_minutes: targetsGiven ? next.firstResponseMinutes : undefined,
     resolution_minutes: targetsGiven ? next.resolutionMinutes : undefined,
-    enabled: input.enabled === undefined ? undefined : Number(input.enabled),
+    enabled: targetsGiven ? Number(next.enabled) : undefined,
     updated_at: nowMs,
   });
   const update = d1

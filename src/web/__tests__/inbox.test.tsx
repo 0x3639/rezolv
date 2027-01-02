@@ -450,7 +450,7 @@ describe("useDraft", () => {
 
     // Clear tkt_1 AFTER switching to tkt_2
     await act(async () => {
-      await clearFirstTicket();
+      await clearFirstTicket("Draft for ticket 1");
     });
 
     expect(deletedUrls).toEqual(["/api/operations/tickets/tkt_1/draft"]);
