@@ -8,24 +8,27 @@ import type { ReactElement } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { axe } from "vitest-axe";
+import { readinessKey } from "../hooks/useWorkspaceData";
+import { createAppQueryClient } from "../lib/queryClient";
 import {
-  createAppQueryClient,
   PENDING_INVITE_TOKEN_KEY,
-  queryKeys,
   safeLocalStorage,
   safeSessionStorage,
   SETUP_BANNER_DISMISSED_KEY,
-} from "../lib";
-import {
-  AcceptInvitePage,
-  ForgotPasswordPage,
-  LoginPage,
-  ResetPasswordPage,
-  SetupPage,
-  SignupPage,
-} from "../pages/auth";
-import { AuthProvider, ThemeProvider, ToastProvider } from "../providers";
-import { AppShell, CommandPalette, NotificationsPopover, SetupBanner } from "../shell";
+} from "../lib/safeStorage";
+import { AcceptInvitePage } from "../pages/auth/AcceptInvitePage";
+import { ForgotPasswordPage } from "../pages/auth/ForgotPasswordPage";
+import { LoginPage } from "../pages/auth/LoginPage";
+import { ResetPasswordPage } from "../pages/auth/ResetPasswordPage";
+import { SetupPage } from "../pages/auth/SetupPage";
+import { SignupPage } from "../pages/auth/SignupPage";
+import { AuthProvider } from "../providers/AuthProvider";
+import { ThemeProvider } from "../providers/ThemeProvider";
+import { ToastProvider } from "../providers/ToastProvider";
+import { AppShell } from "../shell/AppShell";
+import { CommandPalette } from "../shell/CommandPalette";
+import { NotificationsPopover } from "../shell/NotificationsPopover";
+import { SetupBanner } from "../shell/SetupBanner";
 import type {
   AuthConfigResponse,
   AuthSession,
@@ -765,7 +768,7 @@ describe("Phase 5b — App Shell & Auth/Setup Pages", () => {
 
       // A new blocking check appears -> dismissal auto-resets and banner re-appears
       queryClient.setQueryData(
-        queryKeys.readiness(SINGLE_MODE_SESSION.organization.id),
+        readinessKey(SINGLE_MODE_SESSION.organization.id),
         reportTwoFailures,
       );
       expect(

@@ -2,65 +2,31 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { Hono, type Context } from "hono";
 import * as z from "zod";
-import {
-  checkNativeRateLimit,
-  requirePrincipal,
-  requireSessionAuth,
-  type AppEnv,
-} from "../middleware";
+import { requirePrincipal, requireSessionAuth, type AppEnv } from "../middleware";
 import {
   classifyTicket,
   draftTicketReply,
+  MAX_TRANSLATE_CHARS,
   summarizeTicket,
   translateTicketContent,
+  type AssistantCall,
+  type AssistantResult,
+  type AssistantRoutesOptions,
 } from "../services/assistant";
-import { ValidationError } from "../shared/errors";
+import { parseJson, writeLimit } from "./helpers";
 
-export interface AssistantRoutesOptions {
-  readonly fetchFn?: typeof fetch;
-  readonly dohFetchFn?: typeof fetch;
-  readonly externalEndpointUrl?: string;
-  readonly allowTestDomains?: boolean;
-}
+const ticketSchema = z.object({ ticketId: z.string().trim().min(1).max(128) }).strict();
 
-const summarizeSchema = z
-  .object({
-    ticketId: z.string().trim().min(1).max(128),
-  })
-  .strict();
+const draftSchema = ticketSchema.extend({
+  instructions: z.string().trim().max(500).optional(),
+  tone: z.enum(["professional", "friendly", "concise"]).optional(),
+});
 
-const draftSchema = z
-  .object({
-    ticketId: z.string().trim().min(1).max(128),
-    instructions: z.string().trim().max(500).optional(),
-    tone: z.enum(["professional", "friendly", "concise"]).optional(),
-  })
-  .strict();
-
-const classifySchema = z
-  .object({
-    ticketId: z.string().trim().min(1).max(128),
-  })
-  .strict();
-
-const translateSchema = z
-  .object({
-    ticketId: z.string().trim().min(1).max(128),
-    messageId: z.string().trim().min(1).max(128).optional(),
-    text: z.string().max(10_000).optional(),
-    targetLanguage: z.string().trim().min(2).max(64),
-  })
-  .strict();
-
-async function parseJson<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T> {
-  let raw: unknown;
-  try {
-    raw = await c.req.json();
-  } catch {
-    throw new ValidationError("Request body must be valid JSON.");
-  }
-  return schema.parse(raw);
-}
+const translateSchema = ticketSchema.extend({
+  messageId: z.string().trim().min(1).max(128).optional(),
+  text: z.string().max(MAX_TRANSLATE_CHARS).optional(),
+  targetLanguage: z.string().trim().min(2).max(64),
+});
 
 /**
  * Mountable AI Assistant sub-app (`/api/assistant`).
@@ -71,94 +37,29 @@ async function parseJson<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T
 export function createAssistantRoutes(options: AssistantRoutesOptions = {}): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
 
-  routes.use("*", requireSessionAuth);
-
-  routes.post("/summarize", async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `ai:${principal.organizationId}:${principal.userId}`,
-    );
-
-    const body = await parseJson(c, summarizeSchema);
-    const result = await summarizeTicket(c.env.DB, c.get("keyring"), c.env, principal, body, {
-      selfHosts: c.get("selfHosts"),
-      requestId: c.get("requestId"),
-      fetchFn: options.fetchFn,
-      dohFetchFn: options.dohFetchFn,
-      externalEndpointUrl: options.externalEndpointUrl,
-      allowTestDomains: options.allowTestDomains,
-    });
-    return c.json(result, 200);
-  });
-
-  routes.post("/draft", async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `ai:${principal.organizationId}:${principal.userId}`,
-    );
-
-    const body = await parseJson(c, draftSchema);
-    const result = await draftTicketReply(c.env.DB, c.get("keyring"), c.env, principal, body, {
-      selfHosts: c.get("selfHosts"),
-      requestId: c.get("requestId"),
-      fetchFn: options.fetchFn,
-      dohFetchFn: options.dohFetchFn,
-      externalEndpointUrl: options.externalEndpointUrl,
-      allowTestDomains: options.allowTestDomains,
-    });
-    return c.json(result, 200);
-  });
-
-  routes.post("/classify", async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `ai:${principal.organizationId}:${principal.userId}`,
-    );
-
-    const body = await parseJson(c, classifySchema);
-    const result = await classifyTicket(c.env.DB, c.get("keyring"), c.env, principal, body, {
-      selfHosts: c.get("selfHosts"),
-      requestId: c.get("requestId"),
-      fetchFn: options.fetchFn,
-      dohFetchFn: options.dohFetchFn,
-      externalEndpointUrl: options.externalEndpointUrl,
-      allowTestDomains: options.allowTestDomains,
-    });
-    return c.json(result, 200);
-  });
-
-  routes.post("/translate", async (c) => {
-    const principal = requirePrincipal(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `ai:${principal.organizationId}:${principal.userId}`,
-    );
-
-    const body = await parseJson(c, translateSchema);
-    const result = await translateTicketContent(
-      c.env.DB,
-      c.get("keyring"),
-      c.env,
-      principal,
-      body,
-      {
+  const handle =
+    <Input>(
+      schema: z.ZodType<Input>,
+      action: (call: AssistantCall, input: Input) => Promise<AssistantResult<unknown>>,
+    ) =>
+    async (c: Context<AppEnv>) => {
+      const input = await parseJson(c, schema);
+      const call = {
+        ...options,
+        env: c.env,
+        keyring: c.get("keyring"),
+        principal: requirePrincipal(c),
         selfHosts: c.get("selfHosts"),
         requestId: c.get("requestId"),
-        fetchFn: options.fetchFn,
-        dohFetchFn: options.dohFetchFn,
-        externalEndpointUrl: options.externalEndpointUrl,
-        allowTestDomains: options.allowTestDomains,
-      },
-    );
-    return c.json(result, 200);
-  });
+      };
+      return c.json(await action(call, input), 200);
+    };
+
+  routes.use("*", requireSessionAuth, writeLimit("ai"));
+  routes.post("/summarize", handle(ticketSchema, summarizeTicket));
+  routes.post("/draft", handle(draftSchema, draftTicketReply));
+  routes.post("/classify", handle(ticketSchema, classifyTicket));
+  routes.post("/translate", handle(translateSchema, translateTicketContent));
 
   return routes;
 }

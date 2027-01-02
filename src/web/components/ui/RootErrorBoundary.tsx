@@ -4,9 +4,8 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "./Button";
 
-export interface RootErrorBoundaryProps {
+interface RootErrorBoundaryProps {
   readonly children: ReactNode;
-  readonly fallback?: (error: Error, reset: () => void) => ReactNode;
 }
 
 interface RootErrorBoundaryState {
@@ -35,10 +34,6 @@ export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErr
     const { error } = this.state;
     if (!error) {
       return this.props.children;
-    }
-
-    if (this.props.fallback) {
-      return this.props.fallback(error, this.handleReset);
     }
 
     return (

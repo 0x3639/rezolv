@@ -3,6 +3,7 @@
 import { redactSensitiveText, sanitizeAuditMetadata } from "../../security";
 import { generateId, ID_PREFIXES } from "../../shared/ids";
 import type { ActivityActorType } from "../../shared/types";
+import { insertRows } from "./batch";
 
 const MAX_ACTOR_LABEL_LENGTH = 120;
 
@@ -73,29 +74,7 @@ export function buildActivityLogStatement(
   readonly values: ActivityLogInsertValues;
 } {
   const values = buildActivityLogValues(input);
-  const statement = d1
-    .prepare(
-      `INSERT INTO activity_logs (
-         id, organization_id, ticket_id, actor_user_id, actor_type, actor_label,
-         event_type, entity_type, entity_id, metadata, request_id, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      values.id,
-      values.organizationId,
-      values.ticketId,
-      values.actorUserId,
-      values.actorType,
-      values.actorLabel,
-      values.eventType,
-      values.entityType,
-      values.entityId,
-      values.metadata,
-      values.requestId,
-      values.createdAt,
-    );
-
-  return { id: values.id, statement, values };
+  return { id: values.id, statement: insertRows(d1, "activity_logs", [values]), values };
 }
 
 /**

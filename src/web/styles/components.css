@@ -321,12 +321,6 @@
     border-color: currentColor;
   }
 
-  .banner--violet {
-    background-color: var(--badge-violet-bg);
-    color: var(--badge-violet-ink);
-    border-color: currentColor;
-  }
-
   .setup-banner {
     display: flex;
     align-items: center;
@@ -393,12 +387,6 @@
     width: 24px;
     height: 24px;
     font-size: 0.6875rem;
-  }
-
-  .avatar--lg {
-    width: 38px;
-    height: 38px;
-    font-size: var(--text-row-title);
   }
 
   .avatar--agent {
@@ -568,12 +556,6 @@
 
   /* KPI Strip & Cards */
   .kpi-grid,
-  .measure-strip {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: var(--space-3);
-  }
-
   .kpi-grid--five {
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }

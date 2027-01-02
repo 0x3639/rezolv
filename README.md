@@ -59,6 +59,8 @@ nodebox npm run build             # Production Vite client bundle build
 nodebox npm run deploy:dry-run    # Cloudflare Worker bundle & binding validation
 ```
 
+Two suites need more than the default `nodebox` image: prefix worker tests with `NODEBOX_IMAGE=node:24-bookworm` (CA certificates) and E2E tests with `NODEBOX_IMAGE=mcr.microsoft.com/playwright:v1.65.1-noble` (browsers).
+
 ## Production Deployment
 
 See the full provisioning, DNS (`cf-bounce.rezolv.help`), FLE key rotation, zero-downtime `MAIL_PROVIDER` cutover/rollback, and webhook verification guide in **[docs/deployment.md](./docs/deployment.md)**.

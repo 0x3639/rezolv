@@ -1,46 +1,26 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle } from "lucide-react";
-import { useId, useState, type FormEvent, type ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
-import { Button } from "../../components/ui";
-import {
-  api,
-  PENDING_INVITE_TOKEN_KEY,
-  queryKeys,
-  safeRedirectPath,
-  safeSessionStorage,
-} from "../../lib";
-import { useAuth } from "../../providers";
-import type { LoginResponse, ReadyProbeResponse } from "../../types/api";
-import { AuthLayout, useAuthConfig } from "./AuthLayout";
-import { TurnstileWidget } from "./TurnstileWidget";
+import { Banner } from "../../components/ui/Banner";
+import { Button } from "../../components/ui/Button";
+import { TextField } from "../../components/ui/Field";
+import { useAppMutation } from "../../hooks/useAppMutation";
+import { api } from "../../lib/api";
+import { safeRedirectPath } from "../../lib/safeRedirect";
+import { PENDING_INVITE_TOKEN_KEY, safeSessionStorage } from "../../lib/safeStorage";
+import { useAuth } from "../../providers/AuthProvider";
+import type { LoginResponse } from "../../types/api";
+import { AuthForm, AuthLayout, useAuthConfig, useTurnstile } from "./AuthLayout";
 
-async function probeDeploymentReady(signal?: AbortSignal): Promise<ReadyProbeResponse> {
-  const response = await fetch("/api/ready", {
-    method: "GET",
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-
-  try {
-    const payload = (await response.json()) as Partial<ReadyProbeResponse>;
-    if (typeof payload.ready === "boolean") {
-      return {
-        ready: payload.ready,
-        migrationsApplied: payload.migrationsApplied,
-        migrationsExpected: payload.migrationsExpected,
-        missingMigrations: payload.missingMigrations,
-      };
-    }
-  } catch {
-    // Non-JSON response falls back to HTTP status check below.
-  }
-
-  return { ready: response.ok };
+/** `/api/ready` answers 503 with a JSON body while the deployment is not ready. */
+async function probeDeploymentReady(signal: AbortSignal): Promise<boolean> {
+  const response = await fetch("/api/ready", { credentials: "same-origin", signal });
+  const payload = (await response.json().catch(() => null)) as { ready?: unknown } | null;
+  return typeof payload?.ready === "boolean" ? payload.ready : response.ok;
 }
 
 export function LoginPage(): ReactElement {
@@ -48,159 +28,90 @@ export function LoginPage(): ReactElement {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
-  const emailId = useId();
-  const passwordId = useId();
-
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
-  const [turnstileReset, setTurnstileReset] = useState(0);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [completingLogin, setCompletingLogin] = useState(false);
 
-  const configQuery = useAuthConfig();
+  const config = useAuthConfig().data;
   const readyQuery = useQuery({
-    queryKey: queryKeys.ready(),
+    queryKey: ["ready"],
     queryFn: ({ signal }) => probeDeploymentReady(signal),
-    staleTime: 30_000,
     retry: false,
   });
 
   const redirectTarget = safeRedirectPath(searchParams.get("next"));
 
-  const loginMutation = useMutation({
-    mutationFn: async (payload: {
-      readonly email: string;
-      readonly password: string;
-      readonly turnstileToken?: string;
-    }) =>
-      api<LoginResponse>("/api/auth/login", {
-        method: "POST",
-        body: payload,
-        skipUnauthEvent: true,
-      }),
+  const login = useAppMutation({
+    mutationFn: (body: { email: string; password: string; turnstileToken?: string }) =>
+      api<LoginResponse>("/api/auth/login", { method: "POST", body, skipUnauthEvent: true }),
     onSuccess: async () => {
-      setCompletingLogin(true);
-      try {
-        const preservesInvite =
-          redirectTarget === "/accept-invite" || redirectTarget === "/accept-invitation";
-        const stashedInvite = preservesInvite
-          ? safeSessionStorage.getItem(PENDING_INVITE_TOKEN_KEY)
-          : null;
-
-        await auth.completeAuthTransition();
-
-        if (preservesInvite && stashedInvite) {
-          safeSessionStorage.setItem(PENDING_INVITE_TOKEN_KEY, stashedInvite);
-        }
-
-        navigate(redirectTarget, { replace: true });
-      } finally {
-        setCompletingLogin(false);
+      // Signing in purges client state, including the invitation this login was started for.
+      const pendingInvite = redirectTarget.startsWith("/accept-invit")
+        ? safeSessionStorage.getItem(PENDING_INVITE_TOKEN_KEY)
+        : null;
+      await auth.completeAuthTransition();
+      if (pendingInvite) {
+        safeSessionStorage.setItem(PENDING_INVITE_TOKEN_KEY, pendingInvite);
       }
+      navigate(redirectTarget, { replace: true });
     },
-    onError: (err: unknown) => {
-      setTurnstileToken(null);
-      setTurnstileReset((prev) => prev + 1);
-      setFormError(err instanceof Error ? err.message : "Could not sign in. Please try again.");
-    },
+    onError: () => turnstile.reset(),
+    errorToast: false,
+    errorFallback: "Could not sign in. Please try again.",
   });
+  const turnstile = useTurnstile("login", login.setFormError);
 
-  if (auth.status === "authenticated" && !completingLogin) {
+  if (auth.status === "authenticated" && !login.isPending) {
     return <Navigate to={redirectTarget} replace />;
   }
 
-  const config = configQuery.data;
-  const showCreateOwnerLink = Boolean(config && (!config.bootstrapped || config.allowSignups));
-  const turnstileSiteKey = config?.turnstileSiteKey ?? null;
-  const deploymentNotReady = readyQuery.data !== undefined && !readyQuery.data.ready;
-
-  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
-    event.preventDefault();
-    setFormError(null);
-
+  const handleSubmit = (): void => {
     const trimmedEmail = email.trim();
     if (trimmedEmail.length === 0 || password.length === 0) {
-      setFormError("Enter your email address and password.");
-      return;
+      login.setFormError("Enter your email address and password.");
+    } else if (turnstile.unsolved) {
+      login.setFormError("Complete the verification challenge before signing in.");
+    } else {
+      login.mutate({ email: trimmedEmail, password, ...turnstile.payload });
     }
-
-    if (turnstileSiteKey && !turnstileToken) {
-      setFormError("Complete the verification challenge before signing in.");
-      return;
-    }
-
-    loginMutation.mutate({
-      email: trimmedEmail,
-      password,
-      ...(turnstileToken ? { turnstileToken } : {}),
-    });
   };
 
   return (
     <AuthLayout title="Sign in to Rezolv" subtitle="Enter your workspace credentials to continue.">
-      {deploymentNotReady ? (
-        <div className="banner banner--amber" role="status">
-          <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
-            <AlertTriangle
-              size={16}
-              aria-hidden="true"
-              style={{ flexShrink: 0, marginTop: "2px" }}
-            />
-            <span>
-              Deployment readiness check reported not ready. Verify D1 migrations and{" "}
-              <code>ENCRYPTION_KEYS</code> before signing in.
-            </span>
-          </div>
-        </div>
+      {readyQuery.data === false ? (
+        <Banner tone="amber" role="status" icon={AlertTriangle}>
+          Deployment readiness check reported not ready. Verify D1 migrations and{" "}
+          <code>ENCRYPTION_KEYS</code> before signing in.
+        </Banner>
       ) : null}
 
-      {formError ? (
-        <div className="banner banner--red" role="alert">
-          <span>{formError}</span>
-        </div>
-      ) : null}
-
-      <form
+      <AuthForm
+        error={login.formError}
+        submitLabel="Sign in"
+        busy={login.isPending}
         onSubmit={handleSubmit}
-        noValidate
-        style={{ display: "flex", flexDirection: "column", gap: "14px" }}
       >
+        <TextField
+          id="login-email"
+          label="Email address"
+          name="email"
+          type="email"
+          autoComplete="email"
+          placeholder="you@rezolv.help"
+          value={email}
+          onChange={setEmail}
+          required
+        />
         <div className="field">
-          <label className="field-label" htmlFor={emailId}>
-            Email address
-          </label>
-          <input
-            id={emailId}
-            name="email"
-            type="email"
-            autoComplete="email"
-            className="input"
-            placeholder="you@rezolv.help"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            required
-          />
-        </div>
-
-        <div className="field">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-            }}
-          >
-            <label className="field-label" htmlFor={passwordId}>
+          <div className="row row--between" style={{ gap: "8px" }}>
+            <label className="field-label" htmlFor="login-password">
               Password
             </label>
-            <Link to="/forgot-password" style={{ fontSize: "var(--text-meta)", fontWeight: 700 }}>
+            <Link to="/forgot-password" className="strong" style={{ fontSize: "var(--text-meta)" }}>
               Forgot password?
             </Link>
           </div>
           <input
-            id={passwordId}
+            id="login-password"
             name="password"
             type="password"
             autoComplete="current-password"
@@ -210,34 +121,15 @@ export function LoginPage(): ReactElement {
             required
           />
         </div>
+        {turnstile.widget}
+      </AuthForm>
 
-        <TurnstileWidget
-          siteKey={turnstileSiteKey}
-          action="login"
-          resetSignal={turnstileReset}
-          onToken={setTurnstileToken}
-          onError={(msg) => setFormError(msg)}
-        />
-
-        <Button type="submit" variant="primary" fullWidth loading={loginMutation.isPending}>
-          Sign in
-        </Button>
-      </form>
-
-      {showCreateOwnerLink ? (
-        <div
-          className="card card--surface"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "10px",
-            marginTop: "6px",
-          }}
-        >
-          <p style={{ margin: 0, fontSize: "var(--text-ui)", color: "var(--fg-secondary)" }}>
-            {config && !config.bootstrapped
-              ? "First time running Rezolv? Initialize your workspace and owner account."
-              : "Need a new workspace on this deployment?"}
+      {config && (!config.bootstrapped || config.allowSignups) ? (
+        <div className="card card--surface stack" style={{ gap: "10px", marginTop: "6px" }}>
+          <p className="body-copy" style={{ margin: 0 }}>
+            {config.bootstrapped
+              ? "Need a new workspace on this deployment?"
+              : "First time running Rezolv? Initialize your workspace and owner account."}
           </p>
           <Button asChild variant="secondary" fullWidth>
             <Link to="/signup">Create owner account</Link>

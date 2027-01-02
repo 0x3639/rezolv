@@ -1,27 +1,17 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent } from "react";
+import { NAV_ITEMS } from "../shell/navigation";
 
-export const SHELL_CHORD_ROUTES: Readonly<Record<string, string>> = {
-  i: "/inbox",
-  d: "/dashboard",
-  c: "/customers",
-  k: "/knowledge-base",
-  r: "/reports",
-  a: "/automations",
-  t: "/team",
-  s: "/settings",
-};
-
-export const DEFAULT_CHORD_WINDOW_MS = 1_000;
+const CHORD_ROUTES = new Map(NAV_ITEMS.map((item) => [item.chordKey, item.to]));
+const CHORD_WINDOW_MS = 1_000;
 
 /**
- * WeakSet tracking KeyboardEvents already consumed by a shell chord or global palette shortcut
- * so downstream Inbox single-key listeners (`j`/`k`/`r`/`p`/`z`) never double-fire on the same
- * event without retaining a strong reference to DOM events (Spec 03 §2.3).
+ * KeyboardEvents already handled by one shortcut listener, so that no other listener acts on the
+ * same key press: `G R` opens Reports instead of the reply composer (Spec 03 §2.3).
  */
-export const consumedKeyboardEvents = new WeakSet<KeyboardEvent>();
+const consumedKeyboardEvents = new WeakSet<KeyboardEvent>();
 
 export function markKeyboardEventConsumed(event: KeyboardEvent): void {
   consumedKeyboardEvents.add(event);
@@ -31,141 +21,90 @@ export function isKeyboardEventConsumed(event: KeyboardEvent): boolean {
   return consumedKeyboardEvents.has(event);
 }
 
-/**
- * Returns `true` when focus sits inside any editable form field or contenteditable surface.
- */
+/** `true` when focus sits inside a form field or contenteditable surface. */
 export function isEditableTarget(target: EventTarget | null): boolean {
-  if (typeof HTMLElement === "undefined" || !(target instanceof HTMLElement)) {
-    return false;
-  }
   return (
-    target.isContentEditable ||
-    Boolean(target.closest("input, textarea, select, [contenteditable]"))
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      target.closest("input, textarea, select, [contenteditable]") !== null)
   );
 }
 
-/**
- * Returns `true` while any modal dialog or alertdialog is mounted in the DOM.
- */
 export function isModalDialogOpen(): boolean {
-  if (typeof document === "undefined") {
-    return false;
-  }
-  return Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+  return document.querySelector('[role="dialog"], [role="alertdialog"]') !== null;
 }
 
-export interface UseChordsOptions {
+/** `true` when a key press is typing, a browser shortcut, or belongs to an open dialog. */
+export function isSingleKeySuppressed(event: KeyboardEvent): boolean {
+  return (
+    event.metaKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    isEditableTarget(event.target) ||
+    isModalDialogOpen()
+  );
+}
+
+interface UseChordsOptions {
   readonly enabled?: boolean;
   readonly onNavigate: (path: string) => void;
-  readonly onOpenCommandPalette?: () => void;
-  readonly chordWindowMs?: number;
-  readonly routes?: Readonly<Record<string, string>>;
+  readonly onOpenCommandPalette: () => void;
 }
 
-export interface UseChordsResult {
-  readonly chordPending: boolean;
-}
-
+/** Shell shortcuts: `G` then a page key within a second, and Cmd/Ctrl+K for the palette. */
 export function useChords({
   enabled = true,
   onNavigate,
   onOpenCommandPalette,
-  chordWindowMs = DEFAULT_CHORD_WINDOW_MS,
-  routes = SHELL_CHORD_ROUTES,
-}: UseChordsOptions): UseChordsResult {
-  const [chordPending, setChordPending] = useState(false);
-  const pendingRef = useRef(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const onNavigateRef = useRef(onNavigate);
-  const onOpenPaletteRef = useRef(onOpenCommandPalette);
-  const routesRef = useRef(routes);
+}: UseChordsOptions): void {
+  const navigate = useEffectEvent(onNavigate);
+  const openCommandPalette = useEffectEvent(onOpenCommandPalette);
 
   useEffect(() => {
-    onNavigateRef.current = onNavigate;
-    onOpenPaletteRef.current = onOpenCommandPalette;
-    routesRef.current = routes;
-  }, [onNavigate, onOpenCommandPalette, routes]);
-
-  useEffect(() => {
-    if (!enabled || typeof window === "undefined") {
+    if (!enabled) {
       return;
     }
-
-    const resetChord = () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      pendingRef.current = false;
-      setChordPending(false);
-    };
+    let chordStartedAt: number | null = null;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isKeyboardEventConsumed(event)) {
         return;
       }
-
       const key = event.key.toLowerCase();
 
-      // Global Cmd+K / Ctrl+K opens Command Palette even from editable fields (unless a modal is open)
+      // Cmd/Ctrl+K works from inside form fields too, but not on top of another dialog.
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === "k") {
-        if (!onOpenPaletteRef.current) {
-          return;
-        }
-        if (isModalDialogOpen()) {
-          return;
-        }
-        event.preventDefault();
-        markKeyboardEventConsumed(event);
-        resetChord();
-        onOpenPaletteRef.current();
-        return;
-      }
-
-      // Suppress single-key chords when modifiers are pressed, target is editable, or a modal is open
-      if (
-        event.metaKey ||
-        event.ctrlKey ||
-        event.altKey ||
-        isEditableTarget(event.target) ||
-        isModalDialogOpen()
-      ) {
-        if (pendingRef.current) {
-          resetChord();
+        if (!isModalDialogOpen()) {
+          event.preventDefault();
+          markKeyboardEventConsumed(event);
+          chordStartedAt = null;
+          openCommandPalette();
         }
         return;
       }
 
-      if (pendingRef.current) {
-        const destination = routesRef.current[key];
-        resetChord();
+      const isChordPending =
+        chordStartedAt !== null && Date.now() - chordStartedAt < CHORD_WINDOW_MS;
+      chordStartedAt = null;
+      if (isSingleKeySuppressed(event)) {
+        return;
+      }
+      if (isChordPending) {
+        const destination = CHORD_ROUTES.get(key);
         if (destination) {
           event.preventDefault();
           markKeyboardEventConsumed(event);
-          onNavigateRef.current(destination);
+          navigate(destination);
         }
-        return;
-      }
-
-      if (key === "g" && !event.shiftKey) {
+      } else if (key === "g" && !event.shiftKey) {
         markKeyboardEventConsumed(event);
-        pendingRef.current = true;
-        setChordPending(true);
-        timerRef.current = setTimeout(() => {
-          pendingRef.current = false;
-          timerRef.current = null;
-          setChordPending(false);
-        }, chordWindowMs);
+        chordStartedAt = Date.now();
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      resetChord();
-    };
-  }, [chordWindowMs, enabled]);
-
-  return { chordPending };
+    // Capture phase: page listeners mount before the shell's and would otherwise handle the
+    // second key of a chord first.
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [enabled]);
 }

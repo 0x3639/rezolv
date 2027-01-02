@@ -11,24 +11,17 @@ const migrationsDir = path.join(rootDir, "drizzle", "migrations");
 const metaDir = path.join(migrationsDir, "meta");
 const journalPath = path.join(metaDir, "_journal.json");
 
-function snapshotDirectory(dirPath) {
-  const entries = new Map();
-  if (!fs.existsSync(dirPath)) return entries;
-
-  const walk = (current) => {
-    for (const dirent of fs.readdirSync(current, { withFileTypes: true })) {
-      const fullPath = path.join(current, dirent.name);
-      const relPath = path.relative(migrationsDir, fullPath);
-      if (dirent.isDirectory()) {
-        walk(fullPath);
-      } else {
-        const hash = crypto.createHash("sha256").update(fs.readFileSync(fullPath)).digest("hex");
-        entries.set(relPath, hash);
-      }
-    }
-  };
-  walk(dirPath);
-  return entries;
+function snapshotMigrations() {
+  const files = fs
+    .readdirSync(migrationsDir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath, entry.name));
+  return new Map(
+    files.map((file) => [
+      path.relative(migrationsDir, file),
+      crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+    ]),
+  );
 }
 
 function diffSnapshots(before, after) {
@@ -107,7 +100,7 @@ try {
 }
 
 // 4. Run drizzle-kit generate TWICE and assert 0-diff no-op idempotency (M2)
-const beforeSnap = snapshotDirectory(migrationsDir);
+const beforeSnap = snapshotMigrations();
 for (let pass = 1; pass <= 2; pass++) {
   let out;
   try {
@@ -117,7 +110,7 @@ for (let pass = 1; pass <= 2; pass++) {
       `drizzle-kit generate (pass ${pass}) failed:\n${err.stdout ?? ""}\n${err.stderr ?? err.message}`,
     );
   }
-  const afterSnap = snapshotDirectory(migrationsDir);
+  const afterSnap = snapshotMigrations();
   const diffs = diffSnapshots(beforeSnap, afterSnap);
   if (diffs.length > 0) {
     fail(

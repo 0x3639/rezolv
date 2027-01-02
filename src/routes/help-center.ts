@@ -24,20 +24,15 @@ export function createHelpCenterRoutes(): Hono<AppEnv> {
   );
 
   routes.get("/:workspace", publicLimit, async (c) => {
-    const workspace = c.req.param("workspace");
-    const result = await listPublicHelpCenterArticles(c.env.DB, workspace, {
-      category: c.req.query("category"),
-      q: c.req.query("q"),
-      limit: c.req.query("limit"),
-      cursor: c.req.query("cursor"),
-    });
+    const { category, q, limit, cursor } = c.req.query();
+    const options = { category, q, limit, cursor };
+    const result = await listPublicHelpCenterArticles(c.env.DB, c.req.param("workspace"), options);
     setPublicCacheControl(c);
     return c.json(result, 200);
   });
 
   routes.get("/:workspace/:slug", publicLimit, async (c) => {
-    const workspace = c.req.param("workspace");
-    const slug = c.req.param("slug");
+    const { workspace, slug } = c.req.param();
     const result = await getPublicHelpCenterArticle(c.env.DB, workspace, slug);
     setPublicCacheControl(c);
     return c.json(result, 200);

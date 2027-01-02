@@ -1,110 +1,171 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BookOpen,
-  Check,
-  Copy,
   ExternalLink,
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type FormEvent, type ReactElement } from "react";
+import { useState, type FormEvent, type ReactElement } from "react";
 import { Link } from "react-router";
 import {
   Badge,
   Button,
-  ConfirmAlertDialog,
+  ConfirmTargetDialog,
+  CopyButton,
   EmptyState,
-  ErrorState,
-  SkeletonLines,
+  Field,
+  FormError,
+  LoadMore,
+  Page,
+  QueryView,
+  SearchInput,
+  SelectField,
+  TextAreaField,
+  TextField,
 } from "../components/ui";
-import { api, ApiError, encodePathSegment, formatRelativeTime } from "../lib";
-import { useAuth, useToast } from "../providers";
-import type { BodyFormat, KbArticleRecord, KbArticleStatus, PaginatedResponse } from "../types/api";
+import { useAppMutation } from "../hooks/useAppMutation";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { usePagedList } from "../hooks/usePagedList";
+import { useWorkspace } from "../hooks/useWorkspace";
+import { ApiError, api, encodePathSegment, formatRelativeTime } from "../lib";
+import { useToast } from "../providers/ToastProvider";
+import type { BodyFormat, KbArticleRecord, KbArticleStatus } from "../types/api";
 
-type KbEditorMode =
-  | { readonly mode: "closed" }
-  | { readonly mode: "create" }
-  | { readonly mode: "edit"; readonly article: KbArticleRecord };
-
-interface KbArticleEditorProps {
-  readonly initialArticle: KbArticleRecord | null;
-  readonly busy: boolean;
-  readonly conflictMessage: string | null;
-  readonly reloadingLatest: boolean;
-  readonly onReloadLatest: () => void;
-  readonly onCancel: () => void;
-  readonly onSubmit: (payload: {
-    readonly title: string;
-    readonly slug?: string;
-    readonly category: string;
-    readonly bodyFormat: BodyFormat;
-    readonly body: string;
-    readonly status: KbArticleStatus;
-  }) => void;
+interface ArticleForm {
+  readonly title: string;
+  readonly slug: string;
+  readonly category: string;
+  readonly bodyFormat: BodyFormat;
+  readonly body: string;
+  readonly status: KbArticleStatus;
 }
 
-function KbArticleEditor({
-  initialArticle,
-  busy,
-  conflictMessage,
-  reloadingLatest,
-  onReloadLatest,
-  onCancel,
-  onSubmit,
-}: KbArticleEditorProps): ReactElement {
-  const [title, setTitle] = useState(initialArticle?.title ?? "");
-  const [slug, setSlug] = useState(initialArticle?.slug ?? "");
-  const [category, setCategory] = useState(initialArticle?.category ?? "General");
-  const [status, setStatus] = useState<KbArticleStatus>(initialArticle?.status ?? "draft");
-  const [bodyFormat, setBodyFormat] = useState<BodyFormat>(initialArticle?.bodyFormat ?? "plain");
-  const [body, setBody] = useState(initialArticle?.body ?? "");
-  const [validationError, setValidationError] = useState<string | null>(null);
+interface ArticleResponse {
+  readonly article: KbArticleRecord;
+}
+
+const EMPTY_ARTICLE: ArticleForm = {
+  title: "",
+  slug: "",
+  category: "General",
+  bodyFormat: "plain",
+  body: "",
+  status: "draft",
+};
+
+const STATUS_LABELS: Readonly<Record<KbArticleStatus, string>> = {
+  draft: "Draft",
+  published: "Published",
+};
+
+const ARTICLES_PATH = "/api/knowledge-base";
+const articlePath = (id: string): string => `${ARTICLES_PATH}/${encodePathSegment(id)}`;
+const ARTICLE_KEYS = [["kb-articles"]] as const;
+
+const isVersionConflict = (error: unknown): boolean =>
+  error instanceof ApiError && error.code === "kb_version_conflict";
+
+interface ArticleEditorProps {
+  /** The version being edited; `null` creates a new article. */
+  readonly article: KbArticleRecord | null;
+  readonly onReloaded: (latest: KbArticleRecord) => void;
+  readonly onClose: () => void;
+}
+
+function ArticleEditor({ article, onReloaded, onClose }: ArticleEditorProps): ReactElement {
+  const toast = useToast();
+  const [edits, setEdits] = useState<Partial<ArticleForm>>({});
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
+  const form = { ...(article ?? EMPTY_ARTICLE), ...edits };
+
+  const save = useAppMutation({
+    mutationFn: () => {
+      const slug = form.slug.trim();
+      const body = {
+        title: form.title.trim(),
+        ...(slug ? { slug } : {}),
+        category: form.category.trim() || "General",
+        bodyFormat: form.bodyFormat,
+        body: form.body,
+        status: form.status,
+      };
+      return article
+        ? api<ArticleResponse>(articlePath(article.id), {
+            method: "PATCH",
+            body: { ...body, version: article.version },
+          })
+        : api<ArticleResponse>(ARTICLES_PATH, { method: "POST", body });
+    },
+    onSuccess: onClose,
+    onError: (error) => {
+      if (!isVersionConflict(error)) {
+        return false;
+      }
+      setConflictMessage((error as ApiError).message);
+      return true;
+    },
+    invalidate: ARTICLE_KEYS,
+    success: article ? "Article updated." : "Knowledge Base article created.",
+    errorFallback: article ? "Failed to update article." : "Failed to create article.",
+  });
+
+  const reload = useAppMutation({
+    mutationFn: (id: string) => api<ArticleResponse>(articlePath(id)),
+    onSuccess: ({ article: latest }) => {
+      toast.info(`Loaded latest version (v${latest.version}).`);
+      onReloaded(latest);
+    },
+    invalidate: ARTICLE_KEYS,
+    errorFallback: "Failed to reload latest article.",
+  });
+
+  const change = (fields: Partial<ArticleForm>) => setEdits((prev) => ({ ...prev, ...fields }));
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setValidationError(null);
-    if (!title.trim()) {
-      setValidationError("Article title is required.");
-      return;
+    if (!form.title.trim()) {
+      save.setFormError("Article title is required.");
+    } else if (!form.body.trim()) {
+      save.setFormError("Article body is required.");
+    } else {
+      save.mutate();
     }
-    if (!body.trim()) {
-      setValidationError("Article body is required.");
-      return;
-    }
-    onSubmit({
-      title: title.trim(),
-      ...(slug.trim().length > 0 ? { slug: slug.trim() } : {}),
-      category: category.trim() || "General",
-      bodyFormat,
-      body,
-      status,
-    });
   };
+
+  const formatButton = (bodyFormat: BodyFormat, label: string) => (
+    <Button
+      variant={form.bodyFormat === bodyFormat ? "primary" : "ghost"}
+      size="sm"
+      aria-pressed={form.bodyFormat === bodyFormat}
+      onClick={() => change({ bodyFormat })}
+    >
+      {label}
+    </Button>
+  );
 
   return (
     <form
       onSubmit={handleSubmit}
-      className="card"
-      style={{ display: "flex", flexDirection: "column", gap: "14px" }}
-      aria-label={initialArticle ? `Edit article ${initialArticle.title}` : "Create KB article"}
+      className="card stack"
+      style={{ gap: "14px" }}
+      aria-label={article ? `Edit article ${article.title}` : "Create KB article"}
     >
       <div className="card-header" style={{ marginBottom: 0 }}>
         <h2 className="card-title">
-          {initialArticle ? `Edit article (v${initialArticle.version})` : "New article"}
+          {article ? `Edit article (v${article.version})` : "New article"}
         </h2>
-        <Badge tone={bodyFormat === "html" ? "blue" : "neutral"}>
-          {bodyFormat === "html" ? "HTML format" : "Plain text"}
+        <Badge tone={form.bodyFormat === "html" ? "blue" : "neutral"}>
+          {form.bodyFormat === "html" ? "HTML format" : "Plain text"}
         </Badge>
       </div>
 
-      {conflictMessage ? (
+      {article && conflictMessage ? (
         <div className="banner banner--amber" role="alert">
           <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
             <AlertTriangle
@@ -117,74 +178,56 @@ function KbArticleEditor({
               <div>{conflictMessage}</div>
             </div>
           </div>
-          <Button variant="secondary" size="sm" loading={reloadingLatest} onClick={onReloadLatest}>
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={reload.isPending}
+            onClick={() => reload.mutate(article.id)}
+          >
             <RefreshCw size={14} aria-hidden="true" />
             Reload latest
           </Button>
         </div>
       ) : null}
 
-      {validationError ? (
-        <div className="banner banner--red" role="alert">
-          {validationError}
-        </div>
-      ) : null}
+      <FormError message={save.formError} />
 
       <div className="form-grid">
-        <div className="field">
-          <label className="field-label" htmlFor="kb-title-input">
-            Title
-          </label>
-          <input
-            id="kb-title-input"
-            className="input"
-            placeholder="Getting started with Rezolv"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            required
-          />
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="kb-slug-input">
-            Slug
-          </label>
-          <input
-            id="kb-slug-input"
-            className="input"
-            placeholder="auto-generated-from-title"
-            value={slug}
-            onChange={(e) => setSlug(e.target.value)}
-          />
-        </div>
+        <TextField
+          id="kb-title-input"
+          label="Title"
+          placeholder="Getting started with Rezolv"
+          value={form.title}
+          onChange={(title) => change({ title })}
+          required
+        />
+        <TextField
+          id="kb-slug-input"
+          label="Slug"
+          placeholder="auto-generated-from-title"
+          value={form.slug}
+          onChange={(slug) => change({ slug })}
+        />
       </div>
 
       <div className="form-grid">
-        <div className="field">
-          <label className="field-label" htmlFor="kb-category-input">
-            Category
-          </label>
-          <input
-            id="kb-category-input"
-            className="input"
-            placeholder="General"
-            value={category}
-            onChange={(e) => setCategory(e.target.value)}
-          />
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="kb-status-select">
-            Status
-          </label>
-          <select
-            id="kb-status-select"
-            className="select"
-            value={status}
-            onChange={(e) => setStatus(e.target.value as KbArticleStatus)}
-          >
-            <option value="draft">Draft</option>
-            <option value="published">Published</option>
-          </select>
-        </div>
+        <TextField
+          id="kb-category-input"
+          label="Category"
+          placeholder="General"
+          value={form.category}
+          onChange={(category) => change({ category })}
+        />
+        <SelectField
+          id="kb-status-select"
+          label="Status"
+          value={form.status}
+          onChange={(status) => change({ status })}
+          options={[
+            { value: "draft", label: STATUS_LABELS.draft },
+            { value: "published", label: STATUS_LABELS.published },
+          ]}
+        />
         <div className="field">
           <span className="field-label" id="kb-body-format-label">
             Body format
@@ -194,286 +237,143 @@ function KbArticleEditor({
             aria-labelledby="kb-body-format-label"
             style={{ display: "flex", gap: "8px" }}
           >
-            <Button
-              variant={bodyFormat === "plain" ? "primary" : "ghost"}
-              size="sm"
-              aria-pressed={bodyFormat === "plain"}
-              onClick={() => setBodyFormat("plain")}
-            >
-              Plain text
-            </Button>
-            <Button
-              variant={bodyFormat === "html" ? "primary" : "ghost"}
-              size="sm"
-              aria-pressed={bodyFormat === "html"}
-              onClick={() => setBodyFormat("html")}
-            >
-              HTML
-            </Button>
+            {formatButton("plain", "Plain text")}
+            {formatButton("html", "HTML")}
           </div>
         </div>
       </div>
 
-      <div className="field">
-        <label className="field-label" htmlFor="kb-body-textarea">
-          Article body
-        </label>
-        <textarea
-          id="kb-body-textarea"
-          className="textarea"
-          style={{ minHeight: "180px" }}
-          placeholder={
-            bodyFormat === "plain"
-              ? "Write plain text paragraphs separated by blank lines. Characters like < and > render verbatim."
-              : "<p>Write allowlisted HTML (p, strong, em, ul, ol, li, code, pre, blockquote, a).</p>"
-          }
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          required
-        />
-        <span className="field-hint">
-          {bodyFormat === "plain"
+      <TextAreaField
+        id="kb-body-textarea"
+        label="Article body"
+        style={{ minHeight: "180px" }}
+        placeholder={
+          form.bodyFormat === "plain"
+            ? "Write plain text paragraphs separated by blank lines. Characters like < and > render verbatim."
+            : "<p>Write allowlisted HTML (p, strong, em, ul, ol, li, code, pre, blockquote, a).</p>"
+        }
+        hint={
+          form.bodyFormat === "plain"
             ? "Plain text renders verbatim without HTML parsing."
-            : "HTML is strictly sanitized on write and render."}
-        </span>
-      </div>
+            : "HTML is strictly sanitized on write and render."
+        }
+        value={form.body}
+        onChange={(body) => change({ body })}
+        required
+      />
 
       <div className="form-actions">
-        <Button variant="ghost" size="sm" disabled={busy} onClick={onCancel}>
+        <Button variant="ghost" size="sm" disabled={save.isPending} onClick={onClose}>
           Cancel
         </Button>
-        <Button type="submit" variant="primary" size="sm" loading={busy}>
-          {initialArticle ? "Save article" : "Create article"}
+        <Button type="submit" variant="primary" size="sm" loading={save.isPending}>
+          {article ? "Save article" : "Create article"}
         </Button>
       </div>
     </form>
   );
 }
 
+interface EditorState {
+  readonly article: KbArticleRecord | null;
+  /** Changes when the form has to start over, dropping unsaved edits. */
+  readonly session: number;
+}
+
 export function KnowledgeBasePage(): ReactElement {
-  const { session } = useAuth();
-  const orgId = session?.organization.id ?? "workspace";
-  const orgSlug = session?.organization.slug ?? "workspace";
-  const isAdminOrOwner = session?.role === "admin" || session?.role === "owner";
+  const { session, orgId, isAdmin } = useWorkspace();
   const queryClient = useQueryClient();
-  const toast = useToast();
+  const orgSlug = encodePathSegment(session?.organization.slug ?? "workspace");
 
   const [searchInput, setSearchInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("");
-  const [categoryFilter, setCategoryFilter] = useState<string>("");
-  const [editorMode, setEditorMode] = useState<KbEditorMode>({ mode: "closed" });
-  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
-  const [reloadingLatest, setReloadingLatest] = useState(false);
+  const q = useDebouncedValue(searchInput.trim());
+  const [status, setStatus] = useState<KbArticleStatus | "">("");
+  const [category, setCategory] = useState("");
+  const [editor, setEditor] = useState<EditorState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<KbArticleRecord | null>(null);
-  const [copiedUrl, setCopiedUrl] = useState(false);
 
-  const publicHelpUrl = `https://rezolv.help/help/${encodePathSegment(orgSlug)}`;
-  const localHelpPath = `/help/${encodePathSegment(orgSlug)}`;
+  const openEditor = (article: KbArticleRecord | null) =>
+    setEditor((prev) => ({ article, session: (prev?.session ?? 0) + 1 }));
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedQuery(searchInput.trim());
-    }, 250);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [searchInput]);
-
-  const articlesQuery = useQuery({
-    queryKey: [
-      "kb-articles",
-      orgId,
-      { q: debouncedQuery, status: statusFilter, category: categoryFilter },
-    ],
-    queryFn: ({ signal }) => {
-      const params = new URLSearchParams();
-      if (debouncedQuery) params.set("q", debouncedQuery);
-      if (statusFilter) params.set("status", statusFilter);
-      if (categoryFilter) params.set("category", categoryFilter);
-      const qs = params.toString();
-      return api<PaginatedResponse<KbArticleRecord>>(`/api/knowledge-base${qs ? `?${qs}` : ""}`, {
-        signal,
-      });
-    },
+  const list = usePagedList<KbArticleRecord>({
+    queryKey: ["kb-articles", orgId],
+    path: ARTICLES_PATH,
+    params: { q, status, category },
   });
+  const categories = [
+    ...new Set([...(list.data ?? []).map((article) => article.category), category]),
+  ]
+    .filter((name) => name.trim())
+    .sort((a, b) => a.localeCompare(b));
 
-  const articles = useMemo(() => articlesQuery.data?.items ?? [], [articlesQuery.data]);
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    for (const article of articles) {
-      if (article.category.trim().length > 0) {
-        set.add(article.category);
-      }
-    }
-    if (categoryFilter) {
-      set.add(categoryFilter);
-    }
-    return [...set].sort((a, b) => a.localeCompare(b));
-  }, [articles, categoryFilter]);
-
-  const createMutation = useMutation({
-    mutationFn: (payload: {
-      readonly title: string;
-      readonly slug?: string;
-      readonly category: string;
-      readonly bodyFormat: BodyFormat;
-      readonly body: string;
-      readonly status: KbArticleStatus;
-    }) =>
-      api<{ article: KbArticleRecord }>("/api/knowledge-base", {
-        method: "POST",
-        body: payload,
-      }),
-    onSuccess: async () => {
-      setEditorMode({ mode: "closed" });
-      setConflictMessage(null);
-      toast.success("Knowledge Base article created.");
-      await queryClient.invalidateQueries({ queryKey: ["kb-articles"] });
-    },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to create article.");
-    },
-  });
-
-  const updateMutation = useMutation({
-    mutationFn: ({
-      id,
-      patch,
-    }: {
-      readonly id: string;
-      readonly patch: {
-        readonly title?: string;
-        readonly slug?: string;
-        readonly category?: string;
-        readonly bodyFormat?: BodyFormat;
-        readonly body?: string;
-        readonly status?: KbArticleStatus;
-        readonly version: number;
-      };
-    }) =>
-      api<{ article: KbArticleRecord }>(`/api/knowledge-base/${encodePathSegment(id)}`, {
+  const publish = useAppMutation({
+    mutationFn: (article: KbArticleRecord) =>
+      api<ArticleResponse>(articlePath(article.id), {
         method: "PATCH",
-        body: patch,
+        body: {
+          status: article.status === "published" ? "draft" : "published",
+          version: article.version,
+        },
       }),
-    onSuccess: async (_res, vars) => {
-      setConflictMessage(null);
-      if (editorMode.mode === "edit" && editorMode.article.id === vars.id) {
-        setEditorMode({ mode: "closed" });
+    onSuccess: ({ article }, previous) =>
+      // An editor open on the version that was just published moves on to the new one and keeps
+      // its unsaved edits. On an older version it must still run into the conflict when saving.
+      setEditor((open) =>
+        open?.article?.id === article.id && open.article.version === previous.version
+          ? { ...open, article }
+          : open,
+      ),
+    onError: (error) => {
+      if (isVersionConflict(error)) {
+        void queryClient.invalidateQueries({ queryKey: ["kb-articles"] });
       }
-      toast.success("Article updated.");
-      await queryClient.invalidateQueries({ queryKey: ["kb-articles"] });
     },
-    onError: (err: unknown) => {
-      if (err instanceof ApiError && err.status === 409 && err.code === "kb_version_conflict") {
-        setConflictMessage(
-          err.message ||
-            "This article changed in another session. Reload the latest version before saving.",
-        );
-        return;
-      }
-      toast.error(err instanceof Error ? err.message : "Failed to update article.");
-    },
+    invalidate: ARTICLE_KEYS,
+    success: "Article updated.",
+    errorFallback: "Failed to update article.",
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: (id: string) =>
-      api(`/api/knowledge-base/${encodePathSegment(id)}`, { method: "DELETE" }),
-    onSuccess: async (_res, deletedId) => {
+  const remove = useAppMutation({
+    mutationFn: ({ id }: KbArticleRecord) => api(articlePath(id), { method: "DELETE" }),
+    onSuccess: (_result, { id }) => {
       setDeleteTarget(null);
-      if (editorMode.mode === "edit" && editorMode.article.id === deletedId) {
-        setEditorMode({ mode: "closed" });
-        setConflictMessage(null);
-      }
-      toast.success("Article deleted.");
-      await queryClient.invalidateQueries({ queryKey: ["kb-articles"] });
+      setEditor((open) => (open?.article?.id === id ? null : open));
     },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to delete article.");
-    },
+    invalidate: ARTICLE_KEYS,
+    success: "Article deleted.",
+    errorFallback: "Failed to delete article.",
   });
 
-  const handleCopyHelpUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(publicHelpUrl);
-      setCopiedUrl(true);
-      toast.success("Help Center URL copied.");
-      window.setTimeout(() => setCopiedUrl(false), 2000);
-    } catch {
-      toast.error("Could not copy URL to clipboard.");
-    }
-  };
-
-  const handleReloadLatest = async () => {
-    if (editorMode.mode !== "edit" || reloadingLatest) {
-      return;
-    }
-    setReloadingLatest(true);
-    try {
-      const res = await api<{ article: KbArticleRecord }>(
-        `/api/knowledge-base/${encodePathSegment(editorMode.article.id)}`,
-      );
-      setEditorMode({ mode: "edit", article: res.article });
-      setConflictMessage(null);
-      toast.info(`Loaded latest version (v${res.article.version}).`);
-      await queryClient.invalidateQueries({ queryKey: ["kb-articles"] });
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to reload latest article.");
-    } finally {
-      setReloadingLatest(false);
-    }
-  };
+  const publicHelpUrl = `https://rezolv.help/help/${orgSlug}`;
 
   return (
-    <div className="standard-page">
-      <header className="page-header">
-        <div className="page-header-copy">
-          <h1 className="page-title">Knowledge Base</h1>
-          <p className="page-subtitle">
-            Author and publish self-service articles to your public Help Center.
-          </p>
+    <Page
+      title="Knowledge Base"
+      subtitle="Author and publish self-service articles to your public Help Center."
+      actions={
+        isAdmin ? (
+          <Button variant="primary" size="sm" onClick={() => openEditor(null)}>
+            <Plus size={15} aria-hidden="true" />
+            New article
+          </Button>
+        ) : null
+      }
+    >
+      <div className="card card--surface stack" style={{ gap: "8px" }}>
+        <div className="strong" style={{ fontSize: "var(--text-ui)" }}>
+          Public Help Center URL
         </div>
-        {isAdminOrOwner ? (
-          <div className="page-header-actions">
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setConflictMessage(null);
-                setEditorMode({ mode: "create" });
-              }}
-            >
-              <Plus size={15} aria-hidden="true" />
-              New article
-            </Button>
-          </div>
-        ) : null}
-      </header>
-
-      {/* Public Help Center URL card */}
-      <div
-        className="card card--surface"
-        style={{ display: "flex", flexDirection: "column", gap: "8px" }}
-      >
-        <div style={{ fontSize: "var(--text-ui)", fontWeight: 700 }}>Public Help Center URL</div>
         <div className="code-snippet-row">
           <pre className="code-snippet">{publicHelpUrl}</pre>
-          <Button
+          <CopyButton
+            text={publicHelpUrl}
+            label="Copy URL"
             variant="secondary"
-            size="sm"
-            onClick={() => {
-              void handleCopyHelpUrl();
-            }}
-          >
-            {copiedUrl ? (
-              <Check size={14} aria-hidden="true" />
-            ) : (
-              <Copy size={14} aria-hidden="true" />
-            )}
-            {copiedUrl ? "Copied" : "Copy URL"}
-          </Button>
+            successToast="Help Center URL copied."
+            errorToast="Could not copy URL to clipboard."
+          />
           <Button asChild variant="ghost" size="sm">
-            <Link to={localHelpPath}>
+            <Link to={`/help/${orgSlug}`}>
               <ExternalLink size={14} aria-hidden="true" />
               Open
             </Link>
@@ -481,226 +381,123 @@ export function KnowledgeBasePage(): ReactElement {
         </div>
       </div>
 
-      {/* Unified keyed editor */}
-      {editorMode.mode !== "closed" && isAdminOrOwner ? (
-        <KbArticleEditor
-          key={
-            editorMode.mode === "create"
-              ? "create"
-              : `${editorMode.article.id}:${editorMode.article.version}`
-          }
-          initialArticle={editorMode.mode === "edit" ? editorMode.article : null}
-          busy={createMutation.isPending || updateMutation.isPending}
-          conflictMessage={conflictMessage}
-          reloadingLatest={reloadingLatest}
-          onReloadLatest={() => {
-            void handleReloadLatest();
-          }}
-          onCancel={() => {
-            setEditorMode({ mode: "closed" });
-            setConflictMessage(null);
-          }}
-          onSubmit={(payload) => {
-            if (editorMode.mode === "create") {
-              createMutation.mutate(payload);
-            } else {
-              updateMutation.mutate({
-                id: editorMode.article.id,
-                patch: { ...payload, version: editorMode.article.version },
-              });
-            }
-          }}
+      {editor && isAdmin ? (
+        <ArticleEditor
+          key={editor.session}
+          article={editor.article}
+          onReloaded={openEditor}
+          onClose={() => setEditor(null)}
         />
       ) : null}
 
-      {/* Filter toolbar */}
       <div className="form-grid" style={{ alignItems: "end" }}>
-        <div className="field">
-          <label className="field-label" htmlFor="kb-search-input">
-            Search articles
-          </label>
-          <div style={{ position: "relative" }}>
-            <Search
-              size={15}
-              aria-hidden="true"
-              style={{
-                position: "absolute",
-                left: "12px",
-                top: "50%",
-                transform: "translateY(-50%)",
-                color: "var(--fg-muted)",
-                pointerEvents: "none",
-              }}
-            />
-            <input
-              id="kb-search-input"
-              type="search"
-              className="input"
-              style={{ paddingLeft: "36px" }}
-              placeholder="Search title, slug, or content…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-            />
-          </div>
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="kb-filter-status">
-            Status
-          </label>
-          <select
-            id="kb-filter-status"
-            className="select"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-          >
-            <option value="">All statuses</option>
-            <option value="published">Published</option>
-            <option value="draft">Draft</option>
-          </select>
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor="kb-filter-category">
-            Category
-          </label>
-          <select
-            id="kb-filter-category"
-            className="select"
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-          >
-            <option value="">All categories</option>
-            {categories.map((cat) => (
-              <option key={cat} value={cat}>
-                {cat}
-              </option>
-            ))}
-          </select>
-        </div>
+        <Field id="kb-search-input" label="Search articles">
+          <SearchInput
+            id="kb-search-input"
+            placeholder="Search title, slug, or content…"
+            value={searchInput}
+            onChange={setSearchInput}
+          />
+        </Field>
+        <SelectField
+          id="kb-filter-status"
+          label="Status"
+          value={status}
+          onChange={setStatus}
+          options={[
+            { value: "", label: "All statuses" },
+            { value: "published", label: STATUS_LABELS.published },
+            { value: "draft", label: STATUS_LABELS.draft },
+          ]}
+        />
+        <SelectField
+          id="kb-filter-category"
+          label="Category"
+          value={category}
+          onChange={setCategory}
+          options={[
+            { value: "", label: "All categories" },
+            ...categories.map((name) => ({ value: name, label: name })),
+          ]}
+        />
       </div>
 
-      {/* Article list */}
-      {articlesQuery.isPending ? (
-        <div className="card" aria-busy="true" aria-label="Loading articles">
-          <SkeletonLines lines={6} />
-        </div>
-      ) : articlesQuery.isError ? (
-        <ErrorState
-          title="Could not load Knowledge Base articles"
-          error={articlesQuery.error}
-          onRetry={() => {
-            void articlesQuery.refetch();
-          }}
-        />
-      ) : articles.length === 0 ? (
-        <EmptyState
-          icon={<BookOpen size={24} />}
-          title="No articles found"
-          description="Create your first Knowledge Base article or adjust the search filters."
-        />
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-          {articles.map((article) => (
-            <article
-              key={article.id}
-              className="card"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: "6px" }}>
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}
-                >
-                  <h2 style={{ fontSize: "var(--text-row-title)", fontWeight: 700 }}>
-                    {article.title}
-                  </h2>
-                  <Badge tone={article.status === "published" ? "green" : "neutral"}>
-                    {article.status === "published" ? "Published" : "Draft"}
-                  </Badge>
-                  <Badge tone="blue">{article.category}</Badge>
-                  <Badge tone="neutral">{article.bodyFormat === "html" ? "HTML" : "Plain"}</Badge>
-                </div>
-                <div style={{ fontSize: "var(--text-meta)", color: "var(--fg-muted)" }}>
-                  <code>/{article.slug}</code> · v{article.version} · Updated{" "}
-                  {formatRelativeTime(article.updatedAt)}
-                </div>
-              </div>
+      <QueryView
+        query={list}
+        errorTitle="Could not load Knowledge Base articles"
+        loadingLabel="Loading articles"
+      >
+        {(articles) =>
+          articles.length === 0 ? (
+            <EmptyState
+              icon={<BookOpen size={24} />}
+              title="No articles found"
+              description="Create your first Knowledge Base article or adjust the search filters."
+            />
+          ) : (
+            <div className="stack" style={{ gap: "8px" }}>
+              {articles.map((article) => (
+                <article key={article.id} className="card row row--between">
+                  <div className="stack" style={{ gap: "6px", minWidth: 0 }}>
+                    <div className="row">
+                      <h2 className="strong" style={{ fontSize: "var(--text-row-title)" }}>
+                        {article.title}
+                      </h2>
+                      <Badge tone={article.status === "published" ? "green" : "neutral"}>
+                        {STATUS_LABELS[article.status]}
+                      </Badge>
+                      <Badge tone="blue">{article.category}</Badge>
+                      <Badge>{article.bodyFormat === "html" ? "HTML" : "Plain"}</Badge>
+                    </div>
+                    <div className="meta">
+                      <code>/{article.slug}</code> · v{article.version} · Updated{" "}
+                      {formatRelativeTime(article.updatedAt)}
+                    </div>
+                  </div>
 
-              {isAdminOrOwner ? (
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}
-                >
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={updateMutation.isPending}
-                    onClick={() =>
-                      updateMutation.mutate({
-                        id: article.id,
-                        patch: {
-                          status: article.status === "published" ? "draft" : "published",
-                          version: article.version,
-                        },
-                      })
-                    }
-                  >
-                    {article.status === "published" ? "Unpublish" : "Publish"}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setConflictMessage(null);
-                      setEditorMode({ mode: "edit", article });
-                    }}
-                  >
-                    <Pencil size={13} aria-hidden="true" />
-                    Edit
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`Delete ${article.title}`}
-                    onClick={() => setDeleteTarget(article)}
-                  >
-                    <Trash2 size={13} aria-hidden="true" />
-                  </Button>
-                </div>
-              ) : null}
-            </article>
-          ))}
-        </div>
-      )}
+                  {isAdmin ? (
+                    <div className="row" style={{ gap: "6px" }}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={publish.isPending}
+                        onClick={() => publish.mutate(article)}
+                      >
+                        {article.status === "published" ? "Unpublish" : "Publish"}
+                      </Button>
+                      <Button variant="ghost" size="sm" onClick={() => openEditor(article)}>
+                        <Pencil size={13} aria-hidden="true" />
+                        Edit
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={`Delete ${article.title}`}
+                        onClick={() => setDeleteTarget(article)}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ) : null}
+                </article>
+              ))}
+              <LoadMore list={list} label="Load more articles" />
+            </div>
+          )
+        }
+      </QueryView>
 
-      <ConfirmAlertDialog
-        open={deleteTarget !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) {
-            setDeleteTarget(null);
-          }
-        }}
+      <ConfirmTargetDialog
+        target={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
         title="Delete article?"
-        description={
-          deleteTarget
-            ? `Permanently delete "${deleteTarget.title}"? Published links to /${deleteTarget.slug} will return 404.`
-            : ""
+        description={({ title, slug }) =>
+          `Permanently delete "${title}"? Published links to /${slug} will return 404.`
         }
         confirmLabel="Delete article"
-        variant="danger"
-        busy={deleteMutation.isPending}
-        onConfirm={async () => {
-          if (!deleteTarget) {
-            return;
-          }
-          await deleteMutation.mutateAsync(deleteTarget.id);
-        }}
+        busy={remove.isPending}
+        onConfirm={remove.mutate}
       />
-    </div>
+    </Page>
   );
 }
-
-export default KnowledgeBasePage;

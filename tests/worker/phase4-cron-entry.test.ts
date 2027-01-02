@@ -5,7 +5,6 @@ import { beforeAll, describe, expect, it } from "vitest";
 import journal from "../../drizzle/migrations/meta/_journal.json";
 import {
   CLEANUP_DISCOVER_PROBE_SQL,
-  clearCronStateCursors,
   CORE_CRON_EXISTS_PROBE_SQL,
   createBudgetedD1,
   CronBudgetExhaustedError,
@@ -22,7 +21,6 @@ import {
   deriveR2SsecKey,
   encodeBase64Url,
   encryptField,
-  parseEnvelopeHeader,
   utf8Decode,
   utf8Encode,
 } from "../../src/crypto";
@@ -1031,8 +1029,8 @@ describe("Phase 4b — Cron Engine <=35 D1 Queries/Tick, Maintenance Queue Route
         enc_key_version: string;
       }>();
     expect(rotatedCust?.enc_key_version).toBe("k2");
-    expect(parseEnvelopeHeader(rotatedCust!.name).keyId).toBe("k2");
-    expect(parseEnvelopeHeader(rotatedCust!.email).keyId).toBe("k2");
+    expect(rotatedCust?.name).toMatch(/^enc:v1:k2:/);
+    expect(rotatedCust?.email).toMatch(/^enc:v1:k2:/);
     expect(
       await decryptField(
         k2Ring,
@@ -1088,7 +1086,7 @@ describe("Phase 4b — Cron Engine <=35 D1 Queries/Tick, Maintenance Queue Route
       .bind(identityId)
       .first<{ address: string; address_blind_idx: string; enc_key_version: string }>();
     expect(rotatedIdent?.enc_key_version).toBe("k2");
-    expect(parseEnvelopeHeader(rotatedIdent!.address).keyId).toBe("k2");
+    expect(rotatedIdent?.address).toMatch(/^enc:v1:k2:/);
     expect(rotatedIdent?.address_blind_idx).toBe(
       await computeBlindIndex(k2Ring, {
         keyId: "k2",
@@ -1618,7 +1616,6 @@ describe("Phase 4b — Cron Engine <=35 D1 Queries/Tick, Maintenance Queue Route
   // 7. B4: Retention head-of-line blocking repro (`resolved: 30, closed: null` + 2 older closed + 3 resolved)
   // -------------------------------------------------------------------------
   it("B4: retention erases eligible resolved tickets without head-of-line blocking behind older closed tickets", async () => {
-    clearCronStateCursors();
     const nowMs = 1_800_000_000_000;
     const keyring = createKeyring({
       AUTH_SECRET: TEST_AUTH_SECRET,

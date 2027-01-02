@@ -5,127 +5,75 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Check, CheckCheck } from "lucide-react";
 import { useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import { Link } from "react-router";
-import {
-  Badge,
-  Button,
-  ErrorState,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-  SkeletonLines,
-} from "../components/ui";
-import { api, encodePathSegment, formatRelativeTime, queryKeys } from "../lib";
-import { useAuth, useToast } from "../providers";
-import type { NotificationsListResponse, OkResponse } from "../types/api";
+import { Badge } from "../components/ui/Badge";
+import { Button } from "../components/ui/Button";
+import { QueryError } from "../components/ui/ErrorState";
+import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/Popover";
+import { SkeletonLines } from "../components/ui/Skeleton";
+import { api, encodePathSegment } from "../lib/api";
+import { formatRelativeTime } from "../lib/format";
+import { useAuth } from "../providers/AuthProvider";
+import { useToast } from "../providers/ToastProvider";
+import type { NotificationsListResponse } from "../types/api";
 
-interface OptimisticNotificationsContext {
-  readonly previous?: NotificationsListResponse;
+/**
+ * Marks one notification read, or all of them when no id is given, updating the unread badge
+ * before the server answers and restoring it if the request fails.
+ */
+function useMarkRead(orgId: string | undefined) {
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const queryKey = ["notifications", orgId];
+
+  return useMutation({
+    mutationFn: (id: string | null) =>
+      api(`/api/operations/notifications/${id ? `${encodePathSegment(id)}/read` : "read-all"}`, {
+        method: "POST",
+      }),
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({ queryKey });
+      const previous = queryClient.getQueryData<NotificationsListResponse>(queryKey);
+      if (previous) {
+        const now = Date.now();
+        const marks = (item: NotificationsListResponse["items"][number]) =>
+          item.readAt === null && (id === null || item.id === id);
+        queryClient.setQueryData<NotificationsListResponse>(queryKey, {
+          ...previous,
+          items: previous.items.map((item) => (marks(item) ? { ...item, readAt: now } : item)),
+          // The server counts beyond the 30 listed here, so "all" sets 0 instead of subtracting.
+          unreadCount:
+            id === null
+              ? 0
+              : Math.max(0, previous.unreadCount - previous.items.filter(marks).length),
+        });
+      }
+      return { previous };
+    },
+    onError: (_error, id, context) => {
+      queryClient.setQueryData(queryKey, context?.previous);
+      toast.error(
+        id === null
+          ? "Could not mark all notifications as read."
+          : "Could not mark notification as read.",
+      );
+    },
+    onSettled: () => void queryClient.invalidateQueries({ queryKey }),
+  });
 }
 
 export function NotificationsPopover(): ReactElement {
   const { session } = useAuth();
-  const toast = useToast();
-  const queryClient = useQueryClient();
+  const orgId = session?.organization.id;
   const [open, setOpen] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
-
-  const orgId = session?.organization.id ?? "";
+  const markRead = useMarkRead(orgId);
 
   const notificationsQuery = useQuery({
-    queryKey: queryKeys.notifications(orgId),
+    queryKey: ["notifications", orgId],
     queryFn: ({ signal }) =>
       api<NotificationsListResponse>("/api/operations/notifications?limit=30", { signal }),
     enabled: Boolean(orgId),
     refetchInterval: 30_000,
-    refetchIntervalInBackground: false,
-  });
-
-  const markReadMutation = useMutation<OkResponse, Error, string, OptimisticNotificationsContext>({
-    mutationFn: (notificationId: string) =>
-      api<OkResponse>(`/api/operations/notifications/${encodePathSegment(notificationId)}/read`, {
-        method: "POST",
-      }),
-    onMutate: async (notificationId) => {
-      if (!orgId) {
-        return {};
-      }
-      const key = queryKeys.notifications(orgId);
-      await queryClient.cancelQueries({ queryKey: key });
-      const previous = queryClient.getQueryData<NotificationsListResponse>(key);
-      if (previous) {
-        const now = Date.now();
-        let decremented = 0;
-        const nextItems = previous.items.map((item) => {
-          if (item.id === notificationId && item.readAt === null) {
-            decremented = 1;
-            return { ...item, readAt: now };
-          }
-          return item;
-        });
-        queryClient.setQueryData<NotificationsListResponse>(key, {
-          ...previous,
-          items: nextItems,
-          unreadCount: Math.max(0, previous.unreadCount - decremented),
-        });
-      }
-      return { previous };
-    },
-    onError: (_err, _notificationId, context) => {
-      if (orgId && context?.previous) {
-        queryClient.setQueryData(queryKeys.notifications(orgId), context.previous);
-      }
-      toast.error("Could not mark notification as read.");
-    },
-    onSettled: () => {
-      if (orgId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.notifications(orgId) });
-      }
-    },
-  });
-
-  const markAllReadMutation = useMutation<
-    OkResponse & { readonly updatedCount?: number },
-    Error,
-    void,
-    OptimisticNotificationsContext
-  >({
-    mutationFn: () =>
-      api<OkResponse & { readonly updatedCount?: number }>(
-        "/api/operations/notifications/read-all",
-        {
-          method: "POST",
-        },
-      ),
-    onMutate: async () => {
-      if (!orgId) {
-        return {};
-      }
-      const key = queryKeys.notifications(orgId);
-      await queryClient.cancelQueries({ queryKey: key });
-      const previous = queryClient.getQueryData<NotificationsListResponse>(key);
-      if (previous) {
-        const now = Date.now();
-        queryClient.setQueryData<NotificationsListResponse>(key, {
-          ...previous,
-          unreadCount: 0,
-          items: previous.items.map((item) =>
-            item.readAt === null ? { ...item, readAt: now } : item,
-          ),
-        });
-      }
-      return { previous };
-    },
-    onError: (_err, _vars, context) => {
-      if (orgId && context?.previous) {
-        queryClient.setQueryData(queryKeys.notifications(orgId), context.previous);
-      }
-      toast.error("Could not mark all notifications as read.");
-    },
-    onSettled: () => {
-      if (orgId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.notifications(orgId) });
-      }
-    },
   });
 
   const unreadCount = notificationsQuery.data?.unreadCount ?? 0;
@@ -135,25 +83,12 @@ export function NotificationsPopover(): ReactElement {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
       return;
     }
-    const listEl = listRef.current;
-    if (!listEl) {
-      return;
-    }
-    const links = Array.from(listEl.querySelectorAll<HTMLElement>("[data-notification-link]"));
-    if (links.length === 0) {
-      return;
-    }
-    const activeIdx = links.indexOf(event.currentTarget);
     event.preventDefault();
-    const nextIdx =
-      event.key === "ArrowDown"
-        ? activeIdx < 0
-          ? 0
-          : (activeIdx + 1) % links.length
-        : activeIdx <= 0
-          ? links.length - 1
-          : activeIdx - 1;
-    links[nextIdx]?.focus();
+    const links = Array.from(
+      listRef.current?.querySelectorAll<HTMLElement>("[data-notification-link]") ?? [],
+    );
+    const step = event.key === "ArrowDown" ? 1 : -1;
+    links.at((links.indexOf(event.currentTarget) + step) % links.length)?.focus();
   };
 
   return (
@@ -215,8 +150,8 @@ export function NotificationsPopover(): ReactElement {
           <Button
             variant="ghost"
             size="sm"
-            disabled={unreadCount === 0 || markAllReadMutation.isPending}
-            onClick={() => markAllReadMutation.mutate()}
+            disabled={unreadCount === 0 || markRead.isPending}
+            onClick={() => markRead.mutate(null)}
           >
             <CheckCheck size={14} aria-hidden="true" />
             Mark all read
@@ -226,11 +161,7 @@ export function NotificationsPopover(): ReactElement {
         {notificationsQuery.isLoading ? (
           <SkeletonLines lines={3} />
         ) : notificationsQuery.isError ? (
-          <ErrorState
-            title="Could not load notifications"
-            error={notificationsQuery.error}
-            onRetry={() => void notificationsQuery.refetch()}
-          />
+          <QueryError title="Could not load notifications" query={notificationsQuery} />
         ) : items.length === 0 ? (
           <p
             style={{
@@ -276,7 +207,7 @@ export function NotificationsPopover(): ReactElement {
                     onKeyDown={handleLinkKeyDown}
                     onClick={() => {
                       if (isUnread) {
-                        markReadMutation.mutate(item.id);
+                        markRead.mutate(item.id);
                       }
                       setOpen(false);
                     }}
@@ -310,8 +241,8 @@ export function NotificationsPopover(): ReactElement {
                       type="button"
                       className="btn btn--ghost btn--icon"
                       aria-label={`Mark "${item.title}" as read`}
-                      disabled={markReadMutation.isPending}
-                      onClick={() => markReadMutation.mutate(item.id)}
+                      disabled={markRead.isPending}
+                      onClick={() => markRead.mutate(item.id)}
                     >
                       <Check size={14} aria-hidden="true" />
                     </button>

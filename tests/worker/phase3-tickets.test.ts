@@ -3,6 +3,7 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import journal from "../../drizzle/migrations/meta/_journal.json";
+import { matchesQueue } from "../../src/core";
 import {
   clearKeyringCache,
   createKeyring,
@@ -28,7 +29,6 @@ import {
 } from "../../src/middleware";
 import {
   createUploadIntent,
-  evaluateTicketQueueMatch,
   getAttachmentForDownload,
   TICKET_QUEUES,
   type TicketQueue,
@@ -874,7 +874,7 @@ describe("Phase 3b — FLE Repo Layer, Tickets, Customers, Search, Operations, T
     expect(counts.resolved).toBe(1); // tResolved
     expect(counts.closed).toBe(1); // tClosed
 
-    // Verify 1:1 parity between GET /api/tickets?queue=<q>, GET /api/tickets/counts, AND Bend 2 evaluateTicketQueueMatch!
+    // Verify 1:1 parity between GET /api/tickets?queue=<q>, GET /api/tickets/counts, AND the Bend 2 kernel!
     const allRes = await app.fetch(
       new Request(`${ORIGIN}/api/tickets?queue=all&limit=50`, {
         method: "GET",
@@ -885,6 +885,33 @@ describe("Phase 3b — FLE Repo Layer, Tickets, Customers, Search, Operations, T
     );
     const allTickets = ((await allRes.json()) as { items: TicketRecord[] }).items;
     const checkNow = Date.now();
+    const kernelMatchesQueue = (queue: TicketQueue, t: TicketRecord): boolean => {
+      const isSnoozed = t.snoozedUntil !== null && t.snoozedUntil > checkNow;
+      switch (queue) {
+        case "all":
+          return true;
+        case "snoozed":
+          return isSnoozed;
+        case "resolved":
+        case "closed":
+          return t.status === queue;
+        case "waiting":
+          return t.status === "waiting_customer" && !isSnoozed;
+        default:
+          return matchesQueue(
+            queue,
+            {
+              status: t.status,
+              isSnoozed,
+              assigneeId: t.assignedUserId,
+              inboxAllowed: true,
+              slaOverdue: t.slaState === "breached",
+              slaDueSoon: t.slaState === "due_soon",
+            },
+            tenant.adminId,
+          );
+      }
+    };
 
     for (const q of TICKET_QUEUES) {
       const qRes = await app.fetch(
@@ -899,9 +926,7 @@ describe("Phase 3b — FLE Repo Layer, Tickets, Customers, Search, Operations, T
       const qItems = ((await qRes.json()) as { items: TicketRecord[] }).items;
       expect(qItems.length, `queue=${q} list vs count parity`).toBe(counts[q]);
 
-      const bendMatched = allTickets.filter((t) =>
-        evaluateTicketQueueMatch(q, t, tenant.adminId, true, checkNow),
-      );
+      const bendMatched = allTickets.filter((t) => kernelMatchesQueue(q, t));
       expect(qItems.map((t) => t.id).sort(), `queue=${q} SQL vs Bend 2 parity`).toEqual(
         bendMatched.map((t) => t.id).sort(),
       );
@@ -1769,7 +1794,6 @@ describe("Phase 3b — FLE Repo Layer, Tickets, Customers, Search, Operations, T
         env.DB,
         env.ATTACHMENTS,
         rotatedKeyring,
-        rotatedEnv,
         restrictedPrincipal,
         attachment.id,
       ),
@@ -1896,7 +1920,8 @@ describe("Phase 3b — FLE Repo Layer, Tickets, Customers, Search, Operations, T
       "Content-Type": "application/json",
     };
 
-    // 1. 409 identity_in_use MUST omit ownerCustomerId when owner is outside caller's InboxLattice!
+    // 1. Creating a customer never reveals that an email belongs to an owner outside the caller's
+    //    InboxLattice: a restricted key is refused before the address is looked up.
     const leakProbeRes = await app.fetch(
       new Request(`${ORIGIN}/api/v1/customers`, {
         method: "POST",
@@ -1906,11 +1931,11 @@ describe("Phase 3b — FLE Repo Layer, Tickets, Customers, Search, Operations, T
       testEnv,
       ctx,
     );
-    expect(leakProbeRes.status).toBe(409);
+    expect(leakProbeRes.status).toBe(403);
     const leakProbeBody = (await leakProbeRes.json()) as {
       error: { code: string; details?: { ownerCustomerId?: string } };
     };
-    expect(leakProbeBody.error.code).toBe(ERROR_CODES.IDENTITY_IN_USE);
+    expect(leakProbeBody.error.code).toBe(ERROR_CODES.FORBIDDEN);
     expect(leakProbeBody.error.details?.ownerCustomerId).toBeUndefined();
 
     // 2. Creating a ticket on an invisible customerId OR invisible customerEmail MUST return 404!

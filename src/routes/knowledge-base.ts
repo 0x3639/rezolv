@@ -1,40 +1,15 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import { Hono, type Context, type MiddlewareHandler } from "hono";
-import {
-  checkNativeRateLimit,
-  requirePrincipal,
-  requireRole,
-  requireScope,
-  type AppEnv,
-} from "../middleware";
-import { resolveActorLabel } from "../repos";
+import { Hono, type MiddlewareHandler } from "hono";
+import { requirePrincipal, requireRole, requireScope, type AppEnv } from "../middleware";
 import {
   createKbArticle,
   deleteKbArticle,
   getKbArticle,
   listKbArticles,
   updateKbArticle,
-  type KbActorContext,
 } from "../services/kb";
-import { ValidationError } from "../shared/errors";
-
-async function readJsonBody(c: Context<AppEnv>): Promise<unknown> {
-  try {
-    return await c.req.json();
-  } catch {
-    throw new ValidationError("Request body must be valid JSON.");
-  }
-}
-
-function buildActor(c: Context<AppEnv>): KbActorContext {
-  const principal = requirePrincipal(c);
-  return {
-    principal,
-    actorLabel: resolveActorLabel(principal, c.get("session")),
-    requestId: c.get("requestId"),
-  };
-}
+import { buildActor, readJson, writeLimit } from "./helpers";
 
 /**
  * Mountable Knowledge Base routes sub-app supporting `/api/knowledge-base` (`requireSessionAuth`)
@@ -46,63 +21,35 @@ function buildActor(c: Context<AppEnv>): KbActorContext {
  */
 export function createKnowledgeBaseRoutes(authGuard: MiddlewareHandler<AppEnv>): Hono<AppEnv> {
   const routes = new Hono<AppEnv>();
+  const canWrite = [requireRole("admin"), requireScope("kb:write"), writeLimit("kb")] as const;
 
   routes.use("*", authGuard);
 
   routes.get("/", requireScope("kb:read"), async (c) => {
-    const principal = requirePrincipal(c);
-    const result = await listKbArticles(c.env.DB, principal.organizationId, {
-      status: c.req.query("status"),
-      category: c.req.query("category"),
-      q: c.req.query("q"),
-      limit: c.req.query("limit"),
-      cursor: c.req.query("cursor"),
-    });
-    return c.json(result, 200);
+    const { status, category, q, limit, cursor } = c.req.query();
+    const options = { status, category, q, limit, cursor };
+    return c.json(await listKbArticles(c.env.DB, requirePrincipal(c).organizationId, options), 200);
   });
 
   routes.get("/:id", requireScope("kb:read"), async (c) => {
-    const principal = requirePrincipal(c);
-    const articleId = c.req.param("id");
-    const article = await getKbArticle(c.env.DB, principal.organizationId, articleId);
+    const { organizationId } = requirePrincipal(c);
+    const article = await getKbArticle(c.env.DB, organizationId, c.req.param("id"));
     return c.json({ article }, 200);
   });
 
-  routes.post("/", requireRole("admin"), requireScope("kb:write"), async (c) => {
-    const actor = buildActor(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `kb:${actor.principal.organizationId}:${actor.principal.userId}`,
-    );
-    const rawBody = await readJsonBody(c);
-    const article = await createKbArticle(c.env.DB, actor, rawBody);
+  routes.post("/", ...canWrite, async (c) => {
+    const article = await createKbArticle(c.env.DB, buildActor(c), await readJson(c));
     return c.json({ article }, 201);
   });
 
-  routes.patch("/:id", requireRole("admin"), requireScope("kb:write"), async (c) => {
-    const actor = buildActor(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `kb:${actor.principal.organizationId}:${actor.principal.userId}`,
-    );
-    const rawBody = await readJsonBody(c);
+  routes.patch("/:id", ...canWrite, async (c) => {
     const articleId = c.req.param("id");
-    const article = await updateKbArticle(c.env.DB, actor, articleId, rawBody);
+    const article = await updateKbArticle(c.env.DB, buildActor(c), articleId, await readJson(c));
     return c.json({ article }, 200);
   });
 
-  routes.delete("/:id", requireRole("admin"), requireScope("kb:write"), async (c) => {
-    const actor = buildActor(c);
-    await checkNativeRateLimit(
-      c.env,
-      "WRITE_RATE_LIMIT",
-      `kb:${actor.principal.organizationId}:${actor.principal.userId}`,
-    );
-    const articleId = c.req.param("id");
-    const result = await deleteKbArticle(c.env.DB, actor, articleId);
-    return c.json(result, 200);
+  routes.delete("/:id", ...canWrite, async (c) => {
+    return c.json(await deleteKbArticle(c.env.DB, buildActor(c), c.req.param("id")), 200);
   });
 
   return routes;

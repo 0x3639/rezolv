@@ -5,52 +5,30 @@ import type { ReactElement } from "react";
 import { cn } from "../../lib/cn";
 
 export type AvatarVariant = "agent" | "account" | "customer" | "team" | "neutral";
-export type AvatarSize = "sm" | "md" | "lg";
 
-export interface AvatarProps {
+interface AvatarProps {
   readonly name: string;
   readonly variant?: AvatarVariant;
-  readonly size?: AvatarSize;
-  readonly decorative?: boolean;
-  readonly className?: string;
+  readonly size?: "sm" | "md";
 }
 
-export function getInitials(name: string): string {
-  const cleaned = name.trim();
-  if (!cleaned) {
+function getInitials(name: string): string {
+  const parts = name.split(/[\s@._-]+/).filter((part) => part.length > 0);
+  const [first, last] = [parts[0], parts.at(-1)];
+  if (!first || !last) {
     return "?";
   }
-  const parts = cleaned.split(/[\s@._-]+/).filter((p) => p.length > 0);
-  if (parts.length === 0) {
-    return "?";
-  }
-  if (parts.length === 1) {
-    return parts[0]!.slice(0, 2).toUpperCase();
-  }
-  return `${parts[0]![0] ?? ""}${parts[parts.length - 1]![0] ?? ""}`.toUpperCase();
+  return (parts.length === 1 ? first.slice(0, 2) : `${first[0]}${last[0]}`).toUpperCase();
 }
 
-export function Avatar({
-  name,
-  variant = "agent",
-  size = "md",
-  decorative = true,
-  className,
-}: AvatarProps): ReactElement {
-  const initials = getInitials(name);
+/** Decorative initials; the name itself is always shown as text next to it. */
+export function Avatar({ name, variant = "agent", size = "md" }: AvatarProps): ReactElement {
   return (
     <span
-      className={cn(
-        "avatar",
-        `avatar--${variant}`,
-        size === "sm" && "avatar--sm",
-        size === "lg" && "avatar--lg",
-        className,
-      )}
-      aria-hidden={decorative || undefined}
-      aria-label={decorative ? undefined : name}
+      className={cn("avatar", `avatar--${variant}`, size === "sm" && "avatar--sm")}
+      aria-hidden="true"
     >
-      {initials}
+      {getInitials(name)}
     </span>
   );
 }

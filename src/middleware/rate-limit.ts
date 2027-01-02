@@ -16,8 +16,8 @@ export const NATIVE_RATE_LIMIT_PERIOD_SEC: Readonly<Record<RateLimitBindingName,
   PUBLIC_RATE_LIMIT: 60,
 };
 
-export const NEGATIVE_AUTH_CACHE_MAX_ENTRIES = 500;
-export const NEGATIVE_AUTH_CACHE_TTL_MS = 15_000;
+const NEGATIVE_AUTH_CACHE_MAX_ENTRIES = 500;
+const NEGATIVE_AUTH_CACHE_TTL_MS = 15_000;
 
 /**
  * Normalizes and SHA-256-hashes a rate-limit identifier (IP, email, etc.) so plaintext PII
@@ -81,31 +81,25 @@ export interface D1RateLimitOptions {
   readonly limit: number;
   readonly windowMs: number;
   readonly nowMs?: number;
-  /** Defaults to `true`: throws `RateLimitedError` (429 with `Retry-After`) when exceeded. */
-  readonly throwOnLimit?: boolean;
 }
 
 export interface D1RateLimitResult {
-  readonly allowed: boolean;
+  readonly allowed: true;
   readonly count: number;
   readonly remaining: number;
   readonly resetAtMs: number;
-  readonly retryAfterSec: number;
 }
 
 /**
  * Atomic D1-backed fixed-window rate limiter using `rate_limit_counters` for 15-minute and
  * daily windows (Spec 02 §4.4). Handles window rollover atomically inside a single SQL statement.
+ * Throws `RateLimitedError` (429 with `Retry-After`) when exceeded.
  */
 export async function checkD1RateLimit(
   d1: D1Database,
   options: D1RateLimitOptions,
 ): Promise<D1RateLimitResult> {
-  if (
-    typeof options.key !== "string" ||
-    options.key.trim().length === 0 ||
-    options.key.length > 256
-  ) {
+  if (options.key.trim().length === 0 || options.key.length > 256) {
     throw new ValidationError("Rate limit key must be a non-empty string up to 256 characters.");
   }
   if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
@@ -142,26 +136,13 @@ export async function checkD1RateLimit(
 
   const count = row?.count ?? 1;
   const resetAtMs = row?.expires_at ?? nextExpiresAt;
-  const allowed = count <= options.limit;
-  const remaining = Math.max(0, options.limit - count);
-  const retryAfterSec = Math.max(1, Math.ceil((resetAtMs - nowMs) / 1_000));
-
-  if (!allowed && options.throwOnLimit !== false) {
-    throw new RateLimitedError("Too many requests. Please try again later.", retryAfterSec);
+  if (count > options.limit) {
+    throw new RateLimitedError(
+      "Too many requests. Please try again later.",
+      Math.max(1, Math.ceil((resetAtMs - nowMs) / 1_000)),
+    );
   }
-
-  return {
-    allowed,
-    count,
-    remaining,
-    resetAtMs,
-    retryAfterSec,
-  };
-}
-
-export interface NegativeAuthCacheOptions {
-  readonly maxEntries?: number;
-  readonly ttlMs?: number;
+  return { allowed: true, count, remaining: options.limit - count, resetAtMs };
 }
 
 /**
@@ -173,7 +154,7 @@ export class NegativeAuthCache {
   private readonly maxEntries: number;
   private readonly ttlMs: number;
 
-  constructor(options: NegativeAuthCacheOptions = {}) {
+  constructor(options: { readonly maxEntries?: number; readonly ttlMs?: number } = {}) {
     this.maxEntries = options.maxEntries ?? NEGATIVE_AUTH_CACHE_MAX_ENTRIES;
     this.ttlMs = options.ttlMs ?? NEGATIVE_AUTH_CACHE_TTL_MS;
   }
@@ -194,48 +175,23 @@ export class NegativeAuthCache {
   }
 
   markInvalid(keyHash: string, nowMs: number = Date.now()): void {
-    if (this.entries.has(keyHash)) {
-      this.entries.delete(keyHash);
-    } else if (this.entries.size >= this.maxEntries) {
-      // First try evicting any expired entries; if still full, evict LRU oldest entry.
-      for (const [k, exp] of this.entries) {
-        if (exp <= nowMs) {
-          this.entries.delete(k);
-        }
-        if (this.entries.size < this.maxEntries) {
-          break;
-        }
-      }
-      if (this.entries.size >= this.maxEntries) {
-        const oldestKey = this.entries.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.entries.delete(oldestKey);
-        }
-      }
+    this.entries.delete(keyHash);
+    if (this.entries.size >= this.maxEntries) {
+      // The map is in LRU order, so the first entry is the oldest.
+      const [oldestKey] = this.entries.keys();
+      this.entries.delete(oldestKey ?? "");
     }
     this.entries.set(keyHash, nowMs + this.ttlMs);
-  }
-
-  delete(keyHash: string): void {
-    this.entries.delete(keyHash);
   }
 
   clear(): void {
     this.entries.clear();
   }
-
-  get size(): number {
-    return this.entries.size;
-  }
 }
 
-export const negativeApiKeyCache = new NegativeAuthCache({
-  maxEntries: NEGATIVE_AUTH_CACHE_MAX_ENTRIES,
-  ttlMs: NEGATIVE_AUTH_CACHE_TTL_MS,
-});
+export const negativeApiKeyCache = new NegativeAuthCache();
 
 export const throttledApiFailIpCache = new NegativeAuthCache({
-  maxEntries: NEGATIVE_AUTH_CACHE_MAX_ENTRIES,
   ttlMs: NATIVE_RATE_LIMIT_PERIOD_SEC.AUTH_RATE_LIMIT * 1_000,
 });
 

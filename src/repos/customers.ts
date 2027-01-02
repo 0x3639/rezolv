@@ -6,23 +6,28 @@ import {
   planSafeIdentityDelete,
   rotatePrimaryIdentity,
   type PrivacyIdentityRow,
-  type PrivacyWorkspaceDb,
 } from "../core";
 import {
   computeBlindIndex,
   computeBlindIndexCandidates,
-  decryptField,
-  decryptNullableField,
-  encryptField,
-  encryptNullableField,
+  decryptRow,
+  encryptColumns,
+  extractSearchWords,
   resolveSearchEncryptionMode,
   type Keyring,
 } from "../crypto";
-import { getChangedRowCount, isUniqueConstraintError } from "../db/d1-helpers";
+import { getChangedRowCount, isUniqueConstraintError, resultRows } from "../db/d1-helpers";
+import { camelRow, type DbRow } from "../db/rows";
 import type { Env } from "../env";
 import type { SessionRecord } from "../middleware";
 import { buildActivityLogStatement } from "../services/primitives";
-import { ConflictError, ERROR_CODES, NotFoundError, ValidationError } from "../shared/errors";
+import {
+  ConflictError,
+  ERROR_CODES,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "../shared/errors";
 import { generateId, ID_PREFIXES } from "../shared/ids";
 import type {
   CustomerIdentitySource,
@@ -33,14 +38,16 @@ import type {
 } from "../shared/types";
 import {
   buildCustomerInboxClause,
+  buildKeysetClause,
+  buildKeysetPage,
   buildTicketInboxClause,
   clampPaginationLimit,
   decodeKeysetCursor,
-  encodeKeysetCursor,
-  escapeSqlLike,
   formatNormalizedSearch,
   resolveActorLabel,
   resolveActorType,
+  type KeysetCursor,
+  type SqlClause,
 } from "./shared";
 
 export type CustomerRepoEnv = Pick<Env, "SEARCH_ENCRYPTION_MODE">;
@@ -157,57 +164,24 @@ export interface MergeCustomersResult {
   readonly movedCsatSurveys: number;
 }
 
-interface CustomerDbRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly name: string;
-  readonly email: string;
-  readonly primary_email_blind_idx: string;
-  readonly company: string | null;
-  readonly phone: string | null;
-  readonly notes: string | null;
-  readonly normalized_search: string;
-  readonly enc_key_version: string;
-  readonly last_contacted_at: number | null;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
+type CustomerRow = DbRow<CustomerRecord>;
+type IdentityRow = DbRow<CustomerIdentityRecord>;
+type TicketSummaryRow = DbRow<CustomerTicketSummary>;
 
-interface CustomerIdentityDbRow {
+interface IdentityGraphRow {
   readonly id: string;
-  readonly organization_id: string;
   readonly customer_id: string;
-  readonly kind: string;
-  readonly address: string;
   readonly address_blind_idx: string;
   readonly is_primary: number;
-  readonly source: string;
-  readonly enc_key_version: string;
-  readonly created_at: number;
-  readonly updated_at: number;
 }
 
-interface CustomerTicketDbRow {
-  readonly id: string;
-  readonly number: number;
-  readonly inbox_id: string | null;
-  readonly subject: string;
-  readonly status: string;
-  readonly priority: string;
-  readonly assigned_user_id: string | null;
-  readonly assigned_team_id: string | null;
-  readonly last_message_preview: string | null;
-  readonly message_count: number;
-  readonly version: number;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
-
-const CUSTOMER_SELECT_COLS = `
-  c.id, c.organization_id, c.name, c.email, c.primary_email_blind_idx,
-  c.company, c.phone, c.notes, c.normalized_search, c.enc_key_version,
-  c.last_contacted_at, c.created_at, c.updated_at
+const CUSTOMER_COLS = `
+  c.id, c.organization_id, c.name, c.email, c.company, c.phone, c.notes,
+  c.enc_key_version, c.last_contacted_at, c.created_at, c.updated_at
 `;
+
+/** Company letters folded in SQL per search; D1 rejects expressions nested deeper than 100. */
+const MAX_FOLDED_SEARCH_LETTERS = 64;
 
 function normalizeEmailAddress(raw: string): string {
   const normalized = raw.trim().normalize("NFKC").toLowerCase();
@@ -218,147 +192,388 @@ function normalizeEmailAddress(raw: string): string {
 }
 
 function defaultNameFromEmail(email: string): string {
-  const local = email.split("@")[0]?.trim() ?? "";
-  return local.length > 0 ? local : email;
+  return email.split("@")[0]?.trim() || email;
 }
 
-async function decryptCustomerRow(keyring: Keyring, row: CustomerDbRow): Promise<CustomerRecord> {
-  const [name, email, phone, notes] = await Promise.all([
-    decryptField(
-      keyring,
-      {
-        organizationId: row.organization_id,
-        tableName: "customers",
-        rowId: row.id,
-        columnName: "name",
-      },
-      row.name,
-    ),
-    decryptField(
-      keyring,
-      {
-        organizationId: row.organization_id,
-        tableName: "customers",
-        rowId: row.id,
-        columnName: "email",
-      },
-      row.email,
-    ),
-    decryptNullableField(
-      keyring,
-      {
-        organizationId: row.organization_id,
-        tableName: "customers",
-        rowId: row.id,
-        columnName: "phone",
-      },
-      row.phone,
-    ),
-    decryptNullableField(
-      keyring,
-      {
-        organizationId: row.organization_id,
-        tableName: "customers",
-        rowId: row.id,
-        columnName: "notes",
-      },
-      row.notes,
-    ),
-  ]);
-
-  return {
-    id: row.id,
-    organizationId: row.organization_id,
-    name,
-    email,
-    company: row.company,
-    phone,
-    notes,
-    encKeyVersion: row.enc_key_version,
-    lastContactedAt: row.last_contacted_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
+/** Blank optional fields are stored as `NULL`, so "no value" has exactly one representation. */
+function trimToNull(value: string | null | undefined): string | null {
+  return value?.trim() || null;
 }
 
-async function decryptIdentityRow(
+/** Like `trimToNull`, but keeps the surrounding whitespace of non-blank notes. */
+function notesToNull(value: string | null | undefined): string | null {
+  return value?.trim() ? value : null;
+}
+
+async function decryptCustomer(keyring: Keyring, row: CustomerRow): Promise<CustomerRecord> {
+  return camelRow(await decryptRow(keyring, "customers", row, ["name", "email", "phone", "notes"]));
+}
+
+async function decryptIdentity(
   keyring: Keyring,
-  row: CustomerIdentityDbRow,
+  row: IdentityRow,
 ): Promise<CustomerIdentityRecord> {
-  const address = await decryptField(
-    keyring,
-    {
-      organizationId: row.organization_id,
-      tableName: "customer_identities",
-      rowId: row.id,
-      columnName: "address",
-    },
-    row.address,
-  );
-
-  return {
-    id: row.id,
-    organizationId: row.organization_id,
-    customerId: row.customer_id,
-    kind: row.kind,
-    address,
-    isPrimary: row.is_primary === 1,
-    source: row.source as CustomerIdentitySource,
-    encKeyVersion: row.enc_key_version,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
+  const identity = camelRow(await decryptRow(keyring, "customer_identities", row, ["address"]));
+  return { ...identity, isPrimary: identity.isPrimary === 1 };
 }
 
-async function decryptCustomerTicketRow(
+async function decryptTicketSummary(
   keyring: Keyring,
   organizationId: string,
-  row: CustomerTicketDbRow,
+  row: TicketSummaryRow,
 ): Promise<CustomerTicketSummary> {
-  const [subject, lastMessagePreview] = await Promise.all([
-    decryptField(
-      keyring,
-      {
-        organizationId,
-        tableName: "tickets",
-        rowId: row.id,
-        columnName: "subject",
-      },
-      row.subject,
-    ),
-    decryptNullableField(
-      keyring,
-      {
-        organizationId,
-        tableName: "tickets",
-        rowId: row.id,
-        columnName: "last_message_preview",
-      },
-      row.last_message_preview,
-    ),
-  ]);
+  return camelRow(
+    await decryptRow(keyring, "tickets", row, ["subject", "last_message_preview"], {
+      organizationId,
+    }),
+  );
+}
 
+// --- Statements -------------------------------------------------------------
+
+/**
+ * Selects one customer verifying BOTH `organization_id` and `InboxLattice`;
+ * unwrap its batch result with `requireCustomer`.
+ */
+function scopedCustomerStatement(
+  d1: D1Database,
+  principal: Principal,
+  customerId: string,
+): D1PreparedStatement {
+  const inbox = buildCustomerInboxClause(principal, "c");
+  return d1
+    .prepare(
+      `SELECT ${CUSTOMER_COLS}
+       FROM customers c
+       WHERE c.organization_id = ? AND c.id = ? AND ${inbox.sql}`,
+    )
+    .bind(principal.organizationId, customerId, ...inbox.params);
+}
+
+/** `404 not_found` when the customer is absent or outside the restricted inbox scope. */
+function requireCustomer(result: D1Result | undefined): CustomerRow {
+  const row = resultRows<CustomerRow>(result)[0];
+  if (!row) {
+    throw new NotFoundError("Customer not found.");
+  }
+  return row;
+}
+
+function identitiesStatement(
+  d1: D1Database,
+  organizationId: string,
+  customerId: string,
+): D1PreparedStatement {
+  return d1
+    .prepare(
+      `SELECT id, organization_id, customer_id, kind, address, is_primary, source,
+              enc_key_version, created_at, updated_at
+       FROM customer_identities
+       WHERE organization_id = ? AND customer_id = ?
+       ORDER BY is_primary DESC, created_at ASC, id ASC
+       LIMIT 100`,
+    )
+    .bind(organizationId, customerId);
+}
+
+function ticketsStatement(
+  d1: D1Database,
+  principal: Principal,
+  customerId: string,
+  limit: number,
+  cursor: KeysetCursor | null = null,
+): D1PreparedStatement {
+  const inbox = buildTicketInboxClause(principal, "t");
+  const after = buildKeysetClause(cursor, "+t.updated_at, t.id");
+  return d1
+    .prepare(
+      `SELECT t.id, t.number, t.inbox_id, t.subject, t.status, t.priority,
+              t.assigned_user_id, t.assigned_team_id, t.last_message_preview,
+              t.message_count, t.version, t.created_at, t.updated_at
+       FROM tickets t
+       WHERE t.organization_id = ? AND t.customer_id = ? AND ${inbox.sql} AND ${after.sql}
+       ORDER BY +t.updated_at DESC, t.id DESC
+       LIMIT ?`,
+    )
+    .bind(principal.organizationId, customerId, ...inbox.params, ...after.params, limit);
+}
+
+/**
+ * Query for the `(customer_id, identity_id)` owning an email address, matching the blind index of
+ * every active + retired key in BOTH `customer_identities` and `customers` (Spec 01 §3.2
+ * rotation-window uniqueness guard). `identity_id` is `NULL` for a match on `customers`.
+ */
+async function emailOwnerQuery(
+  keyring: Keyring,
+  organizationId: string,
+  email: string,
+): Promise<SqlClause> {
+  const [identityIdx, customerIdx] = await Promise.all([
+    computeBlindIndexCandidates(keyring, {
+      organizationId,
+      tableName: "customer_identities",
+      columnName: "address",
+      value: email,
+    }),
+    computeBlindIndexCandidates(keyring, {
+      organizationId,
+      tableName: "customers",
+      columnName: "email",
+      value: email,
+    }),
+  ]);
   return {
-    id: row.id,
-    number: row.number,
-    inboxId: row.inbox_id,
-    subject,
-    status: row.status as TicketStatus,
-    priority: row.priority as TicketPriority,
-    assignedUserId: row.assigned_user_id,
-    assignedTeamId: row.assigned_team_id,
-    lastMessagePreview,
-    messageCount: row.message_count,
-    version: row.version,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    sql: `SELECT customer_id, id AS identity_id
+          FROM customer_identities
+          WHERE organization_id = ? AND address_blind_idx IN (SELECT value FROM json_each(?))
+          UNION ALL
+          SELECT id, NULL
+          FROM customers
+          WHERE organization_id = ? AND primary_email_blind_idx IN (SELECT value FROM json_each(?))`,
+    params: [
+      organizationId,
+      JSON.stringify(identityIdx),
+      organizationId,
+      JSON.stringify(customerIdx),
+    ],
+  };
+}
+
+/** Narrows `emailOwnerQuery` to one row, preferring the match on `customer_identities`. */
+const FIRST_OWNER = "ORDER BY identity_id DESC LIMIT 1";
+
+interface EmailOwnerRow {
+  readonly customer_id: string;
+  readonly identity_id: string | null;
+}
+
+function ownerStatement(d1: D1Database, owner: SqlClause): D1PreparedStatement {
+  return d1.prepare(`${owner.sql} ${FIRST_OWNER}`).bind(...owner.params);
+}
+
+function ownedCustomerStatement(
+  d1: D1Database,
+  organizationId: string,
+  owner: SqlClause,
+): D1PreparedStatement {
+  return d1
+    .prepare(
+      `SELECT ${CUSTOMER_COLS}
+       FROM customers c
+       WHERE c.organization_id = ?
+         AND c.id = (SELECT customer_id FROM (${owner.sql} ${FIRST_OWNER}))`,
+    )
+    .bind(organizationId, ...owner.params);
+}
+
+/**
+ * Values for `name, email, primary_email_blind_idx, company, phone, notes, normalized_search,
+ * enc_key_version`. Writes always cover all of them: `enc_key_version` describes the whole row, so
+ * bumping it while one column stays under a retired key would hide that column from key rotation.
+ */
+async function customerValues(
+  keyring: Keyring,
+  env: CustomerRepoEnv,
+  customer: CustomerRecord,
+): Promise<(string | null)[]> {
+  const { id, organizationId, name, email, company, phone, notes } = customer;
+  const [encrypted, emailIdx] = await Promise.all([
+    encryptColumns(
+      keyring,
+      { organizationId, tableName: "customers", rowId: id },
+      { name, email, phone, notes },
+    ),
+    computeBlindIndex(keyring, {
+      organizationId,
+      tableName: "customers",
+      columnName: "email",
+      value: email,
+    }),
+  ]);
+  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
+  return [
+    encrypted.name,
+    encrypted.email,
+    emailIdx,
+    company,
+    encrypted.phone,
+    encrypted.notes,
+    formatNormalizedSearch(searchMode, [name, email, company, phone]),
+    keyring.activeKeyId,
+  ];
+}
+
+async function updateCustomerStatement(
+  d1: D1Database,
+  keyring: Keyring,
+  env: CustomerRepoEnv,
+  customer: CustomerRecord,
+): Promise<D1PreparedStatement> {
+  // `last_contacted_at` only moves forward: mail may have advanced it since `customer` was read.
+  return d1
+    .prepare(
+      `UPDATE customers
+       SET name = ?, email = ?, primary_email_blind_idx = ?, company = ?, phone = ?, notes = ?,
+           normalized_search = ?, enc_key_version = ?,
+           last_contacted_at = nullif(max(coalesce(last_contacted_at, 0), ?), 0),
+           updated_at = ?
+       WHERE organization_id = ? AND id = ?`,
+    )
+    .bind(
+      ...(await customerValues(keyring, env, customer)),
+      customer.lastContactedAt ?? 0,
+      customer.updatedAt,
+      customer.organizationId,
+      customer.id,
+    );
+}
+
+/** Inserts an identity; does nothing when its customer no longer exists. */
+async function insertIdentityStatement(
+  d1: D1Database,
+  keyring: Keyring,
+  identity: CustomerIdentityRecord,
+): Promise<D1PreparedStatement> {
+  const { id, organizationId, address } = identity;
+  const [encrypted, addressIdx] = await Promise.all([
+    encryptColumns(
+      keyring,
+      { organizationId, tableName: "customer_identities", rowId: id },
+      { address },
+    ),
+    computeBlindIndex(keyring, {
+      organizationId,
+      tableName: "customer_identities",
+      columnName: "address",
+      value: address,
+    }),
+  ]);
+  return d1
+    .prepare(
+      `INSERT INTO customer_identities (
+         id, organization_id, customer_id, kind, address, address_blind_idx,
+         is_primary, source, enc_key_version, created_at, updated_at
+       )
+       SELECT ?, c.organization_id, c.id, ?, ?, ?, ?, ?, ?, ?, ?
+       FROM customers c
+       WHERE c.organization_id = ? AND c.id = ?`,
+    )
+    .bind(
+      id,
+      identity.kind,
+      encrypted.address,
+      addressIdx,
+      identity.isPrimary ? 1 : 0,
+      identity.source,
+      identity.encKeyVersion,
+      identity.createdAt,
+      identity.updatedAt,
+      organizationId,
+      identity.customerId,
+    );
+}
+
+function demotePrimaryStatement(d1: D1Database, customer: CustomerRecord): D1PreparedStatement {
+  return d1
+    .prepare(
+      `UPDATE customer_identities
+       SET is_primary = 0, updated_at = ?
+       WHERE organization_id = ? AND customer_id = ? AND is_primary = 1`,
+    )
+    .bind(customer.updatedAt, customer.organizationId, customer.id);
+}
+
+/** Run after `demotePrimaryStatement`: a customer may have only one primary at any time. */
+function promoteIdentityStatement(
+  d1: D1Database,
+  customer: CustomerRecord,
+  identityId: string,
+): D1PreparedStatement {
+  return d1
+    .prepare(
+      `UPDATE customer_identities
+       SET is_primary = 1, updated_at = ?
+       WHERE organization_id = ? AND customer_id = ? AND id = ?`,
+    )
+    .bind(customer.updatedAt, customer.organizationId, customer.id, identityId);
+}
+
+function newIdentity(
+  keyring: Keyring,
+  customer: Pick<CustomerRecord, "id" | "organizationId">,
+  address: string,
+  nowMs: number,
+  options: Partial<Pick<CustomerIdentityRecord, "kind" | "source" | "isPrimary">>,
+): CustomerIdentityRecord {
+  return {
+    id: generateId(ID_PREFIXES.customerIdentity),
+    organizationId: customer.organizationId,
+    customerId: customer.id,
+    kind: options.kind ?? "email",
+    address,
+    isPrimary: options.isPrimary ?? false,
+    source: options.source ?? "manual",
+    encKeyVersion: keyring.activeKeyId,
+    createdAt: nowMs,
+    updatedAt: nowMs,
   };
 }
 
 /**
+ * Builds a customer plus its primary identity. The first statement inserts nothing when `owner`
+ * already matches, and the second follows suit, so check `meta.changes` of the first.
+ */
+async function newCustomer(
+  d1: D1Database,
+  keyring: Keyring,
+  env: CustomerRepoEnv,
+  organizationId: string,
+  owner: SqlClause,
+  input: CreateCustomerInput,
+): Promise<{
+  readonly customer: CustomerRecord;
+  readonly statements: readonly [D1PreparedStatement, D1PreparedStatement];
+}> {
+  const nowMs = input.nowMs ?? Date.now();
+  const customer: CustomerRecord = {
+    id: generateId(ID_PREFIXES.customer),
+    organizationId,
+    name: input.name,
+    email: input.email,
+    company: trimToNull(input.company),
+    phone: trimToNull(input.phone),
+    notes: notesToNull(input.notes),
+    encKeyVersion: keyring.activeKeyId,
+    lastContactedAt: null,
+    createdAt: nowMs,
+    updatedAt: nowMs,
+  };
+  const identity = newIdentity(keyring, customer, customer.email, nowMs, {
+    source: input.source,
+    isPrimary: true,
+  });
+  const [values, identityStatement] = await Promise.all([
+    customerValues(keyring, env, customer),
+    insertIdentityStatement(d1, keyring, identity),
+  ]);
+  const customerStatement = d1
+    .prepare(
+      `INSERT INTO customers (
+         name, email, primary_email_blind_idx, company, phone, notes, normalized_search,
+         enc_key_version, id, organization_id, created_at, updated_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (${owner.sql})`,
+    )
+    .bind(...values, customer.id, organizationId, nowMs, nowMs, ...owner.params);
+  return { customer, statements: [customerStatement, identityStatement] };
+}
+
+// --- Email ownership --------------------------------------------------------
+
+/**
  * Finds the owner customer ID for an email address across BOTH `customer_identities`
- * (`address_blind_idx`) and `customers` (`primary_email_blind_idx`) using all active +
- * retired keyring blind-index candidates (Spec 01 §3.2 rotation-window uniqueness guard).
+ * (`address_blind_idx`) and `customers` (`primary_email_blind_idx`).
  */
 export async function findEmailOwnerCustomerId(
   d1: D1Database,
@@ -369,85 +584,15 @@ export async function findEmailOwnerCustomerId(
   readonly customerId: string;
   readonly identityId: string | null;
 } | null> {
-  const normalized = normalizeEmailAddress(email);
-  const [identCandidates, custCandidates] = await Promise.all([
-    computeBlindIndexCandidates(keyring, {
-      organizationId,
-      tableName: "customer_identities",
-      columnName: "address",
-      value: normalized,
-    }),
-    computeBlindIndexCandidates(keyring, {
-      organizationId,
-      tableName: "customers",
-      columnName: "email",
-      value: normalized,
-    }),
-  ]);
-
-  const identMatch = await d1
-    .prepare(
-      `SELECT id, customer_id
-       FROM customer_identities
-       WHERE organization_id = ?
-         AND address_blind_idx IN (SELECT value FROM json_each(?))
-       LIMIT 1`,
-    )
-    .bind(organizationId, JSON.stringify(identCandidates))
-    .first<{ id: string; customer_id: string }>();
-
-  if (identMatch) {
-    return { customerId: identMatch.customer_id, identityId: identMatch.id };
-  }
-
-  const custMatch = await d1
-    .prepare(
-      `SELECT id
-       FROM customers
-       WHERE organization_id = ?
-         AND primary_email_blind_idx IN (SELECT value FROM json_each(?))
-       LIMIT 1`,
-    )
-    .bind(organizationId, JSON.stringify(custCandidates))
-    .first<{ id: string }>();
-
-  if (custMatch) {
-    return { customerId: custMatch.id, identityId: null };
-  }
-
-  return null;
-}
-
-/**
- * Multi-key blind-index lookup returning the decrypted `CustomerRecord` owning `email`, or `null`.
- */
-export async function findCustomerByEmailBlindIndex(
-  d1: D1Database,
-  keyring: Keyring,
-  organizationId: string,
-  email: string,
-): Promise<CustomerRecord | null> {
-  const owner = await findEmailOwnerCustomerId(d1, keyring, organizationId, email);
-  if (!owner) {
-    return null;
-  }
-
-  const row = await d1
-    .prepare(
-      `SELECT ${CUSTOMER_SELECT_COLS} FROM customers c WHERE c.organization_id = ? AND c.id = ? LIMIT 1`,
-    )
-    .bind(organizationId, owner.customerId)
-    .first<CustomerDbRow>();
-
-  if (!row) {
-    return null;
-  }
-  return decryptCustomerRow(keyring, row);
+  const owner = await emailOwnerQuery(keyring, organizationId, normalizeEmailAddress(email));
+  const row = await ownerStatement(d1, owner).first<EmailOwnerRow>();
+  return row ? { customerId: row.customer_id, identityId: row.identity_id } : null;
 }
 
 /**
  * Atomically resolves or creates a customer + primary identity by email using multi-key
- * blind-index dedup (`computeBlindIndexCandidates`). Safe under concurrent first-time creation.
+ * blind-index dedup. One batch inserts only if the address is unowned and then reads the owner,
+ * so concurrent first-time creation always agrees on a single customer.
  */
 export async function findOrCreateCustomerByEmail(
   d1: D1Database,
@@ -455,183 +600,21 @@ export async function findOrCreateCustomerByEmail(
   env: CustomerRepoEnv,
   input: FindOrCreateCustomerInput,
 ): Promise<FindOrCreateCustomerResult> {
-  const normalizedEmail = normalizeEmailAddress(input.email);
-  const existing = await findCustomerByEmailBlindIndex(
-    d1,
-    keyring,
-    input.organizationId,
-    normalizedEmail,
-  );
-  if (existing) {
-    return { customer: existing, created: false };
-  }
-
-  const nowMs = input.nowMs ?? Date.now();
-  const customerId = generateId(ID_PREFIXES.customer);
-  const identityId = generateId(ID_PREFIXES.customerIdentity);
-  const displayName =
-    input.name && input.name.trim().length > 0
-      ? input.name.trim()
-      : defaultNameFromEmail(normalizedEmail);
-  const company = input.company?.trim() ? input.company.trim() : null;
-  const phone = input.phone?.trim() ? input.phone.trim() : null;
-  const notes = input.notes ?? null;
-  const source: CustomerIdentitySource = input.source ?? "manual";
-  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
-
-  const [
-    encName,
-    encEmail,
-    encPhone,
-    encNotes,
-    encIdentityAddr,
-    primaryEmailBlindIdx,
-    addressBlindIdx,
-  ] = await Promise.all([
-    encryptField(
-      keyring,
-      {
-        organizationId: input.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "name",
-      },
-      displayName,
-    ),
-    encryptField(
-      keyring,
-      {
-        organizationId: input.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "email",
-      },
-      normalizedEmail,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: input.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "phone",
-      },
-      phone,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: input.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "notes",
-      },
-      notes,
-    ),
-    encryptField(
-      keyring,
-      {
-        organizationId: input.organizationId,
-        tableName: "customer_identities",
-        rowId: identityId,
-        columnName: "address",
-      },
-      normalizedEmail,
-    ),
-    computeBlindIndex(keyring, {
-      organizationId: input.organizationId,
-      tableName: "customers",
-      columnName: "email",
-      value: normalizedEmail,
-    }),
-    computeBlindIndex(keyring, {
-      organizationId: input.organizationId,
-      tableName: "customer_identities",
-      columnName: "address",
-      value: normalizedEmail,
-    }),
+  const { organizationId } = input;
+  const email = normalizeEmailAddress(input.email);
+  const owner = await emailOwnerQuery(keyring, organizationId, email);
+  const { statements } = await newCustomer(d1, keyring, env, organizationId, owner, {
+    ...input,
+    email,
+    name: trimToNull(input.name) ?? defaultNameFromEmail(email),
+  });
+  const [inserted, , found] = await d1.batch([
+    ...statements,
+    ownedCustomerStatement(d1, organizationId, owner),
   ]);
-
-  const normalizedSearch = formatNormalizedSearch(searchMode, [
-    displayName,
-    normalizedEmail,
-    company,
-    phone,
-  ]);
-
-  try {
-    await d1.batch([
-      d1
-        .prepare(
-          `INSERT INTO customers (
-             id, organization_id, name, email, primary_email_blind_idx,
-             company, phone, notes, normalized_search, enc_key_version,
-             last_contacted_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-        )
-        .bind(
-          customerId,
-          input.organizationId,
-          encName,
-          encEmail,
-          primaryEmailBlindIdx,
-          company,
-          encPhone,
-          encNotes,
-          normalizedSearch,
-          keyring.activeKeyId,
-          nowMs,
-          nowMs,
-        ),
-      d1
-        .prepare(
-          `INSERT INTO customer_identities (
-             id, organization_id, customer_id, kind, address, address_blind_idx,
-             is_primary, source, enc_key_version, created_at, updated_at
-           ) VALUES (?, ?, ?, 'email', ?, ?, 1, ?, ?, ?, ?)`,
-        )
-        .bind(
-          identityId,
-          input.organizationId,
-          customerId,
-          encIdentityAddr,
-          addressBlindIdx,
-          source,
-          keyring.activeKeyId,
-          nowMs,
-          nowMs,
-        ),
-    ]);
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      const winner = await findCustomerByEmailBlindIndex(
-        d1,
-        keyring,
-        input.organizationId,
-        normalizedEmail,
-      );
-      if (winner) {
-        return { customer: winner, created: false };
-      }
-    }
-    throw err;
-  }
-
   return {
-    customer: {
-      id: customerId,
-      organizationId: input.organizationId,
-      name: displayName,
-      email: normalizedEmail,
-      company,
-      phone,
-      notes,
-      encKeyVersion: keyring.activeKeyId,
-      lastContactedAt: null,
-      createdAt: nowMs,
-      updatedAt: nowMs,
-    },
-    created: true,
+    customer: await decryptCustomer(keyring, requireCustomer(found)),
+    created: getChangedRowCount(inserted) === 1,
   };
 }
 
@@ -665,50 +648,107 @@ export async function isCustomerVisibleToPrincipal(
   return row !== null;
 }
 
-async function buildIdentityInUseDetails(
+/** Builds `409 identity_in_use`, naming the owner only if `principal` may see that customer. */
+async function identityInUse(
   d1: D1Database,
+  keyring: Keyring,
   principal: Principal,
-  ownerCustomerId: string | null | undefined,
-): Promise<{ readonly ownerCustomerId: string } | undefined> {
-  if (!ownerCustomerId) {
-    return undefined;
+  email: string,
+  message: string,
+): Promise<ConflictError> {
+  const owner = await findEmailOwnerCustomerId(d1, keyring, principal.organizationId, email);
+  const visible =
+    owner !== null && (await isCustomerVisibleToPrincipal(d1, principal, owner.customerId));
+  return new ConflictError(
+    ERROR_CODES.IDENTITY_IN_USE,
+    message,
+    visible ? { ownerCustomerId: owner.customerId } : undefined,
+  );
+}
+
+/** Runs a batch that writes `email`, mapping a lost race for that address to `409 identity_in_use`. */
+async function batchClaimingEmail(
+  d1: D1Database,
+  keyring: Keyring,
+  principal: Principal,
+  email: string,
+  statements: D1PreparedStatement[],
+): Promise<D1Result[]> {
+  try {
+    return await d1.batch(statements);
+  } catch (err: unknown) {
+    if (isUniqueConstraintError(err)) {
+      throw await identityInUse(
+        d1,
+        keyring,
+        principal,
+        email,
+        "This email address is already in use by a customer.",
+      );
+    }
+    throw err;
   }
-  const visible = await isCustomerVisibleToPrincipal(d1, principal, ownerCustomerId);
-  return visible ? { ownerCustomerId } : undefined;
+}
+
+// --- Reads ------------------------------------------------------------------
+
+/**
+ * Case-insensitive "company contains" predicate. SQLite's `lower()` folds ASCII only, so the other
+ * cased letters of the search term are folded on the column with nested `replace()` calls. Uses
+ * `instr` because D1 rejects `LIKE` patterns longer than 50 bytes.
+ */
+function companyContainsClause(search: string): SqlClause {
+  const folds = new Map<string, string>();
+  let needle = "";
+  for (const char of search) {
+    const lower = char.toLowerCase();
+    // A few letters lowercase to two code points ("İ"); those only match as typed.
+    const folded = [...lower].length === 1 ? lower : char;
+    needle += folded;
+    for (const variant of [char, folded.toUpperCase()]) {
+      const isOtherCase = variant !== folded && variant > "\x7f" && [...variant].length === 1;
+      if (isOtherCase && folds.size < MAX_FOLDED_SEARCH_LETTERS) {
+        folds.set(variant, folded);
+      }
+    }
+  }
+  let column = "lower(coalesce(c.company, ''))";
+  for (const [from, to] of folds) {
+    column = `replace(${column}, char(${from.codePointAt(0)}), char(${to.codePointAt(0)}))`;
+  }
+  return { sql: `instr(${column}, ?) > 0`, params: [needle] };
 }
 
 /**
- * Loads a scoped customer row verifying BOTH `organization_id` and `InboxLattice`,
- * throwing `404 not_found` when absent or outside restricted inbox scope.
+ * Email searches probe the multi-key blind indexes, anything else matches the company name;
+ * `plaintext_fts` additionally matches every word of the search in `normalized_search`.
  */
-async function loadScopedCustomerRow(
-  d1: D1Database,
-  principal: Principal,
-  customerId: string,
-): Promise<CustomerDbRow> {
-  const inboxClause = buildCustomerInboxClause(principal, "c");
-  const row = await d1
-    .prepare(
-      `SELECT ${CUSTOMER_SELECT_COLS}
-       FROM customers c
-       WHERE c.organization_id = ?
-         AND c.id = ?
-         AND ${inboxClause.sql}
-       LIMIT 1`,
-    )
-    .bind(principal.organizationId, customerId, ...inboxClause.params)
-    .first<CustomerDbRow>();
-
-  if (!row) {
-    throw new NotFoundError("Customer not found.");
+async function customerSearchClause(
+  keyring: Keyring,
+  env: CustomerRepoEnv,
+  organizationId: string,
+  search: string,
+): Promise<SqlClause> {
+  if (search.includes("@")) {
+    const owner = await emailOwnerQuery(keyring, organizationId, search);
+    return { sql: `c.id IN (SELECT customer_id FROM (${owner.sql}))`, params: owner.params };
   }
-  return row;
+  const company = companyContainsClause(search);
+  if (resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE) !== "plaintext_fts") {
+    return company;
+  }
+  // `normalized_search` holds bare words, so "O'Brien" has to be split the way it was indexed.
+  const words = extractSearchWords(search);
+  return {
+    sql: `(${company.sql} OR NOT EXISTS (
+            SELECT 1 FROM json_each(?) w WHERE instr(c.normalized_search, w.value) = 0
+          ))`,
+    params: [...company.params, JSON.stringify(words.length > 0 ? words : [search.toLowerCase()])],
+  };
 }
 
 /**
  * Keyset-paginated customer list scoped by `organization_id` + `InboxLattice`.
- * Under `blind_tokens`/`metadata_only`, email search probes multi-key blind indexes;
- * under `plaintext_fts`, additionally matches `normalized_search LIKE ? ESCAPE '\'`.
  */
 export async function listCustomers(
   d1: D1Database,
@@ -722,86 +762,35 @@ export async function listCustomers(
   } = {},
 ): Promise<PaginatedResponse<CustomerRecord>> {
   const limit = clampPaginationLimit(options.limit, 30, 50);
-  const cursor = decodeKeysetCursor(options.cursor);
-  const inboxClause = buildCustomerInboxClause(principal, "c");
-  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
-
-  const whereClauses: string[] = ["c.organization_id = ?", inboxClause.sql];
-  const params: (string | number)[] = [principal.organizationId, ...inboxClause.params];
-
-  const trimmedSearch = options.search?.trim() ?? "";
-  if (trimmedSearch.length > 0) {
-    if (trimmedSearch.includes("@")) {
-      const [identCandidates, custCandidates] = await Promise.all([
-        computeBlindIndexCandidates(keyring, {
-          organizationId: principal.organizationId,
-          tableName: "customer_identities",
-          columnName: "address",
-          value: trimmedSearch,
-        }),
-        computeBlindIndexCandidates(keyring, {
-          organizationId: principal.organizationId,
-          tableName: "customers",
-          columnName: "email",
-          value: trimmedSearch,
-        }),
-      ]);
-      whereClauses.push(
-        `(
-          c.primary_email_blind_idx IN (SELECT value FROM json_each(?))
-          OR c.id IN (
-            SELECT ci.customer_id
-            FROM customer_identities ci
-            WHERE ci.organization_id = ?
-              AND ci.address_blind_idx IN (SELECT value FROM json_each(?))
-          )
-        )`,
-      );
-      params.push(
-        JSON.stringify(custCandidates),
-        principal.organizationId,
-        JSON.stringify(identCandidates),
-      );
-    } else if (searchMode === "plaintext_fts") {
-      const escaped = `%${escapeSqlLike(trimmedSearch.toLowerCase())}%`;
-      whereClauses.push(
-        `(c.normalized_search LIKE ? ESCAPE '\\' OR lower(coalesce(c.company, '')) LIKE ? ESCAPE '\\')`,
-      );
-      params.push(escaped, escaped);
-    } else {
-      const escaped = `%${escapeSqlLike(trimmedSearch.toLowerCase())}%`;
-      whereClauses.push(`lower(coalesce(c.company, '')) LIKE ? ESCAPE '\\'`);
-      params.push(escaped);
-    }
-  }
-
-  if (cursor) {
-    whereClauses.push("(c.updated_at < ? OR (c.updated_at = ? AND c.id < ?))");
-    params.push(cursor.sortKey, cursor.sortKey, cursor.id);
+  const search = options.search?.trim();
+  // An email search yields one or two ids: the unary plus makes SQLite look those up instead of
+  // walking all customers in list order.
+  const scope = search?.includes("@") ? "+c.organization_id = ?" : "c.organization_id = ?";
+  const clauses: SqlClause[] = [
+    { sql: scope, params: [principal.organizationId] },
+    buildCustomerInboxClause(principal, "c"),
+    buildKeysetClause(decodeKeysetCursor(options.cursor), "c.updated_at, c.id"),
+  ];
+  if (search) {
+    clauses.push(await customerSearchClause(keyring, env, principal.organizationId, search));
   }
 
   const res = await d1
     .prepare(
-      `SELECT ${CUSTOMER_SELECT_COLS}
+      `SELECT ${CUSTOMER_COLS}
        FROM customers c
-       WHERE ${whereClauses.join(" AND ")}
+       WHERE ${clauses.map((clause) => clause.sql).join(" AND ")}
        ORDER BY c.updated_at DESC, c.id DESC
        LIMIT ?`,
     )
-    .bind(...params, limit + 1)
-    .all<CustomerDbRow>();
+    .bind(...clauses.flatMap((clause) => clause.params), limit + 1)
+    .all<CustomerRow>();
 
-  const hasMore = res.results.length > limit;
-  const slice = hasMore ? res.results.slice(0, limit) : res.results;
-  const items = await Promise.all(slice.map((row) => decryptCustomerRow(keyring, row)));
-  const last = slice[slice.length - 1];
-
-  return {
-    items,
-    nextCursor:
-      hasMore && last ? encodeKeysetCursor({ sortKey: last.updated_at, id: last.id }) : null,
-    hasMore,
-  };
+  const { rows, ...page } = buildKeysetPage(res.results, limit, (row) => ({
+    sortKey: row.updated_at,
+    id: row.id,
+  }));
+  return { items: await Promise.all(rows.map((row) => decryptCustomer(keyring, row))), ...page };
 }
 
 /**
@@ -813,62 +802,33 @@ export async function getCustomerById(
   principal: Principal,
   customerId: string,
 ): Promise<CustomerDetail> {
-  const row = await loadScopedCustomerRow(d1, principal, customerId);
-  const ticketInboxClause = buildTicketInboxClause(principal, "t");
-
-  const [customer, identRes, tagsRes, ticketsRes] = await Promise.all([
-    decryptCustomerRow(keyring, row),
-    d1
-      .prepare(
-        `SELECT id, organization_id, customer_id, kind, address, address_blind_idx,
-                is_primary, source, enc_key_version, created_at, updated_at
-         FROM customer_identities
-         WHERE organization_id = ? AND customer_id = ?
-         ORDER BY is_primary DESC, created_at ASC, id ASC
-         LIMIT 100`,
-      )
-      .bind(principal.organizationId, customerId)
-      .all<CustomerIdentityDbRow>(),
+  const { organizationId } = principal;
+  const [customerRes, identityRes, tagRes, ticketRes] = await d1.batch([
+    scopedCustomerStatement(d1, principal, customerId),
+    identitiesStatement(d1, organizationId, customerId),
     d1
       .prepare(
         `SELECT t.id, t.name, t.color
          FROM customer_tags ct
          INNER JOIN tags t ON t.id = ct.tag_id
-         WHERE ct.organization_id = ? AND ct.customer_id = ?
+         WHERE +ct.organization_id = ? AND ct.customer_id = ?
          ORDER BY t.name ASC
          LIMIT 100`,
       )
-      .bind(principal.organizationId, customerId)
-      .all<CustomerTagSummary>(),
-    d1
-      .prepare(
-        `SELECT t.id, t.number, t.inbox_id, t.subject, t.status, t.priority,
-                t.assigned_user_id, t.assigned_team_id, t.last_message_preview,
-                t.message_count, t.version, t.created_at, t.updated_at
-         FROM tickets t
-         WHERE t.organization_id = ?
-           AND t.customer_id = ?
-           AND ${ticketInboxClause.sql}
-         ORDER BY t.updated_at DESC, t.id DESC
-         LIMIT 30`,
-      )
-      .bind(principal.organizationId, customerId, ...ticketInboxClause.params)
-      .all<CustomerTicketDbRow>(),
+      .bind(organizationId, customerId),
+    ticketsStatement(d1, principal, customerId, 30),
   ]);
 
-  const [identities, tickets] = await Promise.all([
-    Promise.all(identRes.results.map((r) => decryptIdentityRow(keyring, r))),
+  const [customer, identities, tickets] = await Promise.all([
+    decryptCustomer(keyring, requireCustomer(customerRes)),
+    Promise.all(resultRows<IdentityRow>(identityRes).map((r) => decryptIdentity(keyring, r))),
     Promise.all(
-      ticketsRes.results.map((r) => decryptCustomerTicketRow(keyring, principal.organizationId, r)),
+      resultRows<TicketSummaryRow>(ticketRes).map((r) =>
+        decryptTicketSummary(keyring, organizationId, r),
+      ),
     ),
   ]);
-
-  return {
-    customer,
-    identities,
-    tags: tagsRes.results,
-    tickets,
-  };
+  return { customer, identities, tags: resultRows<CustomerTagSummary>(tagRes), tickets };
 }
 
 /**
@@ -881,55 +841,28 @@ export async function listCustomerTickets(
   customerId: string,
   options: { readonly limit?: string | number; readonly cursor?: string } = {},
 ): Promise<PaginatedResponse<CustomerTicketSummary>> {
-  await loadScopedCustomerRow(d1, principal, customerId);
-
   const limit = clampPaginationLimit(options.limit, 30, 50);
   const cursor = decodeKeysetCursor(options.cursor);
-  const ticketInboxClause = buildTicketInboxClause(principal, "t");
+  const [customerRes, ticketRes] = await d1.batch([
+    scopedCustomerStatement(d1, principal, customerId),
+    ticketsStatement(d1, principal, customerId, limit + 1, cursor),
+  ]);
+  requireCustomer(customerRes);
 
-  const whereClauses: string[] = [
-    "t.organization_id = ?",
-    "t.customer_id = ?",
-    ticketInboxClause.sql,
-  ];
-  const params: (string | number)[] = [
-    principal.organizationId,
-    customerId,
-    ...ticketInboxClause.params,
-  ];
-
-  if (cursor) {
-    whereClauses.push("(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))");
-    params.push(cursor.sortKey, cursor.sortKey, cursor.id);
-  }
-
-  const res = await d1
-    .prepare(
-      `SELECT t.id, t.number, t.inbox_id, t.subject, t.status, t.priority,
-              t.assigned_user_id, t.assigned_team_id, t.last_message_preview,
-              t.message_count, t.version, t.created_at, t.updated_at
-       FROM tickets t
-       WHERE ${whereClauses.join(" AND ")}
-       ORDER BY t.updated_at DESC, t.id DESC
-       LIMIT ?`,
-    )
-    .bind(...params, limit + 1)
-    .all<CustomerTicketDbRow>();
-
-  const hasMore = res.results.length > limit;
-  const slice = hasMore ? res.results.slice(0, limit) : res.results;
-  const items = await Promise.all(
-    slice.map((row) => decryptCustomerTicketRow(keyring, principal.organizationId, row)),
+  const { rows, ...page } = buildKeysetPage(
+    resultRows<TicketSummaryRow>(ticketRes),
+    limit,
+    (row) => ({ sortKey: row.updated_at, id: row.id }),
   );
-  const last = slice[slice.length - 1];
-
   return {
-    items,
-    nextCursor:
-      hasMore && last ? encodeKeysetCursor({ sortKey: last.updated_at, id: last.id }) : null,
-    hasMore,
+    items: await Promise.all(
+      rows.map((row) => decryptTicketSummary(keyring, principal.organizationId, row)),
+    ),
+    ...page,
   };
 }
+
+// --- Writes -----------------------------------------------------------------
 
 /**
  * Creates a new customer with FLE-encrypted fields + primary `customer_identities` row.
@@ -942,194 +875,43 @@ export async function createCustomer(
   principal: Principal,
   input: CreateCustomerInput,
 ): Promise<CustomerRecord> {
-  const normalizedEmail = normalizeEmailAddress(input.email);
-  const trimmedName = input.name.trim();
-  if (trimmedName.length === 0) {
+  // A customer is only visible through a ticket in an allowed inbox. Without one, a restricted key
+  // could neither read what it just created nor open a ticket for it, by ID or by email.
+  if (principal.inboxes.kind === "restricted") {
+    throw new ForbiddenError(
+      "API keys restricted to specific inboxes cannot create customers directly. " +
+        "Create a ticket with customerEmail instead.",
+    );
+  }
+  const email = normalizeEmailAddress(input.email);
+  const name = input.name.trim();
+  if (name.length === 0) {
     throw new ValidationError("Customer name is required.");
   }
 
-  // Rotation-window multi-key pre-insert uniqueness check (Spec 01 §3.2)
-  const existingOwner = await findEmailOwnerCustomerId(
-    d1,
-    keyring,
-    principal.organizationId,
-    normalizedEmail,
-  );
-  if (existingOwner) {
-    throw new ConflictError(
-      ERROR_CODES.IDENTITY_IN_USE,
+  const { organizationId } = principal;
+  const owner = await emailOwnerQuery(keyring, organizationId, email);
+  const { customer, statements } = await newCustomer(d1, keyring, env, organizationId, owner, {
+    ...input,
+    name,
+    email,
+  });
+  const [inserted] = await d1.batch([...statements]);
+  if (getChangedRowCount(inserted) !== 1) {
+    throw await identityInUse(
+      d1,
+      keyring,
+      principal,
+      email,
       "An identity with this email address already belongs to another customer.",
-      await buildIdentityInUseDetails(d1, principal, existingOwner.customerId),
     );
   }
-
-  const nowMs = input.nowMs ?? Date.now();
-  const customerId = generateId(ID_PREFIXES.customer);
-  const identityId = generateId(ID_PREFIXES.customerIdentity);
-  const company = input.company?.trim() ? input.company.trim() : null;
-  const phone = input.phone?.trim() ? input.phone.trim() : null;
-  const notes = input.notes ?? null;
-  const source: CustomerIdentitySource = input.source ?? "manual";
-  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
-
-  const [
-    encName,
-    encEmail,
-    encPhone,
-    encNotes,
-    encIdentityAddr,
-    primaryEmailBlindIdx,
-    addressBlindIdx,
-  ] = await Promise.all([
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "name",
-      },
-      trimmedName,
-    ),
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "email",
-      },
-      normalizedEmail,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "phone",
-      },
-      phone,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "notes",
-      },
-      notes,
-    ),
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customer_identities",
-        rowId: identityId,
-        columnName: "address",
-      },
-      normalizedEmail,
-    ),
-    computeBlindIndex(keyring, {
-      organizationId: principal.organizationId,
-      tableName: "customers",
-      columnName: "email",
-      value: normalizedEmail,
-    }),
-    computeBlindIndex(keyring, {
-      organizationId: principal.organizationId,
-      tableName: "customer_identities",
-      columnName: "address",
-      value: normalizedEmail,
-    }),
-  ]);
-
-  const normalizedSearch = formatNormalizedSearch(searchMode, [
-    trimmedName,
-    normalizedEmail,
-    company,
-    phone,
-  ]);
-
-  try {
-    await d1.batch([
-      d1
-        .prepare(
-          `INSERT INTO customers (
-             id, organization_id, name, email, primary_email_blind_idx,
-             company, phone, notes, normalized_search, enc_key_version,
-             last_contacted_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-        )
-        .bind(
-          customerId,
-          principal.organizationId,
-          encName,
-          encEmail,
-          primaryEmailBlindIdx,
-          company,
-          encPhone,
-          encNotes,
-          normalizedSearch,
-          keyring.activeKeyId,
-          nowMs,
-          nowMs,
-        ),
-      d1
-        .prepare(
-          `INSERT INTO customer_identities (
-             id, organization_id, customer_id, kind, address, address_blind_idx,
-             is_primary, source, enc_key_version, created_at, updated_at
-           ) VALUES (?, ?, ?, 'email', ?, ?, 1, ?, ?, ?, ?)`,
-        )
-        .bind(
-          identityId,
-          principal.organizationId,
-          customerId,
-          encIdentityAddr,
-          addressBlindIdx,
-          source,
-          keyring.activeKeyId,
-          nowMs,
-          nowMs,
-        ),
-    ]);
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      const owner = await findEmailOwnerCustomerId(
-        d1,
-        keyring,
-        principal.organizationId,
-        normalizedEmail,
-      );
-      throw new ConflictError(
-        ERROR_CODES.IDENTITY_IN_USE,
-        "An identity with this email address already belongs to another customer.",
-        await buildIdentityInUseDetails(d1, principal, owner?.customerId),
-      );
-    }
-    throw err;
-  }
-
-  return {
-    id: customerId,
-    organizationId: principal.organizationId,
-    name: trimmedName,
-    email: normalizedEmail,
-    company,
-    phone,
-    notes,
-    encKeyVersion: keyring.activeKeyId,
-    lastContactedAt: null,
-    createdAt: nowMs,
-    updatedAt: nowMs,
-  };
+  return customer;
 }
 
 /**
  * Atomically updates a customer's FLE profile fields and (when `email` changes)
- * rotates primary identity inside a single `d1.batch()` with ownership fencing.
+ * rotates the primary identity inside a single `d1.batch()`.
  */
 export async function updateCustomer(
   d1: D1Database,
@@ -1139,253 +921,57 @@ export async function updateCustomer(
   customerId: string,
   input: UpdateCustomerInput,
 ): Promise<CustomerRecord> {
-  const row = await loadScopedCustomerRow(d1, principal, customerId);
-  const current = await decryptCustomerRow(keyring, row);
-  const nowMs = input.nowMs ?? Date.now();
-  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
-
-  const nextName = input.name !== undefined ? input.name.trim() : current.name;
-  if (nextName.length === 0) {
-    throw new ValidationError("Customer name cannot be empty.");
-  }
-  const nextEmail = input.email !== undefined ? normalizeEmailAddress(input.email) : current.email;
-  const emailChanged = nextEmail !== current.email.toLowerCase();
-  const nextCompany =
-    input.company !== undefined
-      ? input.company?.trim()
-        ? input.company.trim()
-        : null
-      : current.company;
-  const nextPhone =
-    input.phone !== undefined ? (input.phone?.trim() ? input.phone.trim() : null) : current.phone;
-  const nextNotes = input.notes !== undefined ? input.notes : current.notes;
-
-  let existingSameCustomerIdentityId: string | null = null;
-  if (emailChanged) {
-    const owner = await findEmailOwnerCustomerId(d1, keyring, principal.organizationId, nextEmail);
-    if (owner && owner.customerId !== customerId) {
-      throw new ConflictError(
-        ERROR_CODES.IDENTITY_IN_USE,
-        "Email address is already in use by another customer.",
-        await buildIdentityInUseDetails(d1, principal, owner.customerId),
-      );
-    }
-    if (owner && owner.customerId === customerId) {
-      existingSameCustomerIdentityId = owner.identityId;
-    }
-  }
-
-  const [encName, encEmail, encPhone, encNotes, primaryEmailBlindIdx, addressBlindIdx] =
-    await Promise.all([
-      encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "customers",
-          rowId: customerId,
-          columnName: "name",
-        },
-        nextName,
-      ),
-      encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "customers",
-          rowId: customerId,
-          columnName: "email",
-        },
-        nextEmail,
-      ),
-      encryptNullableField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "customers",
-          rowId: customerId,
-          columnName: "phone",
-        },
-        nextPhone,
-      ),
-      encryptNullableField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "customers",
-          rowId: customerId,
-          columnName: "notes",
-        },
-        nextNotes,
-      ),
-      computeBlindIndex(keyring, {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        columnName: "email",
-        value: nextEmail,
-      }),
-      computeBlindIndex(keyring, {
-        organizationId: principal.organizationId,
-        tableName: "customer_identities",
-        columnName: "address",
-        value: nextEmail,
-      }),
-    ]);
-
-  const normalizedSearch = formatNormalizedSearch(searchMode, [
-    nextName,
-    nextEmail,
-    nextCompany,
-    nextPhone,
-  ]);
-
-  const batchStmts: D1PreparedStatement[] = [];
-
-  if (emailChanged) {
-    batchStmts.push(
-      d1
-        .prepare(
-          `UPDATE customer_identities
-           SET is_primary = 0, updated_at = ?
-           WHERE organization_id = ? AND customer_id = ? AND is_primary = 1`,
-        )
-        .bind(nowMs, principal.organizationId, customerId),
+  const nextEmail = input.email === undefined ? null : normalizeEmailAddress(input.email);
+  const reads = [scopedCustomerStatement(d1, principal, customerId)];
+  if (nextEmail !== null) {
+    reads.push(
+      ownerStatement(d1, await emailOwnerQuery(keyring, principal.organizationId, nextEmail)),
     );
-
-    if (existingSameCustomerIdentityId) {
-      const encExistingAddr = await encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "customer_identities",
-          rowId: existingSameCustomerIdentityId,
-          columnName: "address",
-        },
-        nextEmail,
-      );
-      batchStmts.push(
-        d1
-          .prepare(
-            `UPDATE customer_identities
-             SET is_primary = 1,
-                 address = ?,
-                 address_blind_idx = ?,
-                 enc_key_version = ?,
-                 updated_at = ?
-             WHERE organization_id = ? AND customer_id = ? AND id = ?`,
-          )
-          .bind(
-            encExistingAddr,
-            addressBlindIdx,
-            keyring.activeKeyId,
-            nowMs,
-            principal.organizationId,
-            customerId,
-            existingSameCustomerIdentityId,
-          ),
-      );
-    } else {
-      const newIdentityId = generateId(ID_PREFIXES.customerIdentity);
-      const encNewAddr = await encryptField(
-        keyring,
-        {
-          organizationId: principal.organizationId,
-          tableName: "customer_identities",
-          rowId: newIdentityId,
-          columnName: "address",
-        },
-        nextEmail,
-      );
-      // Ownership-fenced upsert matching Spec 01 §3.2
-      batchStmts.push(
-        d1
-          .prepare(
-            `INSERT INTO customer_identities (
-               id, organization_id, customer_id, kind, address, address_blind_idx,
-               is_primary, source, enc_key_version, created_at, updated_at
-             ) VALUES (?, ?, ?, 'email', ?, ?, 1, 'manual', ?, ?, ?)
-             ON CONFLICT(organization_id, address_blind_idx) DO UPDATE SET
-               is_primary = 1,
-               address = excluded.address,
-               enc_key_version = excluded.enc_key_version,
-               updated_at = excluded.updated_at
-             WHERE customer_identities.customer_id = excluded.customer_id`,
-          )
-          .bind(
-            newIdentityId,
-            principal.organizationId,
-            customerId,
-            encNewAddr,
-            addressBlindIdx,
-            keyring.activeKeyId,
-            nowMs,
-            nowMs,
-          ),
-      );
-    }
   }
+  const [customerRes, ownerRes] = await d1.batch(reads);
+  const current = await decryptCustomer(keyring, requireCustomer(customerRes));
+  const nowMs = input.nowMs ?? Date.now();
 
-  batchStmts.push(
-    d1
-      .prepare(
-        `UPDATE customers
-         SET name = ?,
-             email = ?,
-             primary_email_blind_idx = ?,
-             company = ?,
-             phone = ?,
-             notes = ?,
-             normalized_search = ?,
-             enc_key_version = ?,
-             updated_at = ?
-         WHERE organization_id = ? AND id = ?`,
-      )
-      .bind(
-        encName,
-        encEmail,
-        primaryEmailBlindIdx,
-        nextCompany,
-        encPhone,
-        encNotes,
-        normalizedSearch,
-        keyring.activeKeyId,
-        nowMs,
-        principal.organizationId,
-        customerId,
-      ),
-  );
-
-  try {
-    await d1.batch(batchStmts);
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      const owner = await findEmailOwnerCustomerId(
-        d1,
-        keyring,
-        principal.organizationId,
-        nextEmail,
-      );
-      throw new ConflictError(
-        ERROR_CODES.IDENTITY_IN_USE,
-        "Email address is already in use by another customer.",
-        await buildIdentityInUseDetails(d1, principal, owner?.customerId),
-      );
-    }
-    throw err;
-  }
-
-  return {
-    id: customerId,
-    organizationId: principal.organizationId,
-    name: nextName,
-    email: nextEmail,
-    company: nextCompany,
-    phone: nextPhone,
-    notes: nextNotes,
+  const next: CustomerRecord = {
+    ...current,
+    name: input.name === undefined ? current.name : input.name.trim(),
+    email: nextEmail ?? current.email,
+    company: trimToNull(input.company === undefined ? current.company : input.company),
+    phone: trimToNull(input.phone === undefined ? current.phone : input.phone),
+    notes: notesToNull(input.notes === undefined ? current.notes : input.notes),
     encKeyVersion: keyring.activeKeyId,
-    lastContactedAt: current.lastContactedAt,
-    createdAt: current.createdAt,
     updatedAt: nowMs,
   };
+  if (next.name.length === 0) {
+    throw new ValidationError("Customer name cannot be empty.");
+  }
+
+  const statements = [await updateCustomerStatement(d1, keyring, env, next)];
+  if (next.email !== current.email.toLowerCase()) {
+    const owner = resultRows<EmailOwnerRow>(ownerRes)[0];
+    if (owner && owner.customer_id !== customerId) {
+      throw await identityInUse(
+        d1,
+        keyring,
+        principal,
+        next.email,
+        "Email address is already in use by another customer.",
+      );
+    }
+    statements.unshift(
+      demotePrimaryStatement(d1, next),
+      // A plain insert rolls the whole batch back if another customer claims the address meanwhile.
+      owner?.identity_id
+        ? promoteIdentityStatement(d1, next, owner.identity_id)
+        : await insertIdentityStatement(
+            d1,
+            keyring,
+            newIdentity(keyring, next, next.email, nowMs, { isPrimary: true }),
+          ),
+    );
+  }
+  await batchClaimingEmail(d1, keyring, principal, next.email, statements);
+  return next;
 }
 
 /**
@@ -1400,103 +986,85 @@ export async function addCustomerIdentity(
   customerId: string,
   input: AddCustomerIdentityInput,
 ): Promise<CustomerIdentityRecord> {
-  await loadScopedCustomerRow(d1, principal, customerId);
-
-  const normalizedAddress = normalizeEmailAddress(input.address);
-  const existingOwner = await findEmailOwnerCustomerId(
-    d1,
-    keyring,
-    principal.organizationId,
-    normalizedAddress,
-  );
-  if (existingOwner) {
-    throw new ConflictError(
-      ERROR_CODES.IDENTITY_IN_USE,
-      existingOwner.customerId === customerId
+  const address = normalizeEmailAddress(input.address);
+  const [customerRes, ownerRes] = await d1.batch([
+    scopedCustomerStatement(d1, principal, customerId),
+    ownerStatement(d1, await emailOwnerQuery(keyring, principal.organizationId, address)),
+  ]);
+  const customerRow = requireCustomer(customerRes);
+  const owner = resultRows<EmailOwnerRow>(ownerRes)[0];
+  if (owner) {
+    throw await identityInUse(
+      d1,
+      keyring,
+      principal,
+      address,
+      owner.customer_id === customerId
         ? "This identity already exists on this customer."
         : "This identity is already associated with another customer.",
-      await buildIdentityInUseDetails(d1, principal, existingOwner.customerId),
     );
   }
 
   const nowMs = input.nowMs ?? Date.now();
-  const identityId = generateId(ID_PREFIXES.customerIdentity);
-  const kind = input.kind ?? "email";
-  const source: CustomerIdentitySource = input.source ?? "manual";
-
-  const [encAddress, addressBlindIdx] = await Promise.all([
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customer_identities",
-        rowId: identityId,
-        columnName: "address",
-      },
-      normalizedAddress,
-    ),
-    computeBlindIndex(keyring, {
-      organizationId: principal.organizationId,
-      tableName: "customer_identities",
-      columnName: "address",
-      value: normalizedAddress,
-    }),
-  ]);
-
-  try {
-    await d1
-      .prepare(
-        `INSERT INTO customer_identities (
-           id, organization_id, customer_id, kind, address, address_blind_idx,
-           is_primary, source, enc_key_version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-      )
-      .bind(
-        identityId,
-        principal.organizationId,
-        customerId,
-        kind,
-        encAddress,
-        addressBlindIdx,
-        source,
-        keyring.activeKeyId,
-        nowMs,
-        nowMs,
-      )
-      .run();
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      const owner = await findEmailOwnerCustomerId(
-        d1,
-        keyring,
-        principal.organizationId,
-        normalizedAddress,
-      );
-      throw new ConflictError(
-        ERROR_CODES.IDENTITY_IN_USE,
-        "This identity is already associated with a customer.",
-        await buildIdentityInUseDetails(d1, principal, owner?.customerId),
-      );
-    }
-    throw err;
+  const customer = await decryptCustomer(keyring, customerRow);
+  const identity = newIdentity(keyring, customer, address, nowMs, input);
+  const statements = [await insertIdentityStatement(d1, keyring, identity)];
+  if (identity.isPrimary) {
+    const next = {
+      ...customer,
+      email: address,
+      encKeyVersion: keyring.activeKeyId,
+      updatedAt: nowMs,
+    };
+    statements.unshift(demotePrimaryStatement(d1, next));
+    statements.push(await updateCustomerStatement(d1, keyring, env, next));
   }
+  await batchClaimingEmail(d1, keyring, principal, address, statements);
+  return identity;
+}
 
-  if (input.isPrimary === true) {
-    await setPrimaryCustomerIdentity(d1, keyring, env, principal, customerId, identityId, nowMs);
-  }
-
+function toPrivacyIdentity(row: IdentityGraphRow): PrivacyIdentityRow {
   return {
-    id: identityId,
-    organizationId: principal.organizationId,
-    customerId,
-    kind,
-    address: normalizedAddress,
-    isPrimary: input.isPrimary === true,
-    source,
-    encKeyVersion: keyring.activeKeyId,
-    createdAt: nowMs,
-    updatedAt: nowMs,
+    id: row.id,
+    customerId: row.customer_id,
+    addressIdx: row.address_blind_idx,
+    isPrimary: row.is_primary === 1,
   };
+}
+
+/**
+ * Loads a scoped customer, one of its identities, and the identity rows the Bend 2 kernels need to
+ * judge a change to it (the target and the current primary). Throws `404` if either is missing.
+ */
+async function loadIdentityChange(
+  d1: D1Database,
+  principal: Principal,
+  customerId: string,
+  identityId: string,
+): Promise<{
+  readonly customerRow: CustomerRow;
+  readonly target: Pick<IdentityRow, "id" | "organization_id" | "address">;
+  readonly identities: readonly PrivacyIdentityRow[];
+}> {
+  const [customerRes, identityRes] = await d1.batch([
+    scopedCustomerStatement(d1, principal, customerId),
+    d1
+      .prepare(
+        `SELECT id, organization_id, customer_id, address, address_blind_idx, is_primary
+         FROM customer_identities
+         WHERE organization_id = ? AND customer_id = ? AND (id = ? OR is_primary = 1)`,
+      )
+      .bind(principal.organizationId, customerId, identityId),
+  ]);
+  const customerRow = requireCustomer(customerRes);
+  const rows = resultRows<IdentityGraphRow & Pick<IdentityRow, "organization_id" | "address">>(
+    identityRes,
+  );
+  const target = rows.find((row) => row.id === identityId);
+  if (!target) {
+    throw new NotFoundError("Customer identity not found.");
+  }
+  return { customerRow, target, identities: rows.map(toPrivacyIdentity) };
 }
 
 /**
@@ -1516,161 +1084,35 @@ export async function setPrimaryCustomerIdentity(
   readonly customer: CustomerRecord;
   readonly identities: readonly CustomerIdentityRecord[];
 }> {
-  const custRow = await loadScopedCustomerRow(d1, principal, customerId);
-  const currentCustomer = await decryptCustomerRow(keyring, custRow);
-
-  const identRes = await d1
-    .prepare(
-      `SELECT id, organization_id, customer_id, kind, address, address_blind_idx,
-              is_primary, source, enc_key_version, created_at, updated_at
-       FROM customer_identities
-       WHERE organization_id = ? AND customer_id = ?
-       ORDER BY is_primary DESC, created_at ASC, id ASC
-       LIMIT 100`,
-    )
-    .bind(principal.organizationId, customerId)
-    .all<CustomerIdentityDbRow>();
-
-  const targetRow = identRes.results.find((r) => r.id === identityId);
-  if (!targetRow) {
-    throw new NotFoundError("Customer identity not found.");
-  }
-
-  // Formally verify single-primary invariant via Bend 2 `rotatePrimaryIdentity`.
-  const privacyIdents: PrivacyIdentityRow[] = identRes.results.map((r) => ({
-    id: r.id,
-    customerId: r.customer_id,
-    addressIdx: r.address_blind_idx,
-    isPrimary: r.is_primary === 1,
-  }));
-  rotatePrimaryIdentity(privacyIdents, customerId, identityId);
-
-  const targetAddress = await decryptField(
-    keyring,
-    {
-      organizationId: principal.organizationId,
-      tableName: "customer_identities",
-      rowId: targetRow.id,
-      columnName: "address",
-    },
-    targetRow.address,
+  const { customerRow, target, identities } = await loadIdentityChange(
+    d1,
+    principal,
+    customerId,
+    identityId,
   );
-  const normalizedTarget = normalizeEmailAddress(targetAddress);
-  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
+  rotatePrimaryIdentity(identities, customerId, identityId);
 
-  // Re-encrypt customer FLE fields under activeKeyId if key rotated so `enc_key_version` stays exact.
-  const [encName, encEmail, encPhone, encNotes, primaryEmailBlindIdx] = await Promise.all([
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "name",
-      },
-      currentCustomer.name,
-    ),
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "email",
-      },
-      normalizedTarget,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "phone",
-      },
-      currentCustomer.phone,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: customerId,
-        columnName: "notes",
-      },
-      currentCustomer.notes,
-    ),
-    computeBlindIndex(keyring, {
-      organizationId: principal.organizationId,
-      tableName: "customers",
-      columnName: "email",
-      value: normalizedTarget,
-    }),
+  const [current, { address }] = await Promise.all([
+    decryptCustomer(keyring, customerRow),
+    decryptRow(keyring, "customer_identities", target, ["address"]),
   ]);
-
-  const normalizedSearch = formatNormalizedSearch(searchMode, [
-    currentCustomer.name,
-    normalizedTarget,
-    currentCustomer.company,
-    currentCustomer.phone,
+  const customer: CustomerRecord = {
+    ...current,
+    email: normalizeEmailAddress(address),
+    encKeyVersion: keyring.activeKeyId,
+    updatedAt: nowMs,
+  };
+  const results = await batchClaimingEmail(d1, keyring, principal, customer.email, [
+    demotePrimaryStatement(d1, customer),
+    promoteIdentityStatement(d1, customer, identityId),
+    await updateCustomerStatement(d1, keyring, env, customer),
+    identitiesStatement(d1, principal.organizationId, customerId),
   ]);
-
-  try {
-    await d1.batch([
-      d1
-        .prepare(
-          `UPDATE customer_identities
-           SET is_primary = 0, updated_at = ?
-           WHERE organization_id = ? AND customer_id = ? AND is_primary = 1 AND id <> ?`,
-        )
-        .bind(nowMs, principal.organizationId, customerId, identityId),
-      d1
-        .prepare(
-          `UPDATE customer_identities
-           SET is_primary = 1, updated_at = ?
-           WHERE organization_id = ? AND customer_id = ? AND id = ?`,
-        )
-        .bind(nowMs, principal.organizationId, customerId, identityId),
-      d1
-        .prepare(
-          `UPDATE customers
-           SET name = ?,
-               email = ?,
-               primary_email_blind_idx = ?,
-               phone = ?,
-               notes = ?,
-               normalized_search = ?,
-               enc_key_version = ?,
-               updated_at = ?
-           WHERE organization_id = ? AND id = ?`,
-        )
-        .bind(
-          encName,
-          encEmail,
-          primaryEmailBlindIdx,
-          encPhone,
-          encNotes,
-          normalizedSearch,
-          keyring.activeKeyId,
-          nowMs,
-          principal.organizationId,
-          customerId,
-        ),
-    ]);
-  } catch (err: unknown) {
-    if (isUniqueConstraintError(err)) {
-      throw new ConflictError(
-        ERROR_CODES.IDENTITY_IN_USE,
-        "Cannot promote identity because its email conflicts with another customer.",
-      );
-    }
-    throw err;
-  }
-
-  const detail = await getCustomerById(d1, keyring, principal, customerId);
   return {
-    customer: detail.customer,
-    identities: detail.identities,
+    customer,
+    identities: await Promise.all(
+      resultRows<IdentityRow>(results[3]).map((row) => decryptIdentity(keyring, row)),
+    ),
   };
 }
 
@@ -1684,33 +1126,11 @@ export async function deleteCustomerIdentity(
   customerId: string,
   identityId: string,
 ): Promise<{ readonly deletedId: string }> {
-  await loadScopedCustomerRow(d1, principal, customerId);
-
-  const identRes = await d1
-    .prepare(
-      `SELECT id, customer_id, address_blind_idx, is_primary
-       FROM customer_identities
-       WHERE organization_id = ? AND customer_id = ?
-       LIMIT 100`,
-    )
-    .bind(principal.organizationId, customerId)
-    .all<{ id: string; customer_id: string; address_blind_idx: string; is_primary: number }>();
-
-  const target = identRes.results.find((r) => r.id === identityId);
-  if (!target) {
-    throw new NotFoundError("Customer identity not found.");
-  }
+  const { identities } = await loadIdentityChange(d1, principal, customerId, identityId);
 
   // Bend 2 `planSafeIdentityDelete` retains primary identities (refusing deletion).
-  const privacyRows: PrivacyIdentityRow[] = identRes.results.map((r) => ({
-    id: r.id,
-    customerId: r.customer_id,
-    addressIdx: r.address_blind_idx,
-    isPrimary: r.is_primary === 1,
-  }));
-  const remaining = planSafeIdentityDelete(privacyRows, customerId, identityId);
-  const stillPresent = remaining.some((r) => r.id === identityId);
-  if (stillPresent) {
+  const remaining = planSafeIdentityDelete(identities, customerId, identityId);
+  if (remaining.some((identity) => identity.id === identityId)) {
     throw new ConflictError(
       ERROR_CODES.CONFLICT,
       "Cannot delete the primary customer identity. Promote another identity first.",
@@ -1720,21 +1140,16 @@ export async function deleteCustomerIdentity(
   const res = await d1
     .prepare(
       `DELETE FROM customer_identities
-       WHERE organization_id = ?
-         AND customer_id = ?
-         AND id = ?
-         AND is_primary = 0`,
+       WHERE organization_id = ? AND customer_id = ? AND id = ? AND is_primary = 0`,
     )
     .bind(principal.organizationId, customerId, identityId)
     .run();
-
   if (getChangedRowCount(res) !== 1) {
     throw new ConflictError(
       ERROR_CODES.CONFLICT,
       "Identity could not be deleted (it may have been promoted to primary or removed concurrently).",
     );
   }
-
   return { deletedId: identityId };
 }
 
@@ -1760,216 +1175,116 @@ export async function mergeCustomers(
     throw new ValidationError("Cannot merge a customer into itself.");
   }
 
+  const { organizationId } = principal;
   const nowMs = options.nowMs ?? Date.now();
-  const [targetRow, sourceRow] = await Promise.all([
-    loadScopedCustomerRow(d1, principal, targetCustomerId),
-    loadScopedCustomerRow(d1, principal, sourceCustomerId),
+  // ?1 = organization, ?2 = target customer, ?3 = source customer
+  const forBoth = (sql: string) =>
+    d1.prepare(sql).bind(organizationId, targetCustomerId, sourceCustomerId);
+
+  const [targetRes, sourceRes, erasureRes, countRes, identityRes, ticketRes, csatRes] =
+    await d1.batch([
+      scopedCustomerStatement(d1, principal, targetCustomerId),
+      scopedCustomerStatement(d1, principal, sourceCustomerId),
+      forBoth(
+        `SELECT id FROM maintenance_tasks
+         WHERE organization_id = ?1 AND kind = 'erasure' AND status = 'pending'
+           AND customer_id IN (?2, ?3)
+         LIMIT 1`,
+      ),
+      d1
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM tickets
+              WHERE organization_id = ?1 AND customer_id = ?2) AS moved_tickets,
+             (SELECT COUNT(*) FROM customer_identities
+              WHERE organization_id = ?1 AND customer_id = ?2) AS moved_identities,
+             (SELECT COUNT(*) FROM csat_surveys
+              WHERE organization_id = ?1 AND customer_id = ?2) AS moved_csat_surveys`,
+        )
+        .bind(organizationId, sourceCustomerId),
+      forBoth(
+        `SELECT id, customer_id, address_blind_idx, is_primary
+         FROM customer_identities
+         WHERE +organization_id = ?1 AND customer_id IN (?2, ?3)
+         LIMIT ${MAX_PRIVACY_ROWS}`,
+      ),
+      forBoth(
+        `SELECT id, customer_id
+         FROM tickets
+         WHERE organization_id = ?1 AND customer_id IN (?2, ?3)
+         LIMIT ${MAX_PRIVACY_ROWS}`,
+      ),
+      forBoth(
+        `SELECT id, ticket_id, customer_id, coalesce(rating, 0) AS score
+         FROM csat_surveys
+         WHERE organization_id = ?1 AND customer_id IN (?2, ?3)
+         LIMIT ${MAX_PRIVACY_ROWS}`,
+      ),
+    ]);
+  const [target, source] = await Promise.all([
+    decryptCustomer(keyring, requireCustomer(targetRes)),
+    decryptCustomer(keyring, requireCustomer(sourceRes)),
   ]);
 
   // Guard against active GDPR erasure tasks on either source or target (Spec 01 §3.2).
-  const activeErasure = await d1
-    .prepare(
-      `SELECT id
-       FROM maintenance_tasks
-       WHERE organization_id = ?
-         AND kind = 'erasure'
-         AND status = 'pending'
-         AND customer_id IN (?, ?)
-       LIMIT 1`,
-    )
-    .bind(principal.organizationId, targetCustomerId, sourceCustomerId)
-    .first<{ id: string }>();
-
-  if (activeErasure) {
+  if (resultRows(erasureRes).length > 0) {
     throw new ConflictError(
       ERROR_CODES.CONFLICT,
       "Cannot merge customers while an erasure task is active for one of them.",
     );
   }
 
-  const [targetDecrypted, sourceDecrypted, countRow, graphIdents, graphTickets, graphCsat] =
-    await Promise.all([
-      decryptCustomerRow(keyring, targetRow),
-      decryptCustomerRow(keyring, sourceRow),
-      d1
-        .prepare(
-          `SELECT
-             (SELECT COUNT(*) FROM tickets WHERE organization_id = ? AND customer_id = ?) AS ticket_count,
-             (SELECT COUNT(*) FROM customer_identities WHERE organization_id = ? AND customer_id = ?) AS identity_count,
-             (SELECT COUNT(*) FROM csat_surveys WHERE organization_id = ? AND customer_id = ?) AS csat_count`,
-        )
-        .bind(
-          principal.organizationId,
-          sourceCustomerId,
-          principal.organizationId,
-          sourceCustomerId,
-          principal.organizationId,
-          sourceCustomerId,
-        )
-        .first<{ ticket_count: number; identity_count: number; csat_count: number }>(),
-      d1
-        .prepare(
-          `SELECT id, customer_id, address_blind_idx, is_primary
-           FROM customer_identities
-           WHERE organization_id = ? AND customer_id IN (?, ?)
-           LIMIT ?`,
-        )
-        .bind(principal.organizationId, targetCustomerId, sourceCustomerId, MAX_PRIVACY_ROWS)
-        .all<{ id: string; customer_id: string; address_blind_idx: string; is_primary: number }>(),
-      d1
-        .prepare(
-          `SELECT id, customer_id
-           FROM tickets
-           WHERE organization_id = ? AND customer_id IN (?, ?)
-           LIMIT ?`,
-        )
-        .bind(principal.organizationId, targetCustomerId, sourceCustomerId, MAX_PRIVACY_ROWS)
-        .all<{ id: string; customer_id: string }>(),
-      d1
-        .prepare(
-          `SELECT id, ticket_id, customer_id, coalesce(rating, 0) AS rating
-           FROM csat_surveys
-           WHERE organization_id = ? AND customer_id IN (?, ?)
-           LIMIT ?`,
-        )
-        .bind(principal.organizationId, targetCustomerId, sourceCustomerId, MAX_PRIVACY_ROWS)
-        .all<{ id: string; ticket_id: string; customer_id: string; rating: number }>(),
-    ]);
-
   // Formally verify merge plan via Bend 2 `planCustomerMerge` (zero dangling source refs & single primary).
-  const workspaceDb: PrivacyWorkspaceDb = {
-    customers: [
-      {
-        id: targetDecrypted.id,
-        email: targetRow.primary_email_blind_idx,
-        internalNotes: targetDecrypted.notes,
-      },
-      {
-        id: sourceDecrypted.id,
-        email: sourceRow.primary_email_blind_idx,
-        internalNotes: sourceDecrypted.notes,
-      },
-    ],
-    identities: graphIdents.results.map((r) => ({
-      id: r.id,
-      customerId: r.customer_id,
-      addressIdx: r.address_blind_idx,
-      isPrimary: r.is_primary === 1,
-    })),
-    tickets: graphTickets.results.map((r) => ({
-      id: r.id,
-      customerId: r.customer_id,
-    })),
-    messages: [],
-    csatSurveys: graphCsat.results.map((r) => ({
-      id: r.id,
-      ticketId: r.ticket_id,
-      customerId: r.customer_id,
-      score: r.rating,
-    })),
-    automationRuns: [],
-    attachments: [],
-    outboundJobs: [],
-  };
-  planCustomerMerge(workspaceDb, sourceCustomerId, targetCustomerId);
-
-  const movedTickets = countRow?.ticket_count ?? 0;
-  const movedIdentities = countRow?.identity_count ?? 0;
-  const movedCsatSurveys = countRow?.csat_count ?? 0;
-
-  // Coalesce notes, phone, company, last_contacted_at and re-encrypt under `targetCustomerId`'s AAD!
-  const mergedNotes =
-    targetDecrypted.notes && sourceDecrypted.notes
-      ? `${targetDecrypted.notes}\n\n${sourceDecrypted.notes}`
-      : (targetDecrypted.notes ?? sourceDecrypted.notes ?? null);
-  const mergedPhone = targetDecrypted.phone ?? sourceDecrypted.phone ?? null;
-  const mergedCompany = targetDecrypted.company ?? sourceDecrypted.company ?? null;
-  const mergedLastContactedAt =
-    targetDecrypted.lastContactedAt !== null && sourceDecrypted.lastContactedAt !== null
-      ? Math.max(targetDecrypted.lastContactedAt, sourceDecrypted.lastContactedAt)
-      : (targetDecrypted.lastContactedAt ?? sourceDecrypted.lastContactedAt);
-
-  const searchMode = resolveSearchEncryptionMode(env.SEARCH_ENCRYPTION_MODE);
-  const [encName, encEmail, encPhone, encNotes, primaryEmailBlindIdx] = await Promise.all([
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: targetCustomerId,
-        columnName: "name",
-      },
-      targetDecrypted.name,
-    ),
-    encryptField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: targetCustomerId,
-        columnName: "email",
-      },
-      targetDecrypted.email,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: targetCustomerId,
-        columnName: "phone",
-      },
-      mergedPhone,
-    ),
-    encryptNullableField(
-      keyring,
-      {
-        organizationId: principal.organizationId,
-        tableName: "customers",
-        rowId: targetCustomerId,
-        columnName: "notes",
-      },
-      mergedNotes,
-    ),
-    computeBlindIndex(keyring, {
-      organizationId: principal.organizationId,
-      tableName: "customers",
-      columnName: "email",
-      value: targetDecrypted.email,
-    }),
-  ]);
-
-  const normalizedSearch = formatNormalizedSearch(searchMode, [
-    targetDecrypted.name,
-    targetDecrypted.email,
-    mergedCompany,
-    mergedPhone,
-  ]);
-
-  const activityStmt = buildActivityLogStatement(d1, {
-    organizationId: principal.organizationId,
-    actorUserId: principal.userId,
-    actorType: resolveActorType(principal),
-    actorLabel: resolveActorLabel(principal, options.session),
-    eventType: "customer.merged",
-    entityType: "customer",
-    entityId: targetCustomerId,
-    metadata: {
-      sourceCustomerId,
-      targetCustomerId,
-      movedTickets,
-      movedIdentities,
-      movedCsatSurveys,
+  planCustomerMerge(
+    {
+      customers: [target, source].map(({ id, email, notes }) => ({
+        id,
+        email,
+        internalNotes: notes,
+      })),
+      identities: resultRows<IdentityGraphRow>(identityRes).map(toPrivacyIdentity),
+      tickets: resultRows<{ id: string; customer_id: string }>(ticketRes).map(camelRow),
+      messages: [],
+      csatSurveys: resultRows<{
+        id: string;
+        ticket_id: string;
+        customer_id: string;
+        score: number;
+      }>(csatRes).map(camelRow),
+      automationRuns: [],
+      attachments: [],
+      outboundJobs: [],
     },
-    requestId: options.requestId,
-    createdAt: nowMs,
-  });
+    sourceCustomerId,
+    targetCustomerId,
+  );
 
-  const maintTaskId = generateId(ID_PREFIXES.maintenanceTask);
+  const moved = camelRow(resultRows<DbRow<Omit<MergeCustomersResult, "customer">>>(countRes)[0]!);
+  // `||`, not `??`: rows written before blanks were normalised can hold an encrypted "".
+  const customer: CustomerRecord = {
+    ...target,
+    company: target.company || source.company || null,
+    phone: target.phone || source.phone || null,
+    notes: [target.notes, source.notes].filter((notes) => notes?.trim()).join("\n\n") || null,
+    encKeyVersion: keyring.activeKeyId,
+    lastContactedAt: Math.max(target.lastContactedAt ?? 0, source.lastContactedAt ?? 0) || null,
+    updatedAt: nowMs,
+  };
 
   // Execute ONE atomic D1 batch in strict Spec 01 §3.2 order: re-parent ALL children BEFORE deleting source!
   await d1.batch([
-    activityStmt.statement,
+    buildActivityLogStatement(d1, {
+      organizationId,
+      actorUserId: principal.userId,
+      actorType: resolveActorType(principal),
+      actorLabel: resolveActorLabel(principal, options.session),
+      eventType: "customer.merged",
+      entityType: "customer",
+      entityId: targetCustomerId,
+      metadata: { sourceCustomerId, targetCustomerId, ...moved },
+      requestId: options.requestId,
+      createdAt: nowMs,
+    }).statement,
     // 1. Re-parent customer_identities (demoted to secondary with source='merge')
     d1
       .prepare(
@@ -1977,7 +1292,7 @@ export async function mergeCustomers(
          SET customer_id = ?, is_primary = 0, source = 'merge', updated_at = ?
          WHERE organization_id = ? AND customer_id = ?`,
       )
-      .bind(targetCustomerId, nowMs, principal.organizationId, sourceCustomerId),
+      .bind(targetCustomerId, nowMs, organizationId, sourceCustomerId),
     // 2. Re-parent tickets
     d1
       .prepare(
@@ -1985,15 +1300,12 @@ export async function mergeCustomers(
          SET customer_id = ?, version = version + 1, updated_at = ?
          WHERE organization_id = ? AND customer_id = ?`,
       )
-      .bind(targetCustomerId, nowMs, principal.organizationId, sourceCustomerId),
+      .bind(targetCustomerId, nowMs, organizationId, sourceCustomerId),
     // 3. Re-parent customer-authored messages
-    d1
-      .prepare(
-        `UPDATE messages
-         SET author_customer_id = ?
-         WHERE organization_id = ? AND author_customer_id = ?`,
-      )
-      .bind(targetCustomerId, principal.organizationId, sourceCustomerId),
+    forBoth(
+      `UPDATE messages SET author_customer_id = ?2
+       WHERE organization_id = ?1 AND author_customer_id = ?3`,
+    ),
     // 4. Re-parent csat_surveys (CRITICAL: preserves all ratings & encrypted comments; enforced by ON DELETE RESTRICT!)
     d1
       .prepare(
@@ -2001,88 +1313,37 @@ export async function mergeCustomers(
          SET customer_id = ?, updated_at = ?
          WHERE organization_id = ? AND customer_id = ?`,
       )
-      .bind(targetCustomerId, nowMs, principal.organizationId, sourceCustomerId),
-    // 5. Copy non-duplicate customer_tags to target & remove source customer_tags
-    d1
-      .prepare(
-        `INSERT INTO customer_tags (organization_id, customer_id, tag_id)
-         SELECT organization_id, ?, tag_id
-         FROM customer_tags
-         WHERE organization_id = ? AND customer_id = ?
-         ON CONFLICT(customer_id, tag_id) DO NOTHING`,
-      )
-      .bind(targetCustomerId, principal.organizationId, sourceCustomerId),
-    d1
-      .prepare(
-        `DELETE FROM customer_tags
-         WHERE organization_id = ? AND customer_id = ?`,
-      )
-      .bind(principal.organizationId, sourceCustomerId),
+      .bind(targetCustomerId, nowMs, organizationId, sourceCustomerId),
+    // 5. Copy non-duplicate customer_tags to target (the source's own rows go with it in step 7)
+    forBoth(
+      `INSERT INTO customer_tags (organization_id, customer_id, tag_id)
+       SELECT organization_id, ?2, tag_id
+       FROM customer_tags
+       WHERE +organization_id = ?1 AND customer_id = ?3
+       ON CONFLICT(customer_id, tag_id) DO NOTHING`,
+    ),
     // 6. Update target customer with freshly FLE-encrypted coalesced fields
-    d1
-      .prepare(
-        `UPDATE customers
-         SET name = ?,
-             email = ?,
-             primary_email_blind_idx = ?,
-             company = ?,
-             phone = ?,
-             notes = ?,
-             normalized_search = ?,
-             enc_key_version = ?,
-             last_contacted_at = ?,
-             updated_at = ?
-         WHERE organization_id = ? AND id = ?`,
-      )
-      .bind(
-        encName,
-        encEmail,
-        primaryEmailBlindIdx,
-        mergedCompany,
-        encPhone,
-        encNotes,
-        normalizedSearch,
-        keyring.activeKeyId,
-        mergedLastContactedAt,
-        nowMs,
-        principal.organizationId,
-        targetCustomerId,
-      ),
+    await updateCustomerStatement(d1, keyring, env, customer),
     // 7. Delete source customer ONLY after all children have been re-parented
     d1
-      .prepare(
-        `DELETE FROM customers
-         WHERE organization_id = ? AND id = ?`,
-      )
-      .bind(principal.organizationId, sourceCustomerId),
+      .prepare("DELETE FROM customers WHERE organization_id = ? AND id = ?")
+      .bind(organizationId, sourceCustomerId),
     // 8. Enqueue durable search refresh task for target customer
     d1
       .prepare(
         `INSERT INTO maintenance_tasks (
-           id, kind, organization_id, customer_id, cursor, generation,
-           status, attempts, lease_until, dispatch_until, next_attempt_at,
-           created_at, updated_at
-         ) VALUES (?, 'search', ?, ?, NULL, 1, 'pending', 0, 0, 0, ?, ?, ?)`,
+           id, kind, organization_id, customer_id, next_attempt_at, created_at, updated_at
+         ) VALUES (?, 'search', ?, ?, ?, ?, ?)`,
       )
-      .bind(maintTaskId, principal.organizationId, targetCustomerId, nowMs, nowMs, nowMs),
+      .bind(
+        generateId(ID_PREFIXES.maintenanceTask),
+        organizationId,
+        targetCustomerId,
+        nowMs,
+        nowMs,
+        nowMs,
+      ),
   ]);
 
-  return {
-    customer: {
-      id: targetCustomerId,
-      organizationId: principal.organizationId,
-      name: targetDecrypted.name,
-      email: targetDecrypted.email,
-      company: mergedCompany,
-      phone: mergedPhone,
-      notes: mergedNotes,
-      encKeyVersion: keyring.activeKeyId,
-      lastContactedAt: mergedLastContactedAt,
-      createdAt: targetDecrypted.createdAt,
-      updatedAt: nowMs,
-    },
-    movedTickets,
-    movedIdentities,
-    movedCsatSurveys,
-  };
+  return { customer, ...moved };
 }

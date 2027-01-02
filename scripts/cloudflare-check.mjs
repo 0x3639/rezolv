@@ -2,75 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 const rootDir = path.resolve(import.meta.dirname, "..");
 const wranglerPath = path.join(rootDir, "wrangler.jsonc");
 const deploymentDocPath = path.join(rootDir, "docs", "deployment.md");
 const devVarsExamplePath = path.join(rootDir, ".dev.vars.example");
 const devVarsLocalExamplePath = path.join(rootDir, ".dev.vars.local.example");
-
-function stripJsonComments(input) {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-    const next = input[i + 1];
-
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out += ch;
-      }
-      continue;
-    }
-
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      i++;
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-
-    out += ch;
-  }
-
-  return out;
-}
 
 const errors = [];
 function assert(condition, message) {
@@ -84,18 +22,46 @@ if (!fs.existsSync(wranglerPath)) {
   process.exit(1);
 }
 
-const config = JSON.parse(stripJsonComments(fs.readFileSync(wranglerPath, "utf8")));
+// TypeScript's tsconfig reader is a JSONC parser (comments and trailing commas).
+const { config, error: parseError } = ts.parseConfigFileTextToJson(
+  wranglerPath,
+  fs.readFileSync(wranglerPath, "utf8"),
+);
+if (parseError) {
+  console.error(
+    `[cloudflare:check] FAIL: wrangler.jsonc is not valid JSONC: ${ts.flattenDiagnosticMessageText(parseError.messageText, "\n")}`,
+  );
+  process.exit(1);
+}
 
-// Core metadata & runtime flags
-assert(config.name === "rezolv", `Expected name="rezolv", got ${JSON.stringify(config.name)}`);
-assert(
-  config.main === "worker.ts",
-  `Expected main="worker.ts", got ${JSON.stringify(config.main)}`,
-);
-assert(
-  config.compatibility_date === "2026-08-01",
-  `Expected compatibility_date="2026-08-01", got ${JSON.stringify(config.compatibility_date)}`,
-);
+/** Settings that must have exactly this value. */
+const expectedValues = [
+  ["name", "rezolv"],
+  ["main", "worker.ts"],
+  ["compatibility_date", "2026-08-01"],
+  // SPA static assets
+  ["assets.directory", "./dist/client"],
+  ["assets.binding", "ASSETS"],
+  ["assets.not_found_handling", "single-page-application"],
+  // Observability & deployment flags (invocation logs would leak PII)
+  ["observability.enabled", true],
+  ["observability.logs.invocation_logs", false],
+  ["upload_source_maps", true],
+  ["keep_vars", true],
+  ["vars.APP_URL", "https://rezolv.help"],
+  ["vars.DEPLOYMENT_MODE", "single_tenant"],
+  ["vars.SEARCH_ENCRYPTION_MODE", "blind_tokens"],
+  ["vars.EMAIL_EVENTS_QUEUE_NAME", "rezolv-email-events"],
+  ["vars.DEV_MAIL_MODE", "disabled"],
+];
+for (const [keyPath, expected] of expectedValues) {
+  const actual = keyPath.split(".").reduce((value, key) => value?.[key], config);
+  assert(
+    actual === expected,
+    `${keyPath} must be ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+  );
+}
+
 assert(
   Array.isArray(config.compatibility_flags) &&
     config.compatibility_flags.includes("nodejs_compat") &&
@@ -103,27 +69,11 @@ assert(
   "compatibility_flags must include both nodejs_compat and global_fetch_strictly_public",
 );
 
-// SPA Static Assets
-assert(config.assets?.directory === "./dist/client", 'assets.directory must be "./dist/client"');
-assert(config.assets?.binding === "ASSETS", 'assets.binding must be "ASSETS"');
-assert(
-  config.assets?.not_found_handling === "single-page-application",
-  'assets.not_found_handling must be "single-page-application"',
-);
 assert(
   Array.isArray(config.assets?.run_worker_first) &&
     config.assets.run_worker_first.includes("/api/*"),
   'assets.run_worker_first must include "/api/*"',
 );
-
-// Observability & deployment flags
-assert(config.observability?.enabled === true, "observability.enabled must be true");
-assert(
-  config.observability?.logs?.invocation_logs === false,
-  "observability.logs.invocation_logs must be false to avoid PII log leakage",
-);
-assert(config.upload_source_maps === true, "upload_source_maps must be true");
-assert(config.keep_vars === true, "keep_vars must be true");
 
 // D1, R2, Email Sending
 const d1 = config.d1_databases?.find((d) => d.binding === "DB");
@@ -165,21 +115,26 @@ for (const [binding, queue] of expectedProducers) {
 const expectedConsumers = [
   {
     queue: "rezolv-mail-inbound",
-    dlq: "rezolv-mail-inbound-dlq",
+    dead_letter_queue: "rezolv-mail-inbound-dlq",
     max_batch_size: 1,
     max_retries: 5,
   },
   {
     queue: "rezolv-mail-outbound",
-    dlq: "rezolv-mail-outbound-dlq",
+    dead_letter_queue: "rezolv-mail-outbound-dlq",
     max_batch_size: 1,
     max_retries: 5,
   },
-  { queue: "rezolv-maintenance", dlq: "rezolv-maintenance-dlq", max_batch_size: 1, max_retries: 5 },
+  {
+    queue: "rezolv-maintenance",
+    dead_letter_queue: "rezolv-maintenance-dlq",
+    max_batch_size: 1,
+    max_retries: 5,
+  },
   { queue: "rezolv-mail-inbound-dlq", max_retries: 0 },
   { queue: "rezolv-mail-outbound-dlq", max_retries: 0 },
   { queue: "rezolv-maintenance-dlq", max_retries: 0 },
-  { queue: "rezolv-email-events", dlq: "rezolv-email-events-dlq", max_retries: 3 },
+  { queue: "rezolv-email-events", dead_letter_queue: "rezolv-email-events-dlq", max_retries: 3 },
   { queue: "rezolv-email-events-dlq", max_retries: 0 },
 ];
 const consumers = config.queues?.consumers ?? [];
@@ -190,23 +145,13 @@ assert(
 for (const spec of expectedConsumers) {
   const found = consumers.find((c) => c.queue === spec.queue);
   assert(Boolean(found), `Missing queue consumer for ${spec.queue}`);
-  if (found && spec.dlq) {
-    assert(
-      found.dead_letter_queue === spec.dlq,
-      `Consumer ${spec.queue} must set dead_letter_queue="${spec.dlq}"`,
-    );
-  }
-  if (found && typeof spec.max_batch_size === "number") {
-    assert(
-      found.max_batch_size === spec.max_batch_size,
-      `Consumer ${spec.queue} must set max_batch_size=${spec.max_batch_size}`,
-    );
-  }
-  if (found && typeof spec.max_retries === "number") {
-    assert(
-      found.max_retries === spec.max_retries,
-      `Consumer ${spec.queue} must set max_retries=${spec.max_retries}, got ${found.max_retries}`,
-    );
+  for (const key of ["dead_letter_queue", "max_batch_size", "max_retries"]) {
+    if (found && key in spec) {
+      assert(
+        found[key] === spec[key],
+        `Consumer ${spec.queue} must set ${key}=${JSON.stringify(spec[key])}, got ${JSON.stringify(found[key])}`,
+      );
+    }
   }
 }
 
@@ -249,28 +194,10 @@ assert(
   'triggers.crons must include "*/5 * * * *"',
 );
 assert(
-  config.vars?.APP_URL === "https://rezolv.help",
-  'vars.APP_URL must be "https://rezolv.help"',
-);
-assert(
-  config.vars?.DEPLOYMENT_MODE === "single_tenant",
-  'vars.DEPLOYMENT_MODE must default to "single_tenant"',
-);
-assert(
   typeof config.vars?.ALLOWED_INBOX_DOMAINS === "string" &&
     config.vars.ALLOWED_INBOX_DOMAINS.length > 0,
   "vars.ALLOWED_INBOX_DOMAINS must be non-empty",
 );
-assert(
-  config.vars?.SEARCH_ENCRYPTION_MODE === "blind_tokens",
-  'vars.SEARCH_ENCRYPTION_MODE must default to "blind_tokens"',
-);
-assert(
-  config.vars?.EMAIL_EVENTS_QUEUE_NAME === "rezolv-email-events",
-  'vars.EMAIL_EVENTS_QUEUE_NAME must be "rezolv-email-events"',
-);
-assert(config.vars?.DEV_MAIL_MODE === "disabled", 'vars.DEV_MAIL_MODE must be "disabled"');
-
 const requiredSecrets = config.secrets?.required ?? [];
 assert(
   requiredSecrets.includes("AUTH_SECRET") && requiredSecrets.includes("ENCRYPTION_KEYS"),

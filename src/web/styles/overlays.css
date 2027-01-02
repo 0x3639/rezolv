@@ -42,10 +42,6 @@
     width: min(460px, calc(100vw - 32px));
   }
 
-  .dialog-content--lg {
-    width: min(640px, calc(100vw - 32px));
-  }
-
   .dialog-content--critical {
     z-index: var(--z-modal-critical);
   }
@@ -116,11 +112,6 @@
     border-left: 1px solid var(--border-subtle);
   }
 
-  .sheet-content--left {
-    left: 0;
-    border-right: 1px solid var(--border-subtle);
-  }
-
   .sheet-content--compact {
     width: min(390px, 100vw);
   }
@@ -185,6 +176,13 @@
   .menu-item[data-disabled] {
     opacity: 0.45;
     pointer-events: none;
+  }
+
+  .menu-item--button {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    text-align: left;
   }
 
   /* Command Palette (Cmd+K / Ctrl+K) */

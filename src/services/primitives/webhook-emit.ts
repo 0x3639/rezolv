@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import {
   CryptoIntegrityError,
-  decryptField,
-  decryptNullableField,
+  decryptRow,
   encryptField,
   isEncryptedEnvelope,
   signWebhookPayload,
@@ -20,12 +19,15 @@ import {
 } from "../../security";
 import { ValidationError } from "../../shared/errors";
 import { generateId, ID_PREFIXES } from "../../shared/ids";
-import type { WebhookDeliveryStatus, WebhookKind } from "../../shared/types";
+import type { TicketPriority, TicketStatus, WebhookDeliveryStatus } from "../../shared/types";
+import { insertRows, query, type Query } from "./batch";
 
 export const WEBHOOK_DELIVERY_LEASE_MS = 60_000;
 export const WEBHOOK_HTTP_TIMEOUT_MS = 10_000;
 export const WEBHOOK_MAX_ATTEMPTS = 5;
 export const WEBHOOK_FAILURE_DISABLE_THRESHOLD = 10;
+/** Deliveries one request sends itself; the cron sweeper takes the rest (Workers subrequest cap). */
+const MAX_IMMEDIATE_DELIVERIES = 20;
 
 const RETRY_BACKOFF_MS: readonly number[] = [
   60_000, // attempt 1 -> 1 min
@@ -38,6 +40,9 @@ export type WebhookEnv = Pick<
   Env,
   "APP_URL" | "APP_ENV" | "ADDITIONAL_SELF_HOSTS" | "ALLOW_LOCAL_WEBHOOKS"
 >;
+
+const ENDPOINT_COLUMNS = `id, organization_id, kind, url, secret, config, enc_key_version, events,
+  enabled, failure_count, disabled_at`;
 
 export interface WebhookEndpointRow {
   readonly id: string;
@@ -66,20 +71,24 @@ export interface WebhookDeliveryRow {
   readonly next_attempt_at: number;
 }
 
-export interface EmitWebhookEventInput {
-  readonly organizationId: string;
-  readonly event: string;
-  readonly payload: Record<string, unknown>;
+/** How deliveries leave the Worker. */
+export interface WebhookTransport {
   readonly selfHosts: ReadonlySet<string> | readonly string[];
-  /**
-   * Per Spec 01 §1.3:
-   * - When supplied, atomically leases the new delivery rows and schedules immediate delivery via `waitUntil`.
-   * - When omitted, leaves durable `pending` rows in D1 for the cron sweeper (zero fire-and-forget).
-   */
-  readonly waitUntil?: RequestWaitUntil;
   readonly fetchFn?: typeof fetch;
   readonly dohFetchFn?: typeof fetch;
   readonly allowTestDomains?: boolean;
+}
+
+export interface EmitWebhookEventInput extends WebhookTransport {
+  readonly organizationId: string;
+  readonly event: string;
+  readonly payload: Record<string, unknown>;
+  /**
+   * Per Spec 01 §1.3:
+   * - When supplied, leases the new delivery rows and schedules immediate delivery via `waitUntil`.
+   * - When omitted, leaves durable `pending` rows in D1 for the cron sweeper (zero fire-and-forget).
+   */
+  readonly waitUntil?: RequestWaitUntil;
   readonly nowMs?: number;
 }
 
@@ -88,13 +97,9 @@ export interface EmitWebhookEventResult {
   readonly scheduledImmediate: boolean;
 }
 
-export interface AttemptWebhookDeliveryInput {
+export interface AttemptWebhookDeliveryInput extends WebhookTransport {
   readonly deliveryId: string;
   readonly organizationId: string;
-  readonly selfHosts: ReadonlySet<string> | readonly string[];
-  readonly fetchFn?: typeof fetch;
-  readonly dohFetchFn?: typeof fetch;
-  readonly allowTestDomains?: boolean;
   readonly nowMs?: number;
   /** Optional pre-loaded rows for batched cron retry loops (avoids N+1 queries). */
   readonly preloadedDelivery?: WebhookDeliveryRow;
@@ -106,10 +111,6 @@ export interface AttemptWebhookDeliveryResult {
   readonly status: WebhookDeliveryStatus;
   readonly responseCode: number | null;
   readonly errorCode: string | null;
-}
-
-function normalizeSelfHostsArray(selfHosts: ReadonlySet<string> | readonly string[]): string[] {
-  return selfHosts instanceof Set ? Array.from(selfHosts) : [...selfHosts];
 }
 
 function parseEndpointEvents(raw: string): string[] {
@@ -155,10 +156,113 @@ function formatProviderSummaryText(event: string, payloadJson: string): string {
   }
 }
 
+/** Endpoints of an organization that currently accept events. */
+export function webhookEndpointsQuery(
+  d1: D1Database,
+  organizationId: string,
+): Query<WebhookEndpointRow> {
+  return query(
+    d1,
+    `SELECT ${ENDPOINT_COLUMNS}
+     FROM webhook_endpoints
+     WHERE organization_id = ? AND enabled = 1 AND disabled_at IS NULL
+     LIMIT 20`,
+    organizationId,
+  );
+}
+
+export interface WebhookEvent {
+  readonly event: string;
+  readonly payload: Record<string, unknown>;
+  /** Ticket whose committed change the event announces. */
+  readonly ticketId?: string;
+}
+
+export interface PreparedWebhookDelivery {
+  /** `webhook_deliveries` row for `insertRows`, already leased when this request will send it. */
+  readonly row: WebhookDeliveryRow & { readonly created_at: number; readonly updated_at: number };
+  readonly endpoint: WebhookEndpointRow;
+  readonly ticketId: string | undefined;
+}
+
 /**
- * Encrypts the event payload with FLE (`webhook_deliveries.payload`), inserts durable `pending`
- * rows for every matching enabled endpoint, and — ONLY when `waitUntil` is provided — atomically
- * leases those rows and schedules best-effort immediate delivery via `waitUntil(...)`.
+ * Builds the FLE-encrypted delivery rows of some events, one per subscribed endpoint. The caller
+ * writes them in the batch that commits the change they announce. If it sends them right after
+ * (`immediate`, see `sendWebhookDeliveries`) they are inserted leased, so cron leaves them alone.
+ */
+export async function prepareWebhookDeliveries(
+  keyring: Keyring,
+  endpoints: readonly WebhookEndpointRow[],
+  organizationId: string,
+  events: readonly WebhookEvent[],
+  nowMs: number,
+  immediate: boolean,
+): Promise<PreparedWebhookDelivery[]> {
+  const subscribers = endpoints.map((endpoint) => ({
+    endpoint,
+    subscribedTo: new Set(parseEndpointEvents(endpoint.events)),
+  }));
+  const wanted = events.flatMap((event) =>
+    subscribers
+      .filter(({ subscribedTo }) => subscribedTo.has(event.event))
+      .map(({ endpoint }) => ({ endpoint, event })),
+  );
+  return Promise.all(
+    wanted.map(async ({ endpoint, event: { event, payload, ticketId } }, i) => {
+      const id = generateId(ID_PREFIXES.webhookDelivery);
+      const leased = immediate && i < MAX_IMMEDIATE_DELIVERIES;
+      const encryptedPayload = await encryptField(
+        keyring,
+        { organizationId, tableName: "webhook_deliveries", rowId: id, columnName: "payload" },
+        JSON.stringify({ id, event, organizationId, createdAt: nowMs, data: payload }),
+      );
+      const row = {
+        id,
+        organization_id: organizationId,
+        endpoint_id: endpoint.id,
+        event,
+        payload: encryptedPayload,
+        enc_key_version: keyring.activeKeyId,
+        status: leased ? "processing" : "pending",
+        attempts: 0,
+        lease_until: leased ? nowMs + WEBHOOK_DELIVERY_LEASE_MS : 0,
+        next_attempt_at: nowMs,
+        created_at: nowMs,
+        updated_at: nowMs,
+      };
+      return { row, endpoint, ticketId };
+    }),
+  );
+}
+
+/** Attempts committed deliveries that were prepared as `immediate`. Never rejects. */
+export async function sendWebhookDeliveries(
+  d1: D1Database,
+  keyring: Keyring,
+  env: WebhookEnv,
+  transport: WebhookTransport,
+  deliveries: readonly PreparedWebhookDelivery[],
+  nowMs: number,
+): Promise<void> {
+  await Promise.allSettled(
+    deliveries
+      .filter(({ row }) => row.status === "processing")
+      .map(({ row, endpoint }) =>
+        attemptWebhookDelivery(d1, keyring, env, {
+          ...transport,
+          deliveryId: row.id,
+          organizationId: row.organization_id,
+          nowMs,
+          preloadedDelivery: row,
+          preloadedEndpoint: endpoint,
+        }),
+      ),
+  );
+}
+
+/**
+ * Inserts durable FLE-encrypted rows for every subscribed endpoint and, only when `waitUntil` is
+ * provided, schedules best-effort immediate delivery of them.
  */
 export async function emitWebhookEvent(
   d1: D1Database,
@@ -166,291 +270,266 @@ export async function emitWebhookEvent(
   env: WebhookEnv,
   input: EmitWebhookEventInput,
 ): Promise<EmitWebhookEventResult> {
-  const nowMs = input.nowMs ?? Date.now();
-  const endpointsRes = await d1
-    .prepare(
-      `SELECT id, organization_id, kind, url, secret, config, enc_key_version, events,
-              enabled, failure_count, disabled_at
-       FROM webhook_endpoints
-       WHERE organization_id = ?
-         AND enabled = 1
-         AND disabled_at IS NULL
-       LIMIT 20`,
-    )
-    .bind(input.organizationId)
-    .all<WebhookEndpointRow>();
-
-  const matchingEndpoints = endpointsRes.results.filter((ep) => {
-    const events = parseEndpointEvents(ep.events);
-    return events.includes(input.event);
-  });
-
-  if (matchingEndpoints.length === 0) {
+  const { organizationId, waitUntil, nowMs = Date.now() } = input;
+  const endpoints = await webhookEndpointsQuery(d1, organizationId).all<WebhookEndpointRow>();
+  const immediate = waitUntil !== undefined;
+  const deliveries = await prepareWebhookDeliveries(
+    keyring,
+    endpoints.results,
+    organizationId,
+    [input],
+    nowMs,
+    immediate,
+  );
+  if (deliveries.length === 0) {
     return { deliveryIds: [], scheduledImmediate: false };
   }
-
-  const insertStatements: D1PreparedStatement[] = [];
-  const createdDeliveries: Array<{
-    readonly delivery: WebhookDeliveryRow;
-    readonly endpoint: WebhookEndpointRow;
-  }> = [];
-
-  for (const endpoint of matchingEndpoints) {
-    const deliveryId = generateId(ID_PREFIXES.webhookDelivery);
-    const envelopeJson = JSON.stringify({
-      id: deliveryId,
-      event: input.event,
-      organizationId: input.organizationId,
-      createdAt: nowMs,
-      data: input.payload,
-    });
-    const encryptedPayload = await encryptField(
-      keyring,
-      {
-        organizationId: input.organizationId,
-        tableName: "webhook_deliveries",
-        rowId: deliveryId,
-        columnName: "payload",
-      },
-      envelopeJson,
-    );
-
-    insertStatements.push(
-      d1
-        .prepare(
-          `INSERT INTO webhook_deliveries (
-             id, organization_id, endpoint_id, event, payload, enc_key_version,
-             status, attempts, lease_until, next_attempt_at, response_code, last_error,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, NULL, NULL, ?, ?)`,
-        )
-        .bind(
-          deliveryId,
-          input.organizationId,
-          endpoint.id,
-          input.event,
-          encryptedPayload,
-          keyring.activeKeyId,
-          nowMs,
-          nowMs,
-          nowMs,
-        ),
-    );
-
-    createdDeliveries.push({
-      endpoint,
-      delivery: {
-        id: deliveryId,
-        organization_id: input.organizationId,
-        endpoint_id: endpoint.id,
-        event: input.event,
-        payload: encryptedPayload,
-        enc_key_version: keyring.activeKeyId,
-        status: "pending",
-        attempts: 0,
-        lease_until: 0,
-        next_attempt_at: nowMs,
-      },
-    });
-  }
-
-  await d1.batch(insertStatements);
-
-  const deliveryIds = createdDeliveries.map((item) => item.delivery.id);
-
-  // Spec 01 §1.3: If `waitUntil` is absent, NEVER schedule immediate delivery; leave `pending` for cron!
-  if (!input.waitUntil) {
-    return { deliveryIds, scheduledImmediate: false };
-  }
-
-  const leaseUntil = nowMs + WEBHOOK_DELIVERY_LEASE_MS;
-  const leaseStatements = createdDeliveries.map((item) =>
-    d1
-      .prepare(
-        `UPDATE webhook_deliveries
-         SET status = 'processing', lease_until = ?, updated_at = ?
-         WHERE id = ? AND organization_id = ? AND status = 'pending'`,
-      )
-      .bind(leaseUntil, nowMs, item.delivery.id, input.organizationId),
-  );
-  const leaseResults = await d1.batch(leaseStatements);
-
-  const leasedItems = createdDeliveries.filter((_, idx) => {
-    const res = leaseResults[idx];
-    return res !== undefined && (res.meta?.changes ?? 0) === 1;
-  });
-
-  if (leasedItems.length === 0) {
-    return { deliveryIds, scheduledImmediate: false };
-  }
-
-  input.waitUntil(
-    Promise.allSettled(
-      leasedItems.map((item) =>
-        attemptWebhookDelivery(d1, keyring, env, {
-          deliveryId: item.delivery.id,
-          organizationId: input.organizationId,
-          selfHosts: input.selfHosts,
-          fetchFn: input.fetchFn,
-          dohFetchFn: input.dohFetchFn,
-          allowTestDomains: input.allowTestDomains,
-          nowMs,
-          preloadedDelivery: {
-            ...item.delivery,
-            status: "processing",
-            lease_until: leaseUntil,
-          },
-          preloadedEndpoint: item.endpoint,
-        }),
-      ),
-    ),
-  );
-
-  return { deliveryIds, scheduledImmediate: true };
+  await insertRows(
+    d1,
+    "webhook_deliveries",
+    deliveries.map(({ row }) => row),
+  ).run();
+  waitUntil?.(sendWebhookDeliveries(d1, keyring, env, input, deliveries, nowMs));
+  return { deliveryIds: deliveries.map(({ row }) => row.id), scheduledImmediate: immediate };
 }
 
+/** The ticket fields webhook subscribers can see change. */
+export interface TicketEventView {
+  readonly id: string;
+  readonly number?: number;
+  readonly status: TicketStatus;
+  readonly priority: TicketPriority;
+  readonly inboxId: string | null;
+  readonly assignedUserId: string | null;
+  readonly assignedTeamId: string | null;
+  readonly snoozedUntil: number | null;
+}
+
+const OBSERVED_FIELDS = [
+  "status",
+  "priority",
+  "inboxId",
+  "assignedUserId",
+  "assignedTeamId",
+  "snoozedUntil",
+] as const;
+
+export function ticketEvent(
+  ticket: Pick<TicketEventView, "id" | "number">,
+  event: string,
+  data: Record<string, unknown> = {},
+): WebhookEvent {
+  const number = ticket.number !== undefined ? { ticketNumber: ticket.number } : {};
+  return { event, ticketId: ticket.id, payload: { ticketId: ticket.id, ...number, ...data } };
+}
+
+/**
+ * Webhook events announcing the difference between two states of a ticket: the specific ones first,
+ * then one `ticket.updated` naming every changed field. `otherChanges` names changed fields whose
+ * values stay private (subject, tags).
+ */
+export function deriveTicketEvents(
+  before: TicketEventView,
+  after: TicketEventView,
+  otherChanges: readonly string[] = [],
+): WebhookEvent[] {
+  const observed = OBSERVED_FIELDS.filter((field) => before[field] !== after[field]);
+  const changedFields = [...observed, ...otherChanges];
+  if (changedFields.length === 0) {
+    return [];
+  }
+  const { status, assignedUserId, snoozedUntil } = after;
+  const events: WebhookEvent[] = [];
+  if (observed.includes("status")) {
+    events.push(
+      ticketEvent(after, "ticket.status_changed", { previousStatus: before.status, status }),
+    );
+  }
+  if (observed.includes("assignedUserId")) {
+    events.push(ticketEvent(after, "ticket.assigned", { assignedUserId }));
+  }
+  if (observed.includes("snoozedUntil")) {
+    events.push(
+      snoozedUntil !== null
+        ? ticketEvent(after, "ticket.snoozed", { snoozedUntil })
+        : ticketEvent(after, "ticket.unsnoozed"),
+    );
+  }
+  const values = Object.fromEntries(OBSERVED_FIELDS.map((field) => [field, after[field]]));
+  events.push(ticketEvent(after, "ticket.updated", { changedFields, ...values }));
+  return events;
+}
+
+interface TargetRequest {
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
+function parseTelegramConfig(config: string | null) {
+  if (!config) {
+    throw new SsrfBlockedError("invalid_url", "Telegram webhook configuration is missing.");
+  }
+  let parsed: { botToken?: unknown; chatId?: unknown };
+  try {
+    parsed = JSON.parse(config) as { botToken?: unknown; chatId?: unknown };
+  } catch {
+    throw new SsrfBlockedError("invalid_url", "Telegram webhook configuration is malformed.");
+  }
+  const { botToken, chatId } = parsed;
+  return assertValidTelegramConfig({
+    botToken: typeof botToken === "string" ? botToken : "",
+    chatId: typeof chatId === "string" || typeof chatId === "number" ? chatId : "",
+  });
+}
+
+/** Builds the provider-specific request for a delivery after the full SSRF + DoH destination check. */
 async function resolveTargetRequest(
   keyring: Keyring,
   env: WebhookEnv,
-  endpoint: WebhookEndpointRow,
+  endpointRow: WebhookEndpointRow,
   delivery: WebhookDeliveryRow,
   payloadJson: string,
-  selfHostsList: readonly string[],
+  transport: WebhookTransport & { readonly dohFetchFn: typeof fetch },
   nowMs: number,
-  dohFetchFn: typeof fetch,
-  allowTestDomains: boolean,
-): Promise<{
-  readonly url: string;
-  readonly headers: Record<string, string>;
-  readonly body: string;
-}> {
-  const kind = endpoint.kind as WebhookKind;
-  const ssrfOptions = {
-    selfHosts: selfHostsList,
-    appUrl: env.APP_URL,
-    additionalSelfHosts: env.ADDITIONAL_SELF_HOSTS,
-    appEnv: env.APP_ENV,
-    allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === "true",
-    allowTestDomains,
-    fetchFn: dohFetchFn,
+): Promise<TargetRequest> {
+  const endpoint = await decryptRow(keyring, "webhook_endpoints", endpointRow, [
+    // Endpoints created before URLs were encrypted still hold them in plaintext.
+    ...(isEncryptedEnvelope(endpointRow.url) ? (["url"] as const) : []),
+    endpointRow.kind === "telegram" ? "config" : "secret",
+  ]);
+  const verify = async (url: string) => {
+    const verified = await assertSafeWebhookDestination(url, {
+      selfHosts: [...transport.selfHosts],
+      appUrl: env.APP_URL,
+      additionalSelfHosts: env.ADDITIONAL_SELF_HOSTS,
+      appEnv: env.APP_ENV,
+      allowLocalWebhooks: env.ALLOW_LOCAL_WEBHOOKS === "true",
+      allowTestDomains: transport.allowTestDomains === true,
+      fetchFn: transport.dohFetchFn,
+    });
+    return verified.normalizedUrl;
+  };
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Rezolv-Event": delivery.event,
+    "X-Rezolv-Delivery": delivery.id,
   };
 
-  if (kind === "slack") {
-    const rawUrl = isEncryptedEnvelope(endpoint.url)
-      ? await decryptField(
-          keyring,
-          {
-            organizationId: endpoint.organization_id,
-            tableName: "webhook_endpoints",
-            rowId: endpoint.id,
-            columnName: "url",
-          },
-          endpoint.url,
-        )
-      : endpoint.url;
-
-    const slackUrl = assertValidSlackWebhookUrl(rawUrl);
-    const verified = await assertSafeWebhookDestination(slackUrl, ssrfOptions);
+  if (endpoint.kind === "slack") {
     return {
-      url: verified.normalizedUrl,
-      headers: {
-        "Content-Type": "application/json",
-        "X-Rezolv-Event": delivery.event,
-        "X-Rezolv-Delivery": delivery.id,
-      },
-      body: JSON.stringify({
-        text: formatProviderSummaryText(delivery.event, payloadJson),
-      }),
+      url: await verify(assertValidSlackWebhookUrl(endpoint.url)),
+      headers,
+      body: JSON.stringify({ text: formatProviderSummaryText(delivery.event, payloadJson) }),
     };
   }
 
-  if (kind === "telegram") {
-    const configJson = await decryptNullableField(
-      keyring,
-      {
-        organizationId: endpoint.organization_id,
-        tableName: "webhook_endpoints",
-        rowId: endpoint.id,
-        columnName: "config",
-      },
-      endpoint.config,
-    );
-    if (!configJson) {
-      throw new SsrfBlockedError("invalid_url", "Telegram webhook configuration is missing.");
-    }
-    let parsedCfg: { botToken?: unknown; chatId?: unknown };
-    try {
-      parsedCfg = JSON.parse(configJson) as { botToken?: unknown; chatId?: unknown };
-    } catch {
-      throw new SsrfBlockedError("invalid_url", "Telegram webhook configuration is malformed.");
-    }
-    const validTg = assertValidTelegramConfig({
-      botToken: typeof parsedCfg.botToken === "string" ? parsedCfg.botToken : "",
-      chatId:
-        typeof parsedCfg.chatId === "string" || typeof parsedCfg.chatId === "number"
-          ? parsedCfg.chatId
-          : "",
-    });
-    const verified = await assertSafeWebhookDestination(validTg.apiUrl, ssrfOptions);
+  if (endpoint.kind === "telegram") {
+    const telegram = parseTelegramConfig(endpoint.config);
     return {
-      url: verified.normalizedUrl,
-      headers: {
-        "Content-Type": "application/json",
-      },
+      url: await verify(telegram.apiUrl),
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        chat_id: validTg.chatId,
+        chat_id: telegram.chatId,
         text: formatProviderSummaryText(delivery.event, payloadJson),
         disable_web_page_preview: true,
       }),
     };
   }
 
-  // Generic webhook endpoint
-  const rawUrl = isEncryptedEnvelope(endpoint.url)
-    ? await decryptField(
-        keyring,
-        {
-          organizationId: endpoint.organization_id,
-          tableName: "webhook_endpoints",
-          rowId: endpoint.id,
-          columnName: "url",
-        },
-        endpoint.url,
-      )
-    : endpoint.url;
-
-  const verified = await assertSafeWebhookDestination(rawUrl, ssrfOptions);
-  const decryptedSecret = await decryptNullableField(
-    keyring,
-    {
-      organizationId: endpoint.organization_id,
-      tableName: "webhook_endpoints",
-      rowId: endpoint.id,
-      columnName: "secret",
-    },
-    endpoint.secret,
-  );
-
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "X-Rezolv-Event": delivery.event,
-    "X-Rezolv-Delivery": delivery.id,
-  };
-
-  if (decryptedSecret !== null && decryptedSecret.length > 0) {
-    const timestampSec = Math.floor(nowMs / 1_000);
-    headers["X-Rezolv-Signature"] = await signWebhookPayload(
-      decryptedSecret,
-      timestampSec,
-      payloadJson,
-    );
-  }
-
+  const url = await verify(endpoint.url);
+  const signature = endpoint.secret
+    ? await signWebhookPayload(endpoint.secret, Math.floor(nowMs / 1_000), payloadJson)
+    : null;
   return {
-    url: verified.normalizedUrl,
-    headers,
+    url,
+    headers: { ...headers, ...(signature !== null ? { "X-Rezolv-Signature": signature } : {}) },
     body: payloadJson,
   };
+}
+
+interface DeliveryOutcome {
+  readonly responseCode: number | null;
+  /** `null` when the endpoint accepted the delivery. */
+  readonly errorCode: string | null;
+  readonly permanent?: boolean;
+}
+
+function classifyDeliveryError(err: unknown): { errorCode: string; permanent?: boolean } | null {
+  if (err instanceof SsrfBlockedError) {
+    // M11: Transient DoH resolution outages are pre-send retryable failures;
+    // permanent SSRF blocks (private/metadata/self hosts, blocked IPs/CNAMEs) abandon immediately.
+    return {
+      errorCode: `ssrf_blocked:${err.reason}`,
+      permanent: err.reason !== "dns_resolution_failed",
+    };
+  }
+  if (err instanceof ValidationError) {
+    return { errorCode: "invalid_endpoint_config", permanent: true };
+  }
+  if (err instanceof CryptoIntegrityError) {
+    return { errorCode: "crypto_integrity_error", permanent: true };
+  }
+  if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+    return { errorCode: "timeout" };
+  }
+  return null;
+}
+
+async function sendDelivery(
+  keyring: Keyring,
+  env: WebhookEnv,
+  endpoint: WebhookEndpointRow,
+  delivery: WebhookDeliveryRow,
+  transport: WebhookTransport,
+  nowMs: number,
+): Promise<DeliveryOutcome> {
+  const fetchFn: typeof fetch = transport.fetchFn ?? ((url, init) => fetch(url, init));
+  const dohFetchFn = transport.dohFetchFn ?? fetchFn;
+  let responseCode: number | null = null;
+  try {
+    const { payload } = await decryptRow(keyring, "webhook_deliveries", delivery, ["payload"]);
+    const target = await resolveTargetRequest(
+      keyring,
+      env,
+      endpoint,
+      delivery,
+      payload,
+      { ...transport, dohFetchFn },
+      nowMs,
+    );
+    const response = await fetchFn(target.url, {
+      method: "POST",
+      headers: target.headers,
+      body: target.body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
+    });
+    responseCode = response.status;
+    await response.body?.cancel().catch(() => undefined);
+    if (response.ok) {
+      return { responseCode, errorCode: null };
+    }
+    const isRedirect = responseCode >= 300 && responseCode < 400;
+    return {
+      responseCode,
+      errorCode: `${isRedirect ? "redirect_blocked" : "http"}_${responseCode}`,
+    };
+  } catch (err: unknown) {
+    const known = classifyDeliveryError(err);
+    if (!known) {
+      console.error(
+        sanitizeLogPayload({
+          event: "webhook_delivery_failed",
+          organizationId: delivery.organization_id,
+          deliveryId: delivery.id,
+          endpointId: endpoint.id,
+          error: err,
+        }),
+      );
+    }
+    return { responseCode, ...(known ?? { errorCode: "delivery_error" }) };
+  }
 }
 
 /**
@@ -467,25 +546,24 @@ export async function attemptWebhookDelivery(
   env: WebhookEnv,
   input: AttemptWebhookDeliveryInput,
 ): Promise<AttemptWebhookDeliveryResult> {
-  const nowMs = input.nowMs ?? Date.now();
-
+  const { organizationId, nowMs = Date.now() } = input;
   const delivery =
     input.preloadedDelivery ??
-    (await d1
-      .prepare(
-        `SELECT id, organization_id, endpoint_id, event, payload, enc_key_version,
-                status, attempts, lease_until, next_attempt_at
-         FROM webhook_deliveries
-         WHERE id = ? AND organization_id = ?
-         LIMIT 1`,
-      )
-      .bind(input.deliveryId, input.organizationId)
-      .first<WebhookDeliveryRow>());
+    (await query(
+      d1,
+      `SELECT id, organization_id, endpoint_id, event, payload, enc_key_version,
+              status, attempts, lease_until, next_attempt_at
+       FROM webhook_deliveries
+       WHERE id = ? AND organization_id = ?
+       LIMIT 1`,
+      input.deliveryId,
+      organizationId,
+    ).first<WebhookDeliveryRow>());
 
   if (!delivery || delivery.status === "delivered" || delivery.status === "abandoned") {
     return {
       deliveryId: input.deliveryId,
-      status: (delivery?.status as WebhookDeliveryStatus | undefined) ?? "abandoned",
+      status: delivery?.status === "delivered" ? "delivered" : "abandoned",
       responseCode: null,
       errorCode: null,
     };
@@ -494,206 +572,90 @@ export async function attemptWebhookDelivery(
   const endpoint =
     input.preloadedEndpoint !== undefined
       ? input.preloadedEndpoint
-      : await d1
-          .prepare(
-            `SELECT id, organization_id, kind, url, secret, config, enc_key_version, events,
-                    enabled, failure_count, disabled_at
-             FROM webhook_endpoints
-             WHERE id = ? AND organization_id = ?
-             LIMIT 1`,
-          )
-          .bind(delivery.endpoint_id, input.organizationId)
-          .first<WebhookEndpointRow>();
+      : await query(
+          d1,
+          `SELECT ${ENDPOINT_COLUMNS}
+           FROM webhook_endpoints
+           WHERE id = ? AND organization_id = ?
+           LIMIT 1`,
+          delivery.endpoint_id,
+          organizationId,
+        ).first<WebhookEndpointRow>();
+
+  const settleDelivery = (
+    status: WebhookDeliveryStatus,
+    attempts: number,
+    nextAttemptAt: number,
+    { responseCode, errorCode }: DeliveryOutcome,
+  ) =>
+    query(
+      d1,
+      `UPDATE webhook_deliveries
+       SET status = ?, attempts = ?, lease_until = 0, next_attempt_at = ?,
+           response_code = ?, last_error = ?, updated_at = ?
+       WHERE id = ? AND organization_id = ?`,
+      status,
+      attempts,
+      nextAttemptAt,
+      responseCode,
+      errorCode,
+      nowMs,
+      delivery.id,
+      organizationId,
+    );
 
   if (!endpoint || endpoint.enabled !== 1 || endpoint.disabled_at !== null) {
-    await d1
-      .prepare(
-        `UPDATE webhook_deliveries
-         SET status = 'abandoned', lease_until = 0, next_attempt_at = 0,
-             last_error = 'endpoint_disabled', updated_at = ?
-         WHERE id = ? AND organization_id = ?`,
-      )
-      .bind(nowMs, delivery.id, input.organizationId)
-      .run();
-    return {
-      deliveryId: delivery.id,
-      status: "abandoned",
-      responseCode: null,
-      errorCode: "endpoint_disabled",
-    };
+    const outcome = { responseCode: null, errorCode: "endpoint_disabled" };
+    await settleDelivery("abandoned", delivery.attempts, 0, outcome).run();
+    return { deliveryId: delivery.id, status: "abandoned", ...outcome };
   }
 
-  const fetchFn: typeof fetch = input.fetchFn ?? ((url, init) => fetch(url, init));
-  const dohFetchFn: typeof fetch = input.dohFetchFn ?? fetchFn;
-  const selfHostsList = normalizeSelfHostsArray(input.selfHosts);
-  const allowTestDomains = input.allowTestDomains === true;
+  const outcome = await sendDelivery(keyring, env, endpoint, delivery, input, nowMs);
+  const { responseCode, errorCode } = outcome;
+  const attempts = delivery.attempts + 1;
 
-  let responseCode: number | null = null;
-  let errorCode: string | null = null;
-  let isPermanentFailure = false;
-
-  try {
-    const payloadJson = await decryptField(
-      keyring,
-      {
-        organizationId: delivery.organization_id,
-        tableName: "webhook_deliveries",
-        rowId: delivery.id,
-        columnName: "payload",
-      },
-      delivery.payload,
-    );
-
-    const target = await resolveTargetRequest(
-      keyring,
-      env,
-      endpoint,
-      delivery,
-      payloadJson,
-      selfHostsList,
-      nowMs,
-      dohFetchFn,
-      allowTestDomains,
-    );
-
-    const response = await fetchFn(target.url, {
-      method: "POST",
-      headers: target.headers,
-      body: target.body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(WEBHOOK_HTTP_TIMEOUT_MS),
-    });
-
-    responseCode = response.status;
-    await response.body?.cancel().catch(() => undefined);
-
-    if (response.status >= 200 && response.status < 300) {
-      await d1.batch([
-        d1
-          .prepare(
-            `UPDATE webhook_deliveries
-             SET status = 'delivered',
-                 attempts = attempts + 1,
-                 lease_until = 0,
-                 next_attempt_at = 0,
-                 response_code = ?,
-                 last_error = NULL,
-                 updated_at = ?
-             WHERE id = ? AND organization_id = ?`,
-          )
-          .bind(response.status, nowMs, delivery.id, input.organizationId),
-        d1
-          .prepare(
-            `UPDATE webhook_endpoints
-             SET failure_count = 0,
-                 last_success_at = ?,
-                 last_error = NULL,
-                 updated_at = ?
-             WHERE id = ? AND organization_id = ?`,
-          )
-          .bind(nowMs, nowMs, endpoint.id, input.organizationId),
-      ]);
-
-      return {
-        deliveryId: delivery.id,
-        status: "delivered",
-        responseCode: response.status,
-        errorCode: null,
-      };
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      errorCode = `redirect_blocked_${response.status}`;
-    } else {
-      errorCode = `http_${response.status}`;
-    }
-  } catch (err: unknown) {
-    if (err instanceof SsrfBlockedError) {
-      errorCode = `ssrf_blocked:${err.reason}`;
-      // M11: Transient DoH resolution outages are pre-send retryable failures;
-      // permanent SSRF blocks (private/metadata/self hosts, blocked IPs/CNAMEs) abandon immediately.
-      isPermanentFailure = err.reason !== "dns_resolution_failed";
-    } else if (err instanceof ValidationError) {
-      errorCode = "invalid_endpoint_config";
-      isPermanentFailure = true;
-    } else if (err instanceof CryptoIntegrityError) {
-      errorCode = "crypto_integrity_error";
-      isPermanentFailure = true;
-    } else if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
-      errorCode = "timeout";
-    } else {
-      errorCode = "delivery_error";
-      console.error(
-        sanitizeLogPayload({
-          event: "webhook_delivery_failed",
-          organizationId: input.organizationId,
-          deliveryId: delivery.id,
-          endpointId: endpoint.id,
-          error: err,
-        }),
-      );
-    }
-  }
-
-  const nextAttempts = delivery.attempts + 1;
-  const abandon = isPermanentFailure || nextAttempts >= WEBHOOK_MAX_ATTEMPTS;
-  const nextStatus: WebhookDeliveryStatus = abandon ? "abandoned" : "pending";
-  const nextAttemptAt = abandon ? 0 : nowMs + computeWebhookBackoffMs(nextAttempts);
-
-  await d1.batch([
-    d1
-      .prepare(
-        `UPDATE webhook_deliveries
-         SET status = ?,
-             attempts = ?,
-             lease_until = 0,
-             next_attempt_at = ?,
-             response_code = ?,
-             last_error = ?,
-             updated_at = ?
-         WHERE id = ? AND organization_id = ?`,
-      )
-      .bind(
-        nextStatus,
-        nextAttempts,
-        nextAttemptAt,
-        responseCode,
-        errorCode,
-        nowMs,
-        delivery.id,
-        input.organizationId,
-      ),
-    d1
-      .prepare(
+  if (errorCode === null) {
+    await d1.batch([
+      settleDelivery("delivered", attempts, 0, outcome),
+      query(
+        d1,
         `UPDATE webhook_endpoints
-         SET failure_count = failure_count + 1,
-             enabled = CASE
-               WHEN failure_count + 1 >= ? THEN 0
-               ELSE enabled
-             END,
-             disabled_at = CASE
-               WHEN failure_count + 1 >= ? AND disabled_at IS NULL THEN ?
-               ELSE disabled_at
-             END,
-             last_error = ?,
-             updated_at = ?
+         SET failure_count = 0, last_success_at = ?, last_error = NULL, updated_at = ?
          WHERE id = ? AND organization_id = ?`,
-      )
-      .bind(
-        WEBHOOK_FAILURE_DISABLE_THRESHOLD,
-        WEBHOOK_FAILURE_DISABLE_THRESHOLD,
         nowMs,
-        errorCode,
         nowMs,
         endpoint.id,
-        input.organizationId,
+        organizationId,
       ),
-  ]);
+    ]);
+    return { deliveryId: delivery.id, status: "delivered", responseCode, errorCode };
+  }
 
-  return {
-    deliveryId: delivery.id,
-    status: nextStatus,
-    responseCode,
-    errorCode,
-  };
+  const abandon = outcome.permanent === true || attempts >= WEBHOOK_MAX_ATTEMPTS;
+  const status: WebhookDeliveryStatus = abandon ? "abandoned" : "pending";
+  const nextAttemptAt = abandon ? 0 : nowMs + computeWebhookBackoffMs(attempts);
+  await d1.batch([
+    settleDelivery(status, attempts, nextAttemptAt, outcome),
+    query(
+      d1,
+      `UPDATE webhook_endpoints
+       SET failure_count = failure_count + 1,
+           enabled = CASE WHEN failure_count + 1 >= ? THEN 0 ELSE enabled END,
+           disabled_at = CASE
+             WHEN failure_count + 1 >= ? AND disabled_at IS NULL THEN ?
+             ELSE disabled_at
+           END,
+           last_error = ?,
+           updated_at = ?
+       WHERE id = ? AND organization_id = ?`,
+      WEBHOOK_FAILURE_DISABLE_THRESHOLD,
+      WEBHOOK_FAILURE_DISABLE_THRESHOLD,
+      nowMs,
+      errorCode,
+      nowMs,
+      endpoint.id,
+      organizationId,
+    ),
+  ]);
+  return { deliveryId: delivery.id, status, responseCode, errorCode };
 }

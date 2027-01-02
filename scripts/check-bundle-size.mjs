@@ -1,60 +1,63 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseArgs, stripVTControlCharacters } from "node:util";
 import zlib from "node:zlib";
+import { ROOT_DIR, runWrangler } from "./wrangler-local.mjs";
 
-const ROOT_DIR = path.resolve(import.meta.dirname, "..");
 const DEFAULT_ASSETS_DIR = path.join(ROOT_DIR, "dist", "client", "assets");
-const LIGHT_ROUTE_MAX_BYTES = 20 * 1024; // 20 KiB raw
 const WORKER_MAX_RAW_KIB = 2048; // 2 MiB uncompressed
 const WORKER_MAX_GZIP_KIB = 500; // 500 KiB gzip
 
-const LIGHT_ROUTE_CHUNKS = ["LoginPage", "SignupPage", "HelpCenterPage", "RatePage"];
-const FORBIDDEN_STATIC_IMPORTS = ["RichComposer", "InboxPage"];
+/**
+ * JavaScript a first visit must load before the page appears: the entry, the named chunks, and
+ * everything those import statically. Chunks fetched later on demand do not count. The budgets
+ * sit about 3% above the sizes at the time of writing; raise one only for a deliberate addition.
+ */
+const ROUTES = [
+  { path: "/login", chunks: ["LoginPage"], light: true, maxRawKiB: 340, maxGzipKiB: 111 },
+  { path: "/signup", chunks: ["SignupPage"], light: true, maxRawKiB: 340, maxGzipKiB: 111 },
+  { path: "/help", chunks: ["HelpCenterPage"], light: true, maxRawKiB: 345, maxGzipKiB: 113 },
+  { path: "/rate", chunks: ["RatePage"], light: true, maxRawKiB: 336, maxGzipKiB: 109 },
+  { path: "/inbox", chunks: ["AppShell", "InboxPage"], maxRawKiB: 475, maxGzipKiB: 161 },
+  {
+    path: "/settings",
+    chunks: ["AppShell", "SettingsPage", "ReadinessSection"],
+    maxRawKiB: 472,
+    maxGzipKiB: 159,
+  },
+];
 
-function parseArgs(argv) {
-  let assetsDir = DEFAULT_ASSETS_DIR;
-  let outdir = null;
+/** Code that the public and sign-in pages must not load, by a string that survives minification. */
+const HEAVY_LIBRARIES = {
+  TipTap: "ProseMirror",
+  DOMPurify: "ALLOWED_URI_REGEXP",
+  "Radix overlays": "data-radix-focus-guard",
+};
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--outdir" && argv[i + 1]) {
-      outdir = path.resolve(argv[++i]);
-    } else if (arg.startsWith("--outdir=")) {
-      outdir = path.resolve(arg.slice("--outdir=".length));
-    } else if (arg === "--assets-dir" && argv[i + 1]) {
-      assetsDir = path.resolve(argv[++i]);
-    } else if (arg.startsWith("--assets-dir=")) {
-      assetsDir = path.resolve(arg.slice("--assets-dir=".length));
-    } else if (arg === "--help" || arg === "-h") {
-      console.log(
-        "Usage: node scripts/check-bundle-size.mjs [--assets-dir <dir>] [--outdir <dir>]",
-      );
-      process.exit(0);
-    } else {
-      console.error(`[bundle:check] Unknown argument: ${arg}`);
-      process.exit(1);
-    }
+function readOptions() {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      options: {
+        "assets-dir": { type: "string", default: DEFAULT_ASSETS_DIR },
+        outdir: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    }));
+  } catch (err) {
+    console.error(`[bundle:check] ${err.message}`);
+    process.exit(1);
   }
-
-  return { assetsDir, outdir };
-}
-
-function stripAnsi(text) {
-  let out = "";
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 27 && text[i + 1] === "[") {
-      i += 2;
-      while (i < text.length && text[i] !== "m") {
-        i++;
-      }
-      continue;
-    }
-    out += text[i];
+  if (values.help) {
+    console.log("Usage: node scripts/check-bundle-size.mjs [--assets-dir <dir>] [--outdir <dir>]");
+    process.exit(0);
   }
-  return out;
+  return {
+    assetsDir: path.resolve(values["assets-dir"]),
+    outdir: values.outdir ? path.resolve(values.outdir) : null,
+  };
 }
 
 function formatKiB(bytes) {
@@ -103,50 +106,24 @@ function extractStaticImports(code) {
 }
 
 function collectTransitiveStaticImports(startFile, staticGraph) {
-  const visited = new Set();
-  const stack = [...(staticGraph.get(startFile) ?? [])];
-
-  while (stack.length > 0) {
-    const next = stack.pop();
-    if (visited.has(next)) {
-      continue;
-    }
-    visited.add(next);
-    const deps = staticGraph.get(next);
-    if (deps) {
-      for (const dep of deps) {
-        if (!visited.has(dep)) {
-          stack.push(dep);
-        }
-      }
+  // A Set visits entries added during iteration, so this walks the whole import graph.
+  const reachable = new Set(staticGraph.get(startFile));
+  for (const file of reachable) {
+    for (const dep of staticGraph.get(file) ?? []) {
+      reachable.add(dep);
     }
   }
-
-  return visited;
+  return reachable;
 }
 
 function runWranglerDryRun(outdir) {
-  const localWranglerBin = path.join(ROOT_DIR, "node_modules", "wrangler", "bin", "wrangler.js");
-  const wranglerArgs = ["deploy", "--dry-run"];
-  if (outdir) {
-    wranglerArgs.push("--outdir", outdir);
-  }
-
-  const useLocalBin = fs.existsSync(localWranglerBin);
-  const cmd = useLocalBin ? process.execPath : process.platform === "win32" ? "npx.cmd" : "npx";
-  const args = useLocalBin ? [localWranglerBin, ...wranglerArgs] : ["wrangler", ...wranglerArgs];
-
-  const res = spawnSync(cmd, args, {
-    cwd: ROOT_DIR,
-    encoding: "utf8",
-    env: { ...process.env, CI: "true" },
-  });
+  const res = runWrangler(["deploy", "--dry-run", ...(outdir ? ["--outdir", outdir] : [])]);
 
   if (res.error) {
     throw new Error(`Failed to execute wrangler deploy --dry-run: ${res.error.message}`);
   }
 
-  const combined = stripAnsi(`${res.stdout ?? ""}\n${res.stderr ?? ""}`);
+  const combined = stripVTControlCharacters(`${res.stdout ?? ""}\n${res.stderr ?? ""}`);
   if (res.status !== 0) {
     throw new Error(`wrangler deploy --dry-run exited with status ${res.status}:\n${combined}`);
   }
@@ -186,9 +163,21 @@ function printSummaryTable(rows) {
 }
 
 function main() {
-  const { assetsDir, outdir } = parseArgs(process.argv.slice(2));
+  const { assetsDir, outdir } = readOptions();
   const failures = [];
   const summaryRows = [];
+
+  /** Adds one summary row and its problems; the row passes when there are none. */
+  function report(label, { rawBytes, gzipBytes }, budget, problems) {
+    failures.push(...problems.map((problem) => `${label}: ${problem}`));
+    summaryRows.push([
+      label,
+      rawBytes === undefined ? "-" : formatKiB(rawBytes),
+      gzipBytes === undefined ? "-" : formatKiB(gzipBytes),
+      budget,
+      problems.length === 0 ? "PASS" : "FAIL",
+    ]);
+  }
 
   if (!fs.existsSync(assetsDir) || !fs.statSync(assetsDir).isDirectory()) {
     console.error(
@@ -197,148 +186,110 @@ function main() {
     process.exit(1);
   }
 
-  const allEntries = fs.readdirSync(assetsDir);
-  const jsFiles = allEntries.filter((name) => name.endsWith(".js")).sort();
+  const jsFiles = fs
+    .readdirSync(assetsDir)
+    .filter((name) => name.endsWith(".js"))
+    .sort();
   if (jsFiles.length === 0) {
     console.error(`[bundle:check] FAIL: No JavaScript chunks found in ${assetsDir}.`);
     process.exit(1);
   }
 
   const chunkContents = new Map();
-  const chunkStats = new Map();
+  const chunkSizes = new Map();
   const staticGraph = new Map();
-
   for (const file of jsFiles) {
-    const fullPath = path.join(assetsDir, file);
-    const buffer = fs.readFileSync(fullPath);
+    const buffer = fs.readFileSync(path.join(assetsDir, file));
     const code = buffer.toString("utf8");
-    const gzipBytes = zlib.gzipSync(buffer).byteLength;
     chunkContents.set(file, code);
-    chunkStats.set(file, { rawBytes: buffer.byteLength, gzipBytes });
+    chunkSizes.set(file, {
+      rawBytes: buffer.byteLength,
+      gzipBytes: zlib.gzipSync(buffer).byteLength,
+    });
     staticGraph.set(file, extractStaticImports(code));
   }
 
   // 1. Verify isolated RichComposer async chunk
   const richComposerMatches = findChunkByPrefix(jsFiles, "RichComposer");
   if (richComposerMatches.length !== 1) {
-    const msg = `Expected exactly 1 isolated RichComposer chunk, found ${richComposerMatches.length} (${richComposerMatches.join(", ") || "none"}).`;
-    failures.push(msg);
-    summaryRows.push(["RichComposer (async chunk)", "-", "-", "isolated async", "FAIL"]);
+    report("RichComposer (async chunk)", {}, "isolated async", [
+      `Expected exactly 1 isolated RichComposer chunk, found ${richComposerMatches.length} (${richComposerMatches.join(", ") || "none"}).`,
+    ]);
   } else {
     const richChunk = richComposerMatches[0];
-    const stats = chunkStats.get(richChunk);
+    const problems = [];
     const staticImporters = jsFiles.filter((file) => staticGraph.get(file).has(richChunk));
-    const dynamicReferencers = jsFiles.filter(
-      (file) => file !== richChunk && chunkContents.get(file).includes(richChunk),
-    );
-
-    const isolatedOk = staticImporters.length === 0 && dynamicReferencers.length > 0;
     if (staticImporters.length > 0) {
-      failures.push(
+      problems.push(
         `RichComposer chunk (${richChunk}) is statically imported by: ${staticImporters.join(", ")}`,
       );
     }
-    if (dynamicReferencers.length === 0) {
-      failures.push(
+    if (!jsFiles.some((f) => f !== richChunk && chunkContents.get(f).includes(richChunk))) {
+      problems.push(
         `RichComposer chunk (${richChunk}) is not dynamically referenced by any chunk.`,
       );
     }
-
-    summaryRows.push([
-      `RichComposer (${richChunk})`,
-      formatKiB(stats.rawBytes),
-      formatKiB(stats.gzipBytes),
-      "isolated async",
-      isolatedOk ? "PASS" : "FAIL",
-    ]);
+    report(`RichComposer (${richChunk})`, chunkSizes.get(richChunk), "isolated async", problems);
   }
 
-  // 2. Verify light route chunks (< 20 KiB raw, zero static imports of RichComposer or InboxPage)
-  const forbiddenChunkSets = new Map(
-    FORBIDDEN_STATIC_IMPORTS.map((prefix) => [prefix, new Set(findChunkByPrefix(jsFiles, prefix))]),
-  );
+  // 2. Verify what each route loads on a first visit
+  const entry = /src="\/assets\/([^"]+\.js)"/.exec(
+    fs.readFileSync(path.join(assetsDir, "..", "index.html"), "utf8"),
+  )?.[1];
+  if (!entry || !staticGraph.has(entry)) {
+    failures.push("Could not find the entry chunk in index.html.");
+  }
 
-  for (const routeName of LIGHT_ROUTE_CHUNKS) {
-    const matches = findChunkByPrefix(jsFiles, routeName);
-    if (matches.length !== 1) {
-      failures.push(
-        `Expected exactly 1 chunk for ${routeName}, found ${matches.length} (${matches.join(", ") || "none"}).`,
-      );
-      summaryRows.push([routeName, "-", "-", "< 20.00 KiB raw", "FAIL"]);
+  for (const route of ROUTES) {
+    const label = `${route.path} first load`;
+    const budget = `< ${route.maxRawKiB} KiB raw / < ${route.maxGzipKiB} KiB gzip`;
+    const roots = route.chunks.flatMap((prefix) => findChunkByPrefix(jsFiles, prefix));
+    if (!entry || roots.length !== route.chunks.length) {
+      report(label, {}, budget, [
+        `expected one chunk each for ${route.chunks.join(", ")}, found ${roots.join(", ") || "none"}.`,
+      ]);
       continue;
     }
 
-    const chunkFile = matches[0];
-    const stats = chunkStats.get(chunkFile);
-    const underBudget = stats.rawBytes < LIGHT_ROUTE_MAX_BYTES;
-    if (!underBudget) {
-      failures.push(
-        `${routeName} (${chunkFile}) exceeds 20 KiB raw budget: ${formatKiB(stats.rawBytes)} (${stats.rawBytes} B).`,
-      );
+    const files = new Set([entry, ...roots]);
+    for (const root of [...files]) {
+      for (const file of collectTransitiveStaticImports(root, staticGraph)) {
+        files.add(file);
+      }
     }
+    const sum = (key) => [...files].reduce((total, file) => total + chunkSizes.get(file)[key], 0);
+    const rawBytes = sum("rawBytes");
+    const gzipBytes = sum("gzipBytes");
 
-    const transitiveDeps = collectTransitiveStaticImports(chunkFile, staticGraph);
-    const forbiddenHits = [];
-    for (const [forbiddenName, forbiddenFiles] of forbiddenChunkSets) {
-      for (const dep of transitiveDeps) {
-        if (
-          forbiddenFiles.has(dep) ||
-          dep.startsWith(`${forbiddenName}-`) ||
-          dep === `${forbiddenName}.js`
-        ) {
-          forbiddenHits.push(`${forbiddenName} (${dep})`);
+    const problems = [];
+    if (rawBytes >= route.maxRawKiB * 1024 || gzipBytes >= route.maxGzipKiB * 1024) {
+      problems.push(`${formatKiB(rawBytes)} raw / ${formatKiB(gzipBytes)} gzip exceeds ${budget}`);
+    }
+    if (route.light) {
+      for (const [library, marker] of Object.entries(HEAVY_LIBRARIES)) {
+        const hits = [...files].filter((file) => chunkContents.get(file).includes(marker));
+        if (hits.length > 0) {
+          problems.push(`loads ${library} (${hits.join(", ")})`);
         }
       }
     }
-
-    if (forbiddenHits.length > 0) {
-      failures.push(
-        `${routeName} (${chunkFile}) statically imports forbidden chunk(s): ${forbiddenHits.join(", ")}`,
-      );
-    }
-
-    const passed = underBudget && forbiddenHits.length === 0;
-    summaryRows.push([
-      `${routeName} (${chunkFile})`,
-      formatKiB(stats.rawBytes),
-      formatKiB(stats.gzipBytes),
-      "< 20.00 KiB raw, no RichComposer/InboxPage",
-      passed ? "PASS" : "FAIL",
-    ]);
+    report(label, { rawBytes, gzipBytes }, budget, problems);
   }
 
   // 3. Verify Worker upload bundle via wrangler deploy --dry-run
+  const workerBudget = `< ${WORKER_MAX_RAW_KIB} KiB raw / < ${WORKER_MAX_GZIP_KIB} KiB gzip`;
   try {
-    const worker = runWranglerDryRun(outdir);
-    const rawOk = worker.rawKiB < WORKER_MAX_RAW_KIB;
-    const gzipOk = worker.gzipKiB < WORKER_MAX_GZIP_KIB;
-
-    if (!rawOk) {
-      failures.push(
-        `Worker Total Upload exceeds ${WORKER_MAX_RAW_KIB} KiB uncompressed budget: ${worker.rawKiB.toFixed(2)} KiB.`,
-      );
-    }
-    if (!gzipOk) {
-      failures.push(
-        `Worker Total Upload exceeds ${WORKER_MAX_GZIP_KIB} KiB gzip budget: ${worker.gzipKiB.toFixed(2)} KiB.`,
-      );
-    }
-
-    summaryRows.push([
+    const { rawKiB, gzipKiB } = runWranglerDryRun(outdir);
+    const overBudget = rawKiB >= WORKER_MAX_RAW_KIB || gzipKiB >= WORKER_MAX_GZIP_KIB;
+    report(
       "Worker Total Upload",
-      `${worker.rawKiB.toFixed(2)} KiB`,
-      `${worker.gzipKiB.toFixed(2)} KiB`,
-      `< ${WORKER_MAX_RAW_KIB} KiB raw / < ${WORKER_MAX_GZIP_KIB} KiB gzip`,
-      rawOk && gzipOk ? "PASS" : "FAIL",
-    ]);
+      { rawBytes: rawKiB * 1024, gzipBytes: gzipKiB * 1024 },
+      workerBudget,
+      overBudget ? [`exceeds ${workerBudget}`] : [],
+    );
   } catch (err) {
-    failures.push(err instanceof Error ? err.message : String(err));
-    summaryRows.push([
-      "Worker Total Upload",
-      "-",
-      "-",
-      `< ${WORKER_MAX_RAW_KIB} KiB raw / < ${WORKER_MAX_GZIP_KIB} KiB gzip`,
-      "FAIL",
+    report("Worker Total Upload", {}, workerBudget, [
+      err instanceof Error ? err.message : String(err),
     ]);
   }
 

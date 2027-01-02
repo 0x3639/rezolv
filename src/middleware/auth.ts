@@ -3,16 +3,11 @@
 import type { Context, MiddlewareHandler } from "hono";
 import {
   apiScopesToAuthzScopes,
-  authorize,
   checkDualAuth,
   getRoleRank,
   intersectRoles,
-  isInboxAllowed,
   isSessionValid,
-  principalToAuthzPrincipal,
   scopePermitsOp,
-  type AuthzOp,
-  type AuthzResource,
   type LiveMembershipState,
 } from "../core";
 import {
@@ -22,18 +17,17 @@ import {
   isApiKeyFormat,
   timingSafeEqualStrings,
 } from "../crypto";
-import { sanitizeLogPayload } from "../security";
 import {
   AppError,
   ERROR_CODES,
   ForbiddenError,
-  NotFoundError,
   RateLimitedError,
   UnauthorizedError,
 } from "../shared/errors";
+import { parseJsonStrings } from "../shared/json";
 import {
   API_SCOPES,
-  ROLES,
+  isRole,
   type ApiScope,
   type InboxLattice,
   type Principal,
@@ -46,6 +40,7 @@ import {
   negativeApiKeyCache,
   throttledApiFailIpCache,
 } from "./rate-limit";
+import { DEPLOYMENT_HOSTS_COLUMN, selfHostsFrom } from "./secrets";
 import { assertSameOrigin, isLoopbackHostname } from "./security-headers";
 import type { AppEnv, SessionRecord } from "./types";
 
@@ -59,8 +54,6 @@ export const API_KEY_LAST_USED_THROTTLE_MS = 5 * 60_000; // 5 minutes
 export const UNASSIGNED_INBOX_SENTINEL = "__unassigned_inbox__";
 
 const SAFE_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
-const VALID_ROLE_SET = new Set<string>(ROLES);
-const VALID_SCOPE_SET = new Set<string>(API_SCOPES);
 const BEARER_PREFIX_RE = /^bearer(?:\s|$)/i;
 const BEARER_TOKEN_RE = /^bearer\s+(\S+)$/i;
 
@@ -94,33 +87,13 @@ export interface CookieConfig {
  * - Falls back to `rezolv_session` & `rezolv_csrf` ONLY on localhost HTTP in `development`.
  */
 export function resolveCookieConfig(requestUrl: string | URL, appEnv?: string): CookieConfig {
-  let parsed: URL;
-  try {
-    parsed = requestUrl instanceof URL ? requestUrl : new URL(requestUrl);
-  } catch {
-    return {
-      secure: true,
-      sessionCookieName: SESSION_COOKIE_HOST,
-      csrfCookieName: CSRF_COOKIE_HOST,
-    };
-  }
-
+  const parsed = URL.parse(String(requestUrl));
   const isDevLoopbackHttp =
-    appEnv === "development" && parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
+    appEnv === "development" && parsed?.protocol === "http:" && isLoopbackHostname(parsed.hostname);
 
-  if (isDevLoopbackHttp) {
-    return {
-      secure: false,
-      sessionCookieName: SESSION_COOKIE_DEV,
-      csrfCookieName: CSRF_COOKIE_DEV,
-    };
-  }
-
-  return {
-    secure: true,
-    sessionCookieName: SESSION_COOKIE_HOST,
-    csrfCookieName: CSRF_COOKIE_HOST,
-  };
+  return isDevLoopbackHttp
+    ? { secure: false, sessionCookieName: SESSION_COOKIE_DEV, csrfCookieName: CSRF_COOKIE_DEV }
+    : { secure: true, sessionCookieName: SESSION_COOKIE_HOST, csrfCookieName: CSRF_COOKIE_HOST };
 }
 
 /**
@@ -128,17 +101,13 @@ export function resolveCookieConfig(requestUrl: string | URL, appEnv?: string): 
  */
 export function parseCookies(cookieHeader: string | null | undefined): Record<string, string> {
   const result: Record<string, string> = Object.create(null) as Record<string, string>;
-  if (!cookieHeader || cookieHeader.length === 0) {
-    return result;
-  }
-
-  for (const part of cookieHeader.split(";")) {
+  for (const part of (cookieHeader ?? "").split(";")) {
     const eqIdx = part.indexOf("=");
     if (eqIdx <= 0) {
       continue;
     }
     const name = part.slice(0, eqIdx).trim();
-    if (name.length === 0 || Object.prototype.hasOwnProperty.call(result, name)) {
+    if (name.length === 0 || name in result) {
       continue;
     }
     const rawVal = part.slice(eqIdx + 1).trim();
@@ -152,53 +121,52 @@ export function parseCookies(cookieHeader: string | null | undefined): Record<st
   return result;
 }
 
-export interface SetSessionCookiesOptions {
+export interface ClearSessionCookiesOptions {
+  readonly requestUrl: string | URL;
+  readonly appEnv?: string;
+}
+
+export interface SetSessionCookiesOptions extends ClearSessionCookiesOptions {
   readonly sessionToken: string;
   readonly csrfToken: string;
   readonly maxAgeSeconds: number;
-  readonly requestUrl: string | URL;
-  readonly appEnv?: string;
+}
+
+/** Never sets `Domain` (required for `__Host-` prefix enforcement). */
+function appendSessionCookies(
+  headers: Headers,
+  options: ClearSessionCookiesOptions,
+  values: { readonly session: string; readonly csrf: string; readonly lifetime: string },
+): void {
+  const cfg = resolveCookieConfig(options.requestUrl, options.appEnv);
+  const attributes = `SameSite=Lax; ${values.lifetime}${cfg.secure ? "; Secure" : ""}`;
+  headers.append(
+    "Set-Cookie",
+    `${cfg.sessionCookieName}=${values.session}; Path=/; HttpOnly; ${attributes}`,
+  );
+  headers.append("Set-Cookie", `${cfg.csrfCookieName}=${values.csrf}; Path=/; ${attributes}`);
 }
 
 /**
  * Appends hardened `Set-Cookie` headers for both session (`HttpOnly`) and CSRF (SPA-readable) cookies.
- * Never sets `Domain` (required for `__Host-` prefix enforcement).
  */
 export function setSessionCookies(headers: Headers, options: SetSessionCookiesOptions): void {
-  const cfg = resolveCookieConfig(options.requestUrl, options.appEnv);
-  const maxAge = Math.max(0, Math.floor(options.maxAgeSeconds));
-  const secureAttr = cfg.secure ? "; Secure" : "";
-
-  headers.append(
-    "Set-Cookie",
-    `${cfg.sessionCookieName}=${options.sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureAttr}`,
-  );
-  headers.append(
-    "Set-Cookie",
-    `${cfg.csrfCookieName}=${options.csrfToken}; Path=/; SameSite=Lax; Max-Age=${maxAge}${secureAttr}`,
-  );
-}
-
-export interface ClearSessionCookiesOptions {
-  readonly requestUrl: string | URL;
-  readonly appEnv?: string;
+  appendSessionCookies(headers, options, {
+    session: options.sessionToken,
+    csrf: options.csrfToken,
+    lifetime: `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`,
+  });
 }
 
 /**
  * Appends `Set-Cookie` expiration headers clearing both session and CSRF cookies.
  */
 export function clearSessionCookies(headers: Headers, options: ClearSessionCookiesOptions): void {
-  const cfg = resolveCookieConfig(options.requestUrl, options.appEnv);
-  const secureAttr = cfg.secure ? "; Secure" : "";
-
-  headers.append(
-    "Set-Cookie",
-    `${cfg.sessionCookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secureAttr}`,
-  );
-  headers.append(
-    "Set-Cookie",
-    `${cfg.csrfCookieName}=; Path=/; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secureAttr}`,
-  );
+  appendSessionCookies(headers, options, {
+    session: "",
+    csrf: "",
+    lifetime: "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+  });
 }
 
 export interface ExtractedBearer {
@@ -210,66 +178,28 @@ export interface ExtractedBearer {
  * Parses `Authorization: Bearer <token>` case-insensitively per RFC 9110.
  */
 export function extractBearerToken(authHeader: string | null | undefined): ExtractedBearer {
-  if (!authHeader) {
-    return { present: false, token: null };
-  }
-  const trimmed = authHeader.trim();
-  if (!BEARER_PREFIX_RE.test(trimmed)) {
-    return { present: false, token: null };
-  }
-  const match = BEARER_TOKEN_RE.exec(trimmed);
+  const trimmed = authHeader?.trim() ?? "";
   return {
-    present: true,
-    token: match?.[1] ?? null,
+    present: BEARER_PREFIX_RE.test(trimmed),
+    token: BEARER_TOKEN_RE.exec(trimmed)?.[1] ?? null,
   };
-}
-
-function isValidRole(value: unknown): value is Role {
-  return typeof value === "string" && VALID_ROLE_SET.has(value);
 }
 
 function isMutatingMethod(method: string): boolean {
   return !SAFE_HTTP_METHODS.has(method.toUpperCase());
 }
 
-function parseScopedApiKeyScopes(rawJson: string, liveRole: Role): ReadonlySet<ApiScope> {
-  const allowedByRole = ROLE_SCOPES[liveRole];
-  const result = new Set<ApiScope>();
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (!Array.isArray(parsed)) {
-      return result;
-    }
-    for (const item of parsed) {
-      if (typeof item === "string" && VALID_SCOPE_SET.has(item)) {
-        const scope = item as ApiScope;
-        if (allowedByRole.has(scope)) {
-          result.add(scope);
-        }
-      }
-    }
-  } catch {
-    return result;
-  }
-  return result;
+/** Scopes stored on the key, narrowed to what the creator's live role still permits. */
+function parseApiKeyScopes(rawJson: string, liveRole: Role): ReadonlySet<ApiScope> {
+  const stored = new Set(parseJsonStrings(rawJson));
+  return new Set([...ROLE_SCOPES[liveRole]].filter((scope) => stored.has(scope)));
 }
 
+/** `NULL` means all inboxes; a malformed list fails closed to no inbox at all. */
 function parseInboxLattice(rawJson: string | null): InboxLattice {
-  if (rawJson === null) {
-    return { kind: "all" };
-  }
-  try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (!Array.isArray(parsed)) {
-      return { kind: "restricted", inboxIds: [] };
-    }
-    const ids = parsed.filter(
-      (item): item is string => typeof item === "string" && item.length > 0,
-    );
-    return { kind: "restricted", inboxIds: ids };
-  } catch {
-    return { kind: "restricted", inboxIds: [] };
-  }
+  return rawJson === null
+    ? { kind: "all" }
+    : { kind: "restricted", inboxIds: parseJsonStrings(rawJson) };
 }
 
 interface SessionJoinRow {
@@ -279,13 +209,13 @@ interface SessionJoinRow {
   readonly csrf_token_hash: string;
   readonly expires_at: number;
   readonly last_seen_at: number;
-  readonly created_at: number;
   readonly user_email: string;
   readonly user_name: string;
   readonly user_avatar_url: string | null;
   readonly user_disabled_at: number | null;
   readonly member_role: string;
   readonly member_disabled_at: number | null;
+  readonly deployment_hosts: string | null;
 }
 
 interface ApiKeyJoinRow {
@@ -300,17 +230,28 @@ interface ApiKeyJoinRow {
   readonly user_disabled_at: number | null;
   readonly member_role: string | null;
   readonly member_disabled_at: number | null;
+  readonly deployment_hosts: string | null;
 }
 
-async function authenticateSession(
+interface RequestSessionCookies {
+  readonly sessionToken: string | undefined;
+  readonly csrfCookie: string | undefined;
+}
+
+function readRequestSessionCookies(c: Context<AppEnv>): RequestSessionCookies {
+  const cfg = resolveCookieConfig(c.req.url, c.env.APP_ENV);
+  const cookies = parseCookies(c.req.header("cookie"));
+  return {
+    sessionToken: cookies[cfg.sessionCookieName] || undefined,
+    csrfCookie: cookies[cfg.csrfCookieName] || undefined,
+  };
+}
+
+/** Loads the unexpired session behind a cookie token together with live user & membership state. */
+async function findSession(
   c: Context<AppEnv>,
   sessionToken: string,
-  csrfCookie: string | undefined,
-): Promise<void> {
-  const nowMs = Date.now();
-  const keyring = c.get("keyring");
-  const tokenHash = await hashSessionToken(keyring, sessionToken);
-
+): Promise<(SessionJoinRow & { readonly member_role: Role }) | null> {
   const row = await c.env.DB.prepare(
     `SELECT
        s.id,
@@ -319,13 +260,13 @@ async function authenticateSession(
        s.csrf_token_hash,
        s.expires_at,
        s.last_seen_at,
-       s.created_at,
        u.email AS user_email,
        u.name AS user_name,
        u.avatar_url AS user_avatar_url,
        u.disabled_at AS user_disabled_at,
        m.role AS member_role,
-       m.disabled_at AS member_disabled_at
+       m.disabled_at AS member_disabled_at,
+       ${DEPLOYMENT_HOSTS_COLUMN}
      FROM sessions s
      INNER JOIN users u ON u.id = s.user_id
      INNER JOIN organization_memberships m
@@ -333,36 +274,43 @@ async function authenticateSession(
      WHERE s.token_hash = ?
      LIMIT 1`,
   )
-    .bind(tokenHash)
+    .bind(await hashSessionToken(c.get("keyring"), sessionToken))
     .first<SessionJoinRow>();
 
-  if (!row || row.expires_at <= nowMs || !isValidRole(row.member_role)) {
-    throw new UnauthorizedError("Invalid or expired session.");
-  }
+  return row && row.expires_at > Date.now() && isRole(row.member_role)
+    ? { ...row, member_role: row.member_role }
+    : null;
+}
 
-  const valid = isSessionValid({
+function isLiveSession(row: SessionJoinRow): boolean {
+  return isSessionValid({
     state: "active",
     gen: 1,
     userDisabled: row.user_disabled_at !== null,
     memberDisabled: row.member_disabled_at !== null,
   });
-  if (!valid) {
-    throw new UnauthorizedError("Account or workspace membership is disabled.");
-  }
+}
 
-  // Server-bound CSRF verification on EVERY session-authenticated request (Spec 02 §2.4.2).
-  if (!csrfCookie || csrfCookie.length === 0) {
+/**
+ * Server-bound CSRF verification on EVERY session-authenticated request (Spec 02 §2.4.2).
+ * State-changing mutations additionally require strict Origin AND a matching X-CSRF-Token header.
+ */
+async function assertCsrf(
+  c: Context<AppEnv>,
+  session: SessionJoinRow,
+  csrfCookie: string | undefined,
+): Promise<void> {
+  if (!csrfCookie) {
     throw new ForbiddenError("Missing CSRF token cookie.", ERROR_CODES.INVALID_CSRF);
   }
-  const computedCsrfHash = await hashCsrfToken(keyring, csrfCookie);
-  if (!timingSafeEqualStrings(computedCsrfHash, row.csrf_token_hash)) {
+  const computedCsrfHash = await hashCsrfToken(c.get("keyring"), csrfCookie);
+  if (!timingSafeEqualStrings(computedCsrfHash, session.csrf_token_hash)) {
     throw new ForbiddenError(
       "CSRF cookie does not match active session.",
       ERROR_CODES.INVALID_CSRF,
     );
   }
 
-  // State-changing mutations additionally require strict Origin AND matching X-CSRF-Token header.
   if (isMutatingMethod(c.req.method)) {
     assertSameOrigin(c.req.raw, c.env);
 
@@ -371,24 +319,48 @@ async function authenticateSession(
       throw new ForbiddenError("Missing or invalid X-CSRF-Token header.", ERROR_CODES.INVALID_CSRF);
     }
   }
+}
 
-  // Throttled `last_seen_at` update via `waitUntil` (never fire-and-forget).
+/** Publishes the authenticated caller, plus the self-host set for handlers that fetch outbound. */
+function setCaller(c: Context<AppEnv>, principal: Principal, deploymentHosts: string | null): void {
+  c.set("principal", principal);
+  c.set("liveMembership", { liveRole: principal.role, isDisabled: false });
+  c.set("selfHosts", selfHostsFrom(c.env, deploymentHosts));
+}
+
+function toSessionRecord(row: SessionJoinRow): SessionRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    organizationId: row.organization_id,
+    userEmail: row.user_email,
+    userName: row.user_name,
+    userAvatarUrl: row.user_avatar_url,
+  };
+}
+
+async function authenticateSession(
+  c: Context<AppEnv>,
+  { sessionToken, csrfCookie }: RequestSessionCookies,
+): Promise<void> {
+  if (!sessionToken) {
+    throw new UnauthorizedError("Authentication required.");
+  }
+  const row = await findSession(c, sessionToken);
+  if (!row) {
+    throw new UnauthorizedError("Invalid or expired session.");
+  }
+  if (!isLiveSession(row)) {
+    throw new UnauthorizedError("Account or workspace membership is disabled.");
+  }
+  await assertCsrf(c, row, csrfCookie);
+
+  const nowMs = Date.now();
   if (nowMs - row.last_seen_at >= SESSION_LAST_SEEN_THROTTLE_MS) {
-    const staleCutoff = nowMs - SESSION_LAST_SEEN_THROTTLE_MS + 1;
-    const waitUntil = c.get("waitUntil");
-    waitUntil(
-      c.env.DB.prepare("UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at < ?")
-        .bind(nowMs, row.id, staleCutoff)
-        .run()
-        .catch((err: unknown) => {
-          console.error(
-            sanitizeLogPayload({
-              event: "session_last_seen_update_failed",
-              sessionId: row.id,
-              error: err,
-            }),
-          );
-        }),
+    c.get("waitUntil")(
+      c.env.DB.prepare("UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at <= ?")
+        .bind(nowMs, row.id, nowMs - SESSION_LAST_SEEN_THROTTLE_MS)
+        .run(),
     );
   }
 
@@ -400,47 +372,36 @@ async function authenticateSession(
     scopes: "session_full",
     inboxes: { kind: "all" },
   };
-  const liveMembership: LiveMembershipState = {
-    liveRole: row.member_role,
-    isDisabled: false,
-  };
-  const session: SessionRecord = {
-    id: row.id,
-    userId: row.user_id,
-    organizationId: row.organization_id,
-    csrfTokenHash: row.csrf_token_hash,
-    expiresAt: row.expires_at,
-    lastSeenAt: row.last_seen_at,
-    createdAt: row.created_at,
-    userEmail: row.user_email,
-    userName: row.user_name,
-    userAvatarUrl: row.user_avatar_url,
-    role: row.member_role,
-  };
-
-  c.set("principal", principal);
-  c.set("liveMembership", liveMembership);
-  c.set("session", session);
+  setCaller(c, principal, row.deployment_hosts);
+  c.set("session", toSessionRecord(row));
 }
 
-async function failInvalidApiKey(
-  c: Context<AppEnv>,
-  failKey: string,
-  keyHash?: string,
-  nowMs: number = Date.now(),
-): Promise<never> {
-  if (keyHash) {
-    negativeApiKeyCache.markInvalid(keyHash, nowMs);
+/**
+ * Session lookup for public mutations that behave differently when signed in. Missing, expired or
+ * disabled cookies count as signed out, so stale cookies never block onboarding; a live session
+ * must pass the full Origin + CSRF verification.
+ */
+export async function resolveOptionalSession(c: Context<AppEnv>): Promise<SessionRecord | null> {
+  const { sessionToken, csrfCookie } = readRequestSessionCookies(c);
+  const row = sessionToken ? await findSession(c, sessionToken) : null;
+  if (!row || !isLiveSession(row)) {
+    return null;
   }
+  await assertCsrf(c, row, csrfCookie);
+  return toSessionRecord(row);
+}
+
+/** Counts a failed Bearer attempt against the caller's IP and returns the `401` to throw. */
+async function invalidApiKey(c: Context<AppEnv>, failKey: string): Promise<UnauthorizedError> {
   try {
     await checkNativeRateLimit(c.env, "AUTH_RATE_LIMIT", failKey);
   } catch (err: unknown) {
     if (err instanceof RateLimitedError) {
-      throttledApiFailIpCache.markInvalid(failKey, nowMs);
+      throttledApiFailIpCache.markInvalid(failKey);
     }
     throw err;
   }
-  throw new UnauthorizedError("Invalid or revoked API key.", ERROR_CODES.INVALID_API_KEY);
+  return new UnauthorizedError("Invalid or revoked API key.", ERROR_CODES.INVALID_API_KEY);
 }
 
 async function authenticateApiKey(c: Context<AppEnv>, rawToken: string | null): Promise<void> {
@@ -456,16 +417,13 @@ async function authenticateApiKey(c: Context<AppEnv>, rawToken: string | null): 
   }
 
   if (!rawToken || !isApiKeyFormat(rawToken)) {
-    await failInvalidApiKey(c, failKey, undefined, nowMs);
+    throw await invalidApiKey(c, failKey);
   }
-  const validFormatToken = rawToken as string;
-
-  const keyring = c.get("keyring");
-  const keyHash = await hashApiKey(keyring, validFormatToken);
 
   // Fast-path pre-D1 negative LRU cache (15s TTL, 500 max entries) against brute-force probes.
+  const keyHash = await hashApiKey(c.get("keyring"), rawToken);
   if (negativeApiKeyCache.has(keyHash, nowMs)) {
-    await failInvalidApiKey(c, failKey, undefined, nowMs);
+    throw await invalidApiKey(c, failKey);
   }
 
   const row = await c.env.DB.prepare(
@@ -480,7 +438,8 @@ async function authenticateApiKey(c: Context<AppEnv>, rawToken: string | null): 
        k.revoked_at,
        u.disabled_at AS user_disabled_at,
        m.role AS member_role,
-       m.disabled_at AS member_disabled_at
+       m.disabled_at AS member_disabled_at,
+       ${DEPLOYMENT_HOSTS_COLUMN}
      FROM api_keys k
      LEFT JOIN users u ON u.id = k.created_by_user_id
      LEFT JOIN organization_memberships m
@@ -491,85 +450,48 @@ async function authenticateApiKey(c: Context<AppEnv>, rawToken: string | null): 
     .bind(keyHash)
     .first<ApiKeyJoinRow>();
 
+  // Only permanently dead keys are cached: a disabled creator can be re-enabled at any moment, and
+  // no isolate could clear the entry held by another one.
   if (
     !row ||
     row.revoked_at !== null ||
     (row.expires_at !== null && row.expires_at <= nowMs) ||
-    row.created_by_user_id === null ||
-    row.user_disabled_at !== null ||
-    row.member_role === null ||
-    row.member_disabled_at !== null ||
-    !isValidRole(row.member_role)
+    row.created_by_user_id === null
   ) {
-    await failInvalidApiKey(c, failKey, keyHash, nowMs);
+    negativeApiKeyCache.markInvalid(keyHash, nowMs);
+    throw await invalidApiKey(c, failKey);
+  }
+  if (
+    row.user_disabled_at !== null ||
+    row.member_disabled_at !== null ||
+    !isRole(row.member_role)
+  ) {
+    throw await invalidApiKey(c, failKey);
   }
 
-  const validRow = row as ApiKeyJoinRow & {
-    readonly created_by_user_id: string;
-    readonly member_role: Role;
-  };
-
   // Valid API keys governed by WRITE_RATE_LIMIT keyed on `api-key:<id>` (Spec 02 §4.4).
-  await checkNativeRateLimit(c.env, "WRITE_RATE_LIMIT", `api-key:${validRow.id}`);
+  await checkNativeRateLimit(c.env, "WRITE_RATE_LIMIT", `api-key:${row.id}`);
 
-  const scopes = parseScopedApiKeyScopes(validRow.scopes, validRow.member_role);
-  const inboxes = parseInboxLattice(validRow.inbox_ids);
-
-  // Throttled `last_used_at` update via `waitUntil`.
-  if (
-    validRow.last_used_at === null ||
-    nowMs - validRow.last_used_at >= API_KEY_LAST_USED_THROTTLE_MS
-  ) {
-    const staleCutoff = nowMs - API_KEY_LAST_USED_THROTTLE_MS + 1;
-    const waitUntil = c.get("waitUntil");
-    waitUntil(
+  if (row.last_used_at === null || nowMs - row.last_used_at >= API_KEY_LAST_USED_THROTTLE_MS) {
+    c.get("waitUntil")(
       c.env.DB.prepare(
-        "UPDATE api_keys SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)",
+        "UPDATE api_keys SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
       )
-        .bind(nowMs, validRow.id, staleCutoff)
-        .run()
-        .catch((err: unknown) => {
-          console.error(
-            sanitizeLogPayload({
-              event: "api_key_last_used_update_failed",
-              apiKeyId: validRow.id,
-              error: err,
-            }),
-          );
-        }),
+        .bind(nowMs, row.id, nowMs - API_KEY_LAST_USED_THROTTLE_MS)
+        .run(),
     );
   }
 
   const principal: Principal = {
     authMethod: "api_key",
-    organizationId: validRow.organization_id,
-    userId: validRow.created_by_user_id,
-    role: validRow.member_role,
-    scopes,
-    inboxes,
-    apiKeyId: validRow.id,
+    organizationId: row.organization_id,
+    userId: row.created_by_user_id,
+    role: row.member_role,
+    scopes: parseApiKeyScopes(row.scopes, row.member_role),
+    inboxes: parseInboxLattice(row.inbox_ids),
+    apiKeyId: row.id,
   };
-  const liveMembership: LiveMembershipState = {
-    liveRole: validRow.member_role,
-    isDisabled: false,
-  };
-
-  c.set("principal", principal);
-  c.set("liveMembership", liveMembership);
-}
-
-function readRequestSessionCookies(c: Context<AppEnv>): {
-  readonly sessionToken: string | undefined;
-  readonly csrfCookie: string | undefined;
-} {
-  const cfg = resolveCookieConfig(c.req.url, c.env.APP_ENV);
-  const cookies = parseCookies(c.req.header("cookie"));
-  const sessionToken = cookies[cfg.sessionCookieName];
-  const csrfCookie = cookies[cfg.csrfCookieName];
-  return {
-    sessionToken: sessionToken && sessionToken.length > 0 ? sessionToken : undefined,
-    csrfCookie: csrfCookie && csrfCookie.length > 0 ? csrfCookie : undefined,
-  };
+  setCaller(c, principal, row.deployment_hosts);
 }
 
 /**
@@ -585,12 +507,7 @@ export const requireSessionAuth: MiddlewareHandler<AppEnv> = async (c, next) => 
     );
   }
 
-  const { sessionToken, csrfCookie } = readRequestSessionCookies(c);
-  if (!sessionToken) {
-    throw new UnauthorizedError("Authentication required.");
-  }
-
-  await authenticateSession(c, sessionToken, csrfCookie);
+  await authenticateSession(c, readRequestSessionCookies(c));
   await next();
 };
 
@@ -601,8 +518,8 @@ export const requireSessionAuth: MiddlewareHandler<AppEnv> = async (c, next) => 
  */
 export const requireDualAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const bearer = extractBearerToken(c.req.header("authorization"));
-  const { sessionToken, csrfCookie } = readRequestSessionCookies(c);
-  const mode = checkDualAuth(sessionToken !== undefined, bearer.present);
+  const cookies = readRequestSessionCookies(c);
+  const mode = checkDualAuth(cookies.sessionToken !== undefined, bearer.present);
 
   switch (mode) {
     case "ambiguous":
@@ -614,7 +531,7 @@ export const requireDualAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
     case "no_credentials":
       throw new UnauthorizedError("Authentication required.");
     case "session_only":
-      await authenticateSession(c, sessionToken as string, csrfCookie);
+      await authenticateSession(c, cookies);
       break;
     case "bearer_only":
       await authenticateApiKey(c, bearer.token);
@@ -742,71 +659,6 @@ export function requireScope(scope: ApiScope): MiddlewareHandler<AppEnv> {
     if (principal.scopes !== "session_full" && !principal.scopes.has(scope)) {
       throw new ForbiddenError(`API key lacks required ${scope} scope.`);
     }
-    await next();
-  };
-}
-
-export interface AssertAuthorizedOptions {
-  /**
-   * Per Spec 02 §2.6.3, out-of-scope tenant or restricted-inbox IDs return `404` (never `403`)
-   * so callers cannot probe resource existence. Defaults to `true`.
-   */
-  readonly notFoundOnScopeMismatch?: boolean;
-}
-
-/**
- * Delegates directly to Bend 2 `principalToAuthzPrincipal` + `authorize`.
- * Throws `404 not_found` on cross-tenant or out-of-scope restricted inbox access (default)
- * and `403 forbidden` on role, scope, or internal-note-sink denial.
- */
-export function assertAuthorized(
-  principal: Principal,
-  liveMembership: LiveMembershipState,
-  op: AuthzOp,
-  resource: AuthzResource,
-  options: AssertAuthorizedOptions = {},
-): void {
-  const authzPrincipal = principalToAuthzPrincipal(principal, liveMembership);
-  const decision = authorize(authzPrincipal, op, resource);
-  if (decision === "allow") {
-    return;
-  }
-
-  if (liveMembership.isDisabled || liveMembership.liveRole === "disabled") {
-    throw new UnauthorizedError("Workspace membership is disabled.");
-  }
-
-  const notFoundOnScope = options.notFoundOnScopeMismatch !== false;
-  if (notFoundOnScope) {
-    if (resource.organizationId !== principal.organizationId) {
-      throw new NotFoundError("Resource not found.");
-    }
-    if (
-      principal.inboxes.kind === "restricted" &&
-      !isInboxAllowed(principal.inboxes, resource.inboxId)
-    ) {
-      throw new NotFoundError("Resource not found.");
-    }
-  }
-
-  throw new ForbiddenError("You do not have permission to perform this operation.");
-}
-
-export type ResourceResolver = (c: Context<AppEnv>) => AuthzResource | Promise<AuthzResource>;
-
-/**
- * Route-level middleware enforcing Bend 2 `authorize` for `(op, resourceResolver(c))`.
- */
-export function requireOp(
-  op: AuthzOp,
-  resourceResolver: ResourceResolver,
-  options?: AssertAuthorizedOptions,
-): MiddlewareHandler<AppEnv> {
-  return async (c, next) => {
-    const principal = requirePrincipal(c);
-    const live = requireLiveMembership(c);
-    const resource = await resourceResolver(c);
-    assertAuthorized(principal, live, op, resource, options);
     await next();
   };
 }

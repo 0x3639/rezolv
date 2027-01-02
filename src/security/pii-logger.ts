@@ -45,60 +45,26 @@ export const PII_DENYLIST_KEYS = [
 ] as const;
 
 const EXACT_DENIED_NORMALIZED = new Set<string>([
-  "email",
+  ...PII_DENYLIST_KEYS.map(normalizeKey),
   "emails",
-  "phone",
   "phones",
   "phonenumber",
-  "name",
-  "address",
   "addresses",
-  "body",
-  "bodytext",
-  "bodyhtml",
-  "bodypreview",
   "messagepreview",
   "lastmessagepreview",
-  "plaintext",
-  "html",
-  "text",
-  "subject",
-  "notes",
   "note",
   "internalnotes",
   "internalnote",
-  "comment",
   "comments",
-  "payload",
-  "config",
-  "url",
-  "webhookurl",
-  "password",
   "passwd",
   "passwordhash",
-  "otp",
   "totp",
-  "token",
   "tokens",
-  "sessionid",
-  "bottoken",
-  "chatid",
-  "secret",
   "secrets",
-  "sseckey",
-  "dek",
-  "key",
   "keys",
-  "keyhash",
-  "signature",
-  "authorization",
-  "cookie",
   "cookies",
   "setcookie",
-  "smtpresponse",
-  "envelope",
   "signedenvelope",
-  "rawmime",
   "apikey",
   "encryptionkeys",
   "privatekey",
@@ -181,6 +147,10 @@ const FLE_ENVELOPE_PATTERN =
 const MAX_SANITIZE_DEPTH = 10;
 const MAX_LOG_STRING_LENGTH = 2_048;
 
+function normalizeKey(key: string): string {
+  return key.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+}
+
 function splitKeyWords(key: string): string[] {
   const spaced = key
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -195,17 +165,12 @@ function splitKeyWords(key: string): string[] {
  * (case-, camelCase-, snake_case-, and kebab-case-insensitive).
  */
 export function isDeniedPiiKey(key: string): boolean {
-  const normalized = key.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
-  if (normalized.length === 0) {
-    return false;
-  }
-  if (EXACT_DENIED_NORMALIZED.has(normalized)) {
+  const normalized = normalizeKey(key);
+  if (
+    EXACT_DENIED_NORMALIZED.has(normalized) ||
+    DENIED_CONTAINS_SUBSTRINGS.some((sub) => normalized.includes(sub))
+  ) {
     return true;
-  }
-  for (const sub of DENIED_CONTAINS_SUBSTRINGS) {
-    if (normalized.includes(sub)) {
-      return true;
-    }
   }
 
   const words = splitKeyWords(key);
@@ -215,16 +180,12 @@ export function isDeniedPiiKey(key: string): boolean {
   const lastWord = words[words.length - 1] as string;
   const lastTwo = words.length >= 2 ? `${words[words.length - 2]}${lastWord}` : lastWord;
 
-  if (DENIED_TRAILING_WORDS.has(lastWord) || DENIED_TRAILING_WORDS.has(lastTwo)) {
-    return true;
-  }
-
-  // Catch `tokenHash`, `csrfTokenHash`, etc., while keeping benign metrics like `tokenCount`.
-  if (words.includes("token") && !SAFE_TOKEN_METRICS_SUFFIXES.has(lastWord)) {
-    return true;
-  }
-
-  return false;
+  return (
+    DENIED_TRAILING_WORDS.has(lastWord) ||
+    DENIED_TRAILING_WORDS.has(lastTwo) ||
+    // Catch `tokenHash`, `csrfTokenHash`, etc., while keeping benign metrics like `tokenCount`.
+    (words.includes("token") && !SAFE_TOKEN_METRICS_SUFFIXES.has(lastWord))
+  );
 }
 
 /**
@@ -304,43 +265,22 @@ function sanitizeValue(
       return errOut;
     }
 
-    if (Array.isArray(value)) {
-      return value.map((item) => sanitizeValue(item, mode, depth + 1, seen));
-    }
-
-    if (value instanceof Set) {
+    if (Array.isArray(value) || value instanceof Set) {
       return Array.from(value, (item) => sanitizeValue(item, mode, depth + 1, seen));
     }
 
-    if (value instanceof Map) {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of value.entries()) {
-        const keyStr = String(k);
-        if (isDeniedPiiKey(keyStr)) {
-          if (mode === "redact") {
-            out[keyStr] = REDACTED_VALUE;
-          }
-          continue;
-        }
-        const cleaned = sanitizeValue(v, mode, depth + 1, seen);
-        if (cleaned !== undefined) {
-          out[keyStr] = cleaned;
-        }
-      }
-      return out;
-    }
-
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (isDeniedPiiKey(k)) {
+    for (const [k, v] of value instanceof Map ? value : Object.entries(value)) {
+      const key = String(k);
+      if (isDeniedPiiKey(key)) {
         if (mode === "redact") {
-          out[k] = REDACTED_VALUE;
+          out[key] = REDACTED_VALUE;
         }
         continue;
       }
       const cleaned = sanitizeValue(v, mode, depth + 1, seen);
       if (cleaned !== undefined) {
-        out[k] = cleaned;
+        out[key] = cleaned;
       }
     }
     return out;
@@ -349,19 +289,21 @@ function sanitizeValue(
   }
 }
 
+function sanitizeRecord(obj: unknown, mode: SanitizeMode): Record<string, unknown> {
+  const result =
+    typeof obj === "object" ? sanitizeValue(obj, mode, 0, new WeakSet<object>()) : undefined;
+  return typeof result === "object" && result !== null && !Array.isArray(result)
+    ? (result as Record<string, unknown>)
+    : {};
+}
+
 /**
  * Sanitizes audit metadata before persistence by **stripping** all PII/secret
  * denylisted keys recursively and redacting email/token patterns in surviving
  * free-form strings.
  */
 export function sanitizeAuditMetadata(obj: unknown): Record<string, unknown> {
-  if (typeof obj !== "object" || obj === null || Array.isArray(obj) || isBinaryValue(obj)) {
-    return {};
-  }
-  const result = sanitizeValue(obj, "strip", 0, new WeakSet<object>());
-  return typeof result === "object" && result !== null && !Array.isArray(result)
-    ? (result as Record<string, unknown>)
-    : {};
+  return sanitizeRecord(obj, "strip");
 }
 
 /**
@@ -370,11 +312,5 @@ export function sanitizeAuditMetadata(obj: unknown): Record<string, unknown> {
  * surviving free-form strings.
  */
 export function sanitizeLogPayload(obj: unknown): Record<string, unknown> {
-  if (typeof obj !== "object" || obj === null || Array.isArray(obj) || isBinaryValue(obj)) {
-    return {};
-  }
-  const result = sanitizeValue(obj, "redact", 0, new WeakSet<object>());
-  return typeof result === "object" && result !== null && !Array.isArray(result)
-    ? (result as Record<string, unknown>)
-    : {};
+  return sanitizeRecord(obj, "redact");
 }

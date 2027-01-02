@@ -2,54 +2,34 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
 import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog";
-import type { ReactElement, ReactNode } from "react";
-import { cn } from "../../lib/cn";
+import type { ReactElement } from "react";
 import { Button } from "./Button";
 
-export const AlertDialog = AlertDialogPrimitive.Root;
-export const AlertDialogTrigger = AlertDialogPrimitive.Trigger;
-export const AlertDialogPortal = AlertDialogPrimitive.Portal;
-export const AlertDialogOverlay = AlertDialogPrimitive.Overlay;
-export const AlertDialogContent = AlertDialogPrimitive.Content;
-export const AlertDialogTitle = AlertDialogPrimitive.Title;
-export const AlertDialogDescription = AlertDialogPrimitive.Description;
-export const AlertDialogAction = AlertDialogPrimitive.Action;
-export const AlertDialogCancel = AlertDialogPrimitive.Cancel;
-
-export interface ConfirmAlertDialogProps {
+interface ConfirmAlertDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly title: string;
   readonly description: string;
-  readonly confirmLabel?: string;
-  readonly cancelLabel?: string;
-  readonly variant?: "danger" | "primary";
+  readonly confirmLabel: string;
   readonly busy?: boolean;
-  readonly children?: ReactNode;
-  readonly onConfirm: () => void | Promise<void>;
-  readonly contentClassName?: string;
+  readonly onConfirm: () => void;
 }
 
+/** Confirmation for destructive actions. */
 export function ConfirmAlertDialog({
   open,
   onOpenChange,
   title,
   description,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
-  variant = "danger",
+  confirmLabel,
   busy = false,
-  children,
   onConfirm,
-  contentClassName,
 }: ConfirmAlertDialogProps): ReactElement {
   return (
     <AlertDialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <AlertDialogPrimitive.Portal>
         <AlertDialogPrimitive.Overlay className="overlay-backdrop" />
-        <AlertDialogPrimitive.Content
-          className={cn("dialog-content dialog-content--sm", contentClassName)}
-        >
+        <AlertDialogPrimitive.Content className="dialog-content dialog-content--sm">
           <div className="dialog-header">
             <div>
               <AlertDialogPrimitive.Title className="dialog-title">
@@ -60,25 +40,51 @@ export function ConfirmAlertDialog({
               </AlertDialogPrimitive.Description>
             </div>
           </div>
-          {children ? <div className="dialog-body">{children}</div> : null}
           <div className="dialog-footer">
             <AlertDialogPrimitive.Cancel asChild>
               <Button variant="ghost" disabled={busy}>
-                {cancelLabel}
+                Cancel
               </Button>
             </AlertDialogPrimitive.Cancel>
-            <Button
-              variant={variant}
-              loading={busy}
-              onClick={() => {
-                void onConfirm();
-              }}
-            >
+            <Button variant="danger" loading={busy} onClick={onConfirm}>
               {confirmLabel}
             </Button>
           </div>
         </AlertDialogPrimitive.Content>
       </AlertDialogPrimitive.Portal>
     </AlertDialogPrimitive.Root>
+  );
+}
+
+interface ConfirmTargetDialogProps<T> extends Pick<
+  ConfirmAlertDialogProps,
+  "title" | "confirmLabel" | "busy"
+> {
+  /** The record awaiting confirmation; the dialog is open while this is set. */
+  readonly target: T | null;
+  readonly onClose: () => void;
+  readonly description: (target: T) => string;
+  readonly onConfirm: (target: T) => void;
+}
+
+export function ConfirmTargetDialog<T>({
+  target,
+  onClose,
+  description,
+  onConfirm,
+  ...props
+}: ConfirmTargetDialogProps<T>): ReactElement {
+  return (
+    <ConfirmAlertDialog
+      {...props}
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      description={target !== null ? description(target) : ""}
+      onConfirm={() => {
+        if (target !== null) onConfirm(target);
+      }}
+    />
   );
 }

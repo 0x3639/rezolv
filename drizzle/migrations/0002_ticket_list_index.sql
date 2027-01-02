@@ -1,0 +1,1 @@
+CREATE INDEX `tickets_org_updated_idx` ON `tickets` (`organization_id`,`updated_at`,`id`);

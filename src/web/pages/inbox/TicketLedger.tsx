@@ -1,75 +1,236 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Lock, Plus, Search, Shield, X } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactElement, type RefObject } from "react";
-import { Link } from "react-router";
 import {
-  Badge,
-  Button,
-  EmptyState,
-  ErrorState,
-  SkeletonLines,
-  StatusDot,
-} from "../../components/ui";
-import { api } from "../../lib/api";
+  memo,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useState,
+  type ReactElement,
+  type RefObject,
+} from "react";
+import { Link } from "react-router";
+import { Badge, StatusDot } from "../../components/ui/Badge";
+import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { QueryError } from "../../components/ui/ErrorState";
+import { FormError } from "../../components/ui/Field";
+import { LoadMore } from "../../components/ui/QueryView";
+import { SkeletonLines } from "../../components/ui/Skeleton";
+import { useAppMutation } from "../../hooks/useAppMutation";
+import { useNow } from "../../hooks/useNow";
+import { usePagedList } from "../../hooks/usePagedList";
+import { api, getErrorMessage, withQuery } from "../../lib/api";
 import { cn } from "../../lib/cn";
+import { toggleItem } from "../../lib/collections";
 import { formatRelativeTime, formatSlaCountdown } from "../../lib/format";
+import {
+  PRIORITY_META,
+  PRIORITY_OPTIONS,
+  SEARCH_MODE_META,
+  STATUS_OPTIONS,
+  type SelectOption,
+} from "../../lib/labels";
 import { useToast } from "../../providers/ToastProvider";
 import type {
   BulkUpdateTicketsResponse,
-  CustomerRecord,
   OrganizationMember,
-  PaginatedResponse,
   SearchEncryptionMode,
   SearchTicketsResponse,
+  TicketListItem,
   TicketPriority,
-  TicketQueue,
   TicketQueueCounts,
-  TicketRecord,
   TicketStatus,
 } from "../../types/api";
-import {
-  buildInboxPath,
-  MAX_BULK_SELECTION,
-  normalizePriority,
-  PRIORITY_MAP,
-  QUEUE_DEFINITIONS,
-  SEARCH_MODE_META,
-  TICKET_PRIORITY_OPTIONS,
-  TICKET_STATUS_OPTIONS,
-  type InboxFilters,
-} from "./constants";
+import { buildInboxPath, QUEUE_LABELS, type InboxFilters } from "./constants";
 import { CompactQueueSelect } from "./QueueSidebar";
 
-const TICKET_PAGE_SIZE = 30;
+/** Batch limit of `POST /api/tickets/bulk`. */
+const MAX_BULK_SELECTION = 20;
 const SEARCH_DEBOUNCE_MS = 250;
+const COLUMNS = [
+  ["col-id", "ID"],
+  ["col-priority", "Priority"],
+  [undefined, "Subject"],
+  ["col-customer", "Customer"],
+  ["col-assignee", "Assignee"],
+  ["col-updated", "Updated"],
+] as const;
 
-export interface TicketLedgerProps {
+interface TicketLedgerProps {
   readonly orgId: string | undefined;
   readonly searchEncryptionMode: SearchEncryptionMode;
   readonly filters: InboxFilters;
   readonly selectedTicketId: string | null;
   readonly counts: TicketQueueCounts | undefined;
   readonly membersById: ReadonlyMap<string, OrganizationMember>;
-  readonly customersById: ReadonlyMap<string, CustomerRecord>;
   readonly searchInputRef: RefObject<HTMLInputElement | null>;
   readonly onChangeFilters: (next: InboxFilters) => void;
-  readonly onSelectTicket: (ticketId: string) => void;
   readonly onOpenCreateDialog: () => void;
   readonly onVisibleTicketIdsChange?: (ids: readonly string[]) => void;
 }
 
-function isTicketUnread(ticket: TicketRecord): boolean {
-  if (ticket.lastCustomerReplyAt === null) {
-    return false;
-  }
-  if (ticket.lastAgentReplyAt === null) {
-    return true;
-  }
-  return ticket.lastCustomerReplyAt > ticket.lastAgentReplyAt;
+const countTickets = (count: number): string => `${count} ticket${count === 1 ? "" : "s"}`;
+
+function isTicketUnread({ lastCustomerReplyAt, lastAgentReplyAt }: TicketListItem): boolean {
+  return lastCustomerReplyAt !== null && lastCustomerReplyAt > (lastAgentReplyAt ?? 0);
 }
+
+/**
+ * Text of the search box. The URL holds the query that was searched; the box keeps what was typed,
+ * such as a trailing space, unless the query changes from elsewhere (saved view, browser history).
+ */
+function useSearchBox(filters: InboxFilters, onChangeFilters: (next: InboxFilters) => void) {
+  const [box, setBox] = useState<{ text: string; urlQuery: string; submitted: string | null }>({
+    text: filters.q,
+    urlQuery: filters.q,
+    submitted: null,
+  });
+  if (box.urlQuery !== filters.q) {
+    setBox({
+      text: filters.q === box.submitted ? box.text : filters.q,
+      urlQuery: filters.q,
+      submitted: null,
+    });
+  }
+
+  const submit = useEffectEvent(() => {
+    const query = box.text.trim();
+    if (query !== filters.q.trim()) {
+      setBox((prev) => ({ ...prev, submitted: query }));
+      onChangeFilters({ ...filters, q: query });
+    }
+  });
+  useEffect(() => {
+    const timer = setTimeout(() => submit(), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [box.text]);
+
+  return [box.text, (text: string) => setBox((prev) => ({ ...prev, text }))] as const;
+}
+
+function BulkSelect<T extends string>({
+  field,
+  options,
+  disabled,
+  onSelect,
+}: {
+  readonly field: "status" | "priority";
+  readonly options: readonly SelectOption<T>[];
+  readonly disabled: boolean;
+  readonly onSelect: (value: T) => void;
+}): ReactElement {
+  return (
+    <select
+      aria-label={`Bulk set ${field}`}
+      className="select select--sm"
+      style={{ width: "auto" }}
+      // Always empty, so that picking the same value again after a failure fires `onChange`.
+      value=""
+      disabled={disabled}
+      onChange={(event) => onSelect(event.target.value as T)}
+    >
+      <option value="">Set {field}…</option>
+      {options.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+interface TicketRowProps {
+  readonly ticket: TicketListItem;
+  readonly filters: InboxFilters;
+  readonly assigneeName: string | null;
+  readonly now: number;
+  readonly selected: boolean;
+  readonly checked: boolean;
+  readonly onToggle: (ticketId: string) => void;
+}
+
+const TicketRow = memo(function TicketRow({
+  ticket,
+  filters,
+  assigneeName,
+  now,
+  selected,
+  checked,
+  onToggle,
+}: TicketRowProps): ReactElement {
+  const unread = isTicketUnread(ticket);
+  const priority = PRIORITY_META[ticket.priority];
+  const sla = formatSlaCountdown(ticket.nextSlaDueAt, ticket.slaState, now, ticket);
+
+  return (
+    <tr
+      className={cn("ticket-row", unread && "ticket-row--unread")}
+      data-selected={selected ? "true" : undefined}
+    >
+      <td className="col-check">
+        <input
+          type="checkbox"
+          aria-label={`Select ticket #${ticket.number}`}
+          checked={checked}
+          onChange={() => onToggle(ticket.id)}
+        />
+      </td>
+      <td className="col-id">
+        <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+          <StatusDot status={ticket.status} />
+          <span className="ticket-number">#{ticket.number}</span>
+        </div>
+      </td>
+      <td className="col-priority">
+        <Badge tone={priority.tone}>{priority.label}</Badge>
+      </td>
+      <td>
+        <Link
+          to={buildInboxPath(ticket.id, filters)}
+          className="ticket-subject-link"
+          aria-current={selected ? "true" : undefined}
+        >
+          {unread ? <span className="sr-only">Unread: </span> : null}
+          {ticket.subject}
+        </Link>
+        {ticket.lastMessagePreview ? (
+          <div className="meta truncate">{ticket.lastMessagePreview}</div>
+        ) : null}
+      </td>
+      <td className="col-customer">
+        <div className="truncate" style={{ color: "var(--fg-secondary)" }}>
+          {ticket.customerName ?? "Customer"}
+        </div>
+      </td>
+      <td className="col-assignee">
+        <div
+          className="truncate"
+          style={{ color: assigneeName ? "var(--fg-secondary)" : "var(--fg-muted)" }}
+        >
+          {assigneeName ?? "Unassigned"}
+        </div>
+      </td>
+      <td className="col-updated">
+        <div className="stack" style={{ alignItems: "flex-end", gap: "2px" }}>
+          <span className="thread-msg-meta">
+            {/* `now` can be older than an update that has just arrived. */}
+            {formatRelativeTime(ticket.updatedAt, Math.max(now, ticket.updatedAt))}
+          </span>
+          {sla ? (
+            <span className={cn("sla-badge", `sla-badge--${sla.tone}`)} aria-label={sla.label}>
+              {sla.label}
+            </span>
+          ) : null}
+        </div>
+      </td>
+    </tr>
+  );
+});
 
 export function TicketLedger({
   orgId,
@@ -78,226 +239,121 @@ export function TicketLedger({
   selectedTicketId,
   counts,
   membersById,
-  customersById,
   searchInputRef,
   onChangeFilters,
-  onSelectTicket,
   onOpenCreateDialog,
   onVisibleTicketIdsChange,
 }: TicketLedgerProps): ReactElement {
-  const queryClient = useQueryClient();
   const toast = useToast();
+  const now = useNow(60_000);
+  const [searchText, setSearchText] = useSearchBox(filters, onChangeFilters);
+  const query = filters.q.trim();
+  const isSearching = query.length > 0;
 
-  // Local input mirrors URL `filters.q` with 250ms debounce to backend search
-  const [searchDraftState, setSearchDraftState] = useState<{
-    readonly syncedUrlQ: string;
-    readonly value: string;
-  }>({
-    syncedUrlQ: filters.q,
-    value: filters.q,
-  });
-
-  if (searchDraftState.syncedUrlQ !== filters.q) {
-    setSearchDraftState({ syncedUrlQ: filters.q, value: filters.q });
-  }
-
-  const [debouncedQuery, setDebouncedQuery] = useState(filters.q.trim());
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      const trimmed = searchDraftState.value.trim();
-      setDebouncedQuery(trimmed);
-      if (trimmed !== filters.q.trim()) {
-        onChangeFilters({ ...filters, q: trimmed });
-      }
-    }, SEARCH_DEBOUNCE_MS);
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [filters, onChangeFilters, searchDraftState.value]);
-
-  const isSearching = debouncedQuery.length > 0;
-
-  // Mandatory Bulk Selection Reset Rule (Spec 03 §2.3):
-  // Clear `selectedIds` synchronously whenever orgId, queue, priority, or search changes!
-  const filterResetKey = `${orgId ?? ""}|${filters.queue}|${filters.priority}|${debouncedQuery}`;
-  const [bulkSelectionState, setBulkSelectionState] = useState<{
-    readonly resetKey: string;
-    readonly ids: readonly string[];
-  }>({
-    resetKey: filterResetKey,
-    ids: [],
-  });
-
-  if (bulkSelectionState.resetKey !== filterResetKey) {
-    setBulkSelectionState({ resetKey: filterResetKey, ids: [] });
-  }
-
-  const selectedBulkIds = bulkSelectionState.ids;
-  const selectedBulkSet = useMemo(() => new Set(selectedBulkIds), [selectedBulkIds]);
-
-  const listQuery = useInfiniteQuery<PaginatedResponse<TicketRecord>>({
-    queryKey: [
-      "tickets",
-      orgId,
-      { queue: filters.queue, priority: filters.priority, mode: "list" },
-    ],
+  const list = usePagedList<TicketListItem>({
+    queryKey: ["tickets", orgId, "list"],
+    path: "/api/tickets",
+    params: { queue: filters.queue, limit: "30", priority: filters.priority },
     enabled: Boolean(orgId) && !isSearching,
-    initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam, signal }) => {
-      const params = new URLSearchParams();
-      params.set("queue", filters.queue);
-      params.set("limit", String(TICKET_PAGE_SIZE));
-      if (filters.priority) {
-        params.set("priority", filters.priority);
-      }
-      if (typeof pageParam === "string" && pageParam.length > 0) {
-        params.set("cursor", pageParam);
-      }
-      return api<PaginatedResponse<TicketRecord>>(`/api/tickets?${params.toString()}`, {
-        method: "GET",
-        signal,
-      });
-    },
-    getNextPageParam: (lastPage) =>
-      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
-    // Bounded polling: avoid multi-page polling amplification when user paged deeply (Spec 03 §3.2)
-    refetchInterval: (query) => {
-      const pageCount = query.state.data?.pages.length ?? 0;
-      return pageCount > 1 ? false : 30_000;
-    },
+    pollMs: 30_000,
   });
-
-  const searchQuery = useQuery<SearchTicketsResponse>({
-    queryKey: [
-      "tickets",
-      orgId,
-      { queue: filters.queue, priority: filters.priority, q: debouncedQuery, mode: "search" },
-    ],
+  const search = useQuery({
+    queryKey: ["tickets", orgId, "search", query],
     enabled: Boolean(orgId) && isSearching,
-    queryFn: async ({ signal }) => {
-      const params = new URLSearchParams();
-      params.set("q", debouncedQuery);
-      params.set("limit", "50");
-      return api<SearchTicketsResponse>(`/api/search?${params.toString()}`, {
-        method: "GET",
-        signal,
-      });
-    },
+    queryFn: ({ signal }) =>
+      api<SearchTicketsResponse>(withQuery("/api/search", { q: query, limit: "50" }), { signal }),
   });
+  const source = isSearching ? search : list;
 
-  // Deduplicate tickets across cursor boundaries
-  const tickets = useMemo<readonly TicketRecord[]>(() => {
-    const rawItems: TicketRecord[] = [];
-    if (isSearching) {
-      const items = searchQuery.data?.items ?? [];
-      for (const item of items) {
-        if (filters.priority && item.priority !== filters.priority) {
-          continue;
-        }
-        rawItems.push(item);
-      }
-    } else {
-      for (const page of listQuery.data?.pages ?? []) {
-        for (const item of page.items) {
-          rawItems.push(item);
-        }
-      }
-    }
-    const seen = new Set<string>();
-    const deduped: TicketRecord[] = [];
-    for (const item of rawItems) {
-      if (seen.has(item.id)) {
-        continue;
-      }
-      seen.add(item.id);
-      deduped.push(item);
-    }
-    return deduped;
-  }, [filters.priority, isSearching, listQuery.data?.pages, searchQuery.data?.items]);
-
-  const visibleTicketIds = useMemo(() => tickets.map((t) => t.id), [tickets]);
-
+  const tickets = useMemo<readonly TicketListItem[]>(
+    () =>
+      isSearching
+        ? (search.data?.items ?? []).filter(
+            (ticket) => !filters.priority || ticket.priority === filters.priority,
+          )
+        : (list.data ?? []),
+    [filters.priority, isSearching, list.data, search.data?.items],
+  );
+  const visibleTicketIds = useMemo(() => tickets.map((ticket) => ticket.id), [tickets]);
   useEffect(() => {
     onVisibleTicketIdsChange?.(visibleTicketIds);
   }, [onVisibleTicketIdsChange, visibleTicketIds]);
 
-  const bulkMutation = useMutation<
-    BulkUpdateTicketsResponse,
-    unknown,
-    { readonly status?: TicketStatus; readonly priority?: TicketPriority }
-  >({
-    mutationFn: async (patch) => {
-      const ticketIds = selectedBulkIds.slice(0, MAX_BULK_SELECTION);
-      return api<BulkUpdateTicketsResponse>("/api/tickets/bulk", {
+  // Mandatory reset rule (Spec 03 §2.3): a selection counts only for the filters it was made with,
+  // and only while its tickets are listed, so that hidden tickets are never changed.
+  const selectionKey = [orgId, filters.queue, filters.priority, query].join("|");
+  const [selection, setSelection] = useState<{ key: string; ids: readonly string[] }>({
+    key: selectionKey,
+    ids: [],
+  });
+  const selectedIds = useMemo(
+    () =>
+      selection.key === selectionKey
+        ? selection.ids.filter((id) => visibleTicketIds.includes(id))
+        : [],
+    [selection, selectionKey, visibleTicketIds],
+  );
+  const selectTickets = (ids: readonly string[]) => setSelection({ key: selectionKey, ids });
+
+  const bulkUpdate = useAppMutation({
+    mutationFn: (patch: { readonly status?: TicketStatus; readonly priority?: TicketPriority }) =>
+      api<BulkUpdateTicketsResponse>("/api/tickets/bulk", {
         method: "POST",
-        body: {
-          ticketIds,
-          ...patch,
-        },
-      });
-    },
-    onSuccess: (res) => {
-      setBulkSelectionState({ resetKey: filterResetKey, ids: [] });
-      toast.success(`Updated ${res.updatedCount} ticket${res.updatedCount === 1 ? "" : "s"}.`);
-      void queryClient.invalidateQueries({ queryKey: ["tickets"] });
-      void queryClient.invalidateQueries({ queryKey: ["ticket-counts"] });
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      if (selectedTicketId) {
-        void queryClient.invalidateQueries({
-          queryKey: ["conversation", orgId, selectedTicketId],
-        });
+        body: { ticketIds: selectedIds, ...patch },
+      }),
+    onSuccess: ({ updatedCount, skippedIds }) => {
+      selectTickets(skippedIds);
+      const updated = `Updated ${countTickets(updatedCount)}.`;
+      if (skippedIds.length > 0) {
+        const skipped = `${countTickets(skippedIds.length)} skipped because of another change`;
+        toast.error(`${updated} ${skipped}; try again.`);
+      } else {
+        toast.success(updated);
       }
     },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Bulk update failed.");
-    },
+    invalidate: [
+      ["tickets"],
+      ["ticket-counts"],
+      ["dashboard"],
+      ["conversation", orgId, selectedTicketId],
+    ],
+    errorFallback: "Bulk update failed.",
   });
 
-  const toggleTicketSelection = (ticketId: string) => {
-    setBulkSelectionState((prev) => {
-      const current = prev.resetKey === filterResetKey ? prev.ids : [];
-      if (current.includes(ticketId)) {
-        return {
-          resetKey: filterResetKey,
-          ids: current.filter((id) => id !== ticketId),
-        };
-      }
-      if (current.length >= MAX_BULK_SELECTION) {
+  const toggleTicket = useCallback(
+    (ticketId: string) => {
+      const ids = toggleItem(selectedIds, ticketId);
+      if (ids.length > MAX_BULK_SELECTION) {
         toast.info(`Bulk selection is capped at ${MAX_BULK_SELECTION} tickets.`);
-        return { resetKey: filterResetKey, ids: current };
+      } else {
+        setSelection({ key: selectionKey, ids });
       }
-      return {
-        resetKey: filterResetKey,
-        ids: [...current, ticketId],
-      };
-    });
-  };
+    },
+    [selectedIds, selectionKey, toast],
+  );
 
-  const toggleSelectAllVisible = () => {
-    if (selectedBulkIds.length > 0) {
-      setBulkSelectionState({ resetKey: filterResetKey, ids: [] });
+  const toggleAll = () => {
+    if (selectedIds.length > 0) {
+      selectTickets([]);
       return;
     }
-    const capped = visibleTicketIds.slice(0, MAX_BULK_SELECTION);
     if (visibleTicketIds.length > MAX_BULK_SELECTION) {
       toast.info(`Selected the first ${MAX_BULK_SELECTION} tickets (maximum batch size).`);
     }
-    setBulkSelectionState({ resetKey: filterResetKey, ids: capped });
+    selectTickets(visibleTicketIds.slice(0, MAX_BULK_SELECTION));
   };
 
-  const activeQueueDef =
-    QUEUE_DEFINITIONS.find((q) => q.id === filters.queue) ?? QUEUE_DEFINITIONS[1]!;
+  const assigneeName = ({ assignedUserId }: TicketListItem): string | null =>
+    assignedUserId && (membersById.get(assignedUserId)?.name ?? "Assigned");
+
+  const resetSearch = (next: Partial<InboxFilters>) => {
+    setSearchText("");
+    onChangeFilters({ ...filters, q: "", ...next });
+  };
+
   const headerCount = isSearching ? tickets.length : counts?.[filters.queue];
-  const activeSearchMode = searchQuery.data?.mode ?? searchEncryptionMode;
-  const searchMeta = SEARCH_MODE_META[activeSearchMode];
-
-  const isLoading = isSearching ? searchQuery.isLoading : listQuery.isLoading;
-  const isError = isSearching ? searchQuery.isError : listQuery.isError;
-  const loadError = isSearching ? searchQuery.error : listQuery.error;
-
-  const allSelected =
-    tickets.length > 0 && selectedBulkIds.length >= Math.min(tickets.length, MAX_BULK_SELECTION);
+  const searchMode = search.data?.mode ?? searchEncryptionMode;
+  const searchMeta = SEARCH_MODE_META[searchMode];
 
   return (
     <section className="ticket-ledger" aria-label="Ticket list">
@@ -306,15 +362,11 @@ export function TicketLedger({
           <CompactQueueSelect
             activeQueue={filters.queue}
             counts={counts}
-            onChangeQueue={(queue: TicketQueue) => {
-              onChangeFilters({ ...filters, queue });
-            }}
+            onChangeQueue={(queue) => onChangeFilters({ ...filters, queue })}
           />
-          <h1 className="ledger-title">{activeQueueDef.label}</h1>
+          <h1 className="ledger-title">{QUEUE_LABELS[filters.queue]}</h1>
           {headerCount !== undefined ? (
-            <Badge tone="neutral" aria-label={`${headerCount} tickets`}>
-              {headerCount}
-            </Badge>
+            <Badge aria-label={`${headerCount} tickets`}>{headerCount}</Badge>
           ) : null}
         </div>
         <Button variant="primary" size="sm" onClick={onOpenCreateDialog}>
@@ -323,61 +375,29 @@ export function TicketLedger({
         </Button>
       </header>
 
-      {selectedBulkIds.length > 0 ? (
+      {selectedIds.length > 0 ? (
         <div className="bulk-bar" role="region" aria-label="Bulk ticket actions">
           <span>
-            {selectedBulkIds.length} selected (max {MAX_BULK_SELECTION})
+            {selectedIds.length} selected (max {MAX_BULK_SELECTION})
           </span>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            <select
-              aria-label="Bulk set status"
-              className="select select--sm"
-              style={{ width: "auto" }}
-              value=""
-              disabled={bulkMutation.isPending}
-              onChange={(event) => {
-                const status = event.target.value as TicketStatus | "";
-                if (!status) {
-                  return;
-                }
-                bulkMutation.mutate({ status });
-              }}
-            >
-              <option value="">Set status…</option>
-              {TICKET_STATUS_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Bulk set priority"
-              className="select select--sm"
-              style={{ width: "auto" }}
-              value=""
-              disabled={bulkMutation.isPending}
-              onChange={(event) => {
-                const priority = normalizePriority(event.target.value);
-                if (!priority) {
-                  return;
-                }
-                bulkMutation.mutate({ priority });
-              }}
-            >
-              <option value="">Set priority…</option>
-              {TICKET_PRIORITY_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-
+          <div className="row">
+            <BulkSelect
+              field="status"
+              options={STATUS_OPTIONS}
+              disabled={bulkUpdate.isPending}
+              onSelect={(status) => bulkUpdate.mutate({ status })}
+            />
+            <BulkSelect
+              field="priority"
+              options={PRIORITY_OPTIONS}
+              disabled={bulkUpdate.isPending}
+              onSelect={(priority) => bulkUpdate.mutate({ priority })}
+            />
             <Button
               variant="ghost"
               size="sm"
-              disabled={bulkMutation.isPending}
-              onClick={() => setBulkSelectionState({ resetKey: filterResetKey, ids: [] })}
+              disabled={bulkUpdate.isPending}
+              onClick={() => selectTickets([])}
             >
               Clear
             </Button>
@@ -396,25 +416,16 @@ export function TicketLedger({
               type="search"
               aria-label="Search tickets"
               placeholder={searchMeta.placeholder}
-              value={searchDraftState.value}
-              onChange={(event) => {
-                setSearchDraftState({
-                  syncedUrlQ: filters.q,
-                  value: event.target.value,
-                });
-              }}
+              value={searchText}
+              onChange={(event) => setSearchText(event.target.value)}
             />
-            {searchDraftState.value.length > 0 ? (
+            {searchText.length > 0 ? (
               <button
                 type="button"
                 className="btn btn--ghost btn--icon"
                 aria-label="Clear search"
                 style={{ width: "24px", minWidth: "24px", minHeight: "24px", border: 0 }}
-                onClick={() => {
-                  setSearchDraftState({ syncedUrlQ: "", value: "" });
-                  setDebouncedQuery("");
-                  onChangeFilters({ ...filters, q: "" });
-                }}
+                onClick={() => resetSearch({})}
               >
                 <X size={13} aria-hidden="true" />
               </button>
@@ -422,15 +433,15 @@ export function TicketLedger({
               <kbd aria-hidden="true">/</kbd>
             )}
             <span
-              className={cn("search-mode-pill", `search-mode-pill--${searchMeta.pillVariant}`)}
+              className={cn("search-mode-pill", `search-mode-pill--${searchMeta.variant}`)}
               title={searchMeta.hint}
             >
-              {activeSearchMode === "metadata_only" ? (
+              {searchMode === "metadata_only" ? (
                 <Shield size={11} aria-hidden="true" />
-              ) : activeSearchMode === "blind_tokens" ? (
+              ) : searchMode === "blind_tokens" ? (
                 <Lock size={11} aria-hidden="true" />
               ) : null}
-              {searchMeta.pillLabel}
+              {searchMeta.label}
             </span>
           </div>
 
@@ -439,17 +450,14 @@ export function TicketLedger({
             className="select select--sm"
             style={{ width: "auto", minWidth: "110px" }}
             value={filters.priority}
-            onChange={(event) => {
-              onChangeFilters({
-                ...filters,
-                priority: normalizePriority(event.target.value),
-              });
-            }}
+            onChange={(event) =>
+              onChangeFilters({ ...filters, priority: event.target.value as TicketPriority | "" })
+            }
           >
             <option value="">All priorities</option>
-            {TICKET_PRIORITY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
+            {PRIORITY_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
               </option>
             ))}
           </select>
@@ -457,231 +465,89 @@ export function TicketLedger({
       )}
 
       <div className="ledger-scroll">
-        {isLoading ? (
+        {source.data === undefined ? (
           <div style={{ padding: "16px" }}>
-            <SkeletonLines lines={6} height={36} />
-          </div>
-        ) : isError ? (
-          <div style={{ padding: "16px" }}>
-            <ErrorState
-              title="Failed to load tickets"
-              error={loadError}
-              onRetry={() => {
-                if (isSearching) {
-                  void searchQuery.refetch();
-                } else {
-                  void listQuery.refetch();
-                }
-              }}
-            />
-          </div>
-        ) : tickets.length === 0 ? (
-          <div style={{ padding: "16px" }}>
-            <EmptyState
-              title={isSearching ? "No matching tickets" : "No tickets in this queue"}
-              description={
-                isSearching
-                  ? searchMeta.hint
-                  : "Tickets matching the active queue and priority filter will appear here."
-              }
-              action={
-                isSearching || filters.priority ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setSearchDraftState({ syncedUrlQ: "", value: "" });
-                      setDebouncedQuery("");
-                      onChangeFilters({ queue: filters.queue, priority: "", q: "" });
-                    }}
-                  >
-                    Reset filters
-                  </Button>
-                ) : (
-                  <Button variant="primary" size="sm" onClick={onOpenCreateDialog}>
-                    Create ticket
-                  </Button>
-                )
-              }
-            />
+            {source.isError ? (
+              <QueryError title="Failed to load tickets" query={source} />
+            ) : (
+              <SkeletonLines lines={6} height={36} />
+            )}
           </div>
         ) : (
           <>
-            <table className="ticket-table">
-              <thead>
-                <tr>
-                  <th className="col-check" scope="col">
-                    <input
-                      type="checkbox"
-                      aria-label="Select visible tickets"
-                      checked={allSelected}
-                      onChange={toggleSelectAllVisible}
-                    />
-                  </th>
-                  <th className="col-id" scope="col">
-                    ID
-                  </th>
-                  <th className="col-priority" scope="col">
-                    Priority
-                  </th>
-                  <th scope="col">Subject</th>
-                  <th className="col-customer" scope="col">
-                    Customer
-                  </th>
-                  <th className="col-assignee" scope="col">
-                    Assignee
-                  </th>
-                  <th className="col-updated" scope="col">
-                    Updated
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {tickets.map((ticket) => {
-                  const isSelected = ticket.id === selectedTicketId;
-                  const isChecked = selectedBulkSet.has(ticket.id);
-                  const unread = isTicketUnread(ticket);
-                  const priorityInfo = PRIORITY_MAP[ticket.priority];
-                  const customer = customersById.get(ticket.customerId);
-                  const assignee = ticket.assignedUserId
-                    ? membersById.get(ticket.assignedUserId)
-                    : undefined;
-                  const sla = formatSlaCountdown(ticket.nextSlaDueAt, ticket.slaState, undefined, {
-                    snoozedUntil: ticket.snoozedUntil,
-                    firstResponseAt: ticket.firstResponseAt,
-                    nextSlaKind: ticket.nextSlaKind,
-                  });
-                  const ticketPath = buildInboxPath(ticket.id, filters);
-
-                  return (
-                    <tr
-                      key={ticket.id}
-                      className={cn("ticket-row", unread && "ticket-row--unread")}
-                      data-selected={isSelected ? "true" : undefined}
-                    >
-                      <td className="col-check">
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ticket #${ticket.number}`}
-                          checked={isChecked}
-                          onChange={() => toggleTicketSelection(ticket.id)}
-                        />
-                      </td>
-                      <td className="col-id">
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                          <StatusDot status={ticket.status} />
-                          <span className="ticket-number">#{ticket.number}</span>
-                        </div>
-                      </td>
-                      <td className="col-priority">
-                        <Badge tone={priorityInfo.tone}>{priorityInfo.label}</Badge>
-                      </td>
-                      <td>
-                        <Link
-                          to={ticketPath}
-                          className="ticket-subject-link"
-                          aria-current={isSelected ? "true" : undefined}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            onSelectTicket(ticket.id);
-                          }}
-                        >
-                          {unread ? <span className="sr-only">Unread: </span> : null}
-                          {ticket.subject}
-                        </Link>
-                        {ticket.lastMessagePreview ? (
-                          <div
-                            style={{
-                              fontSize: "var(--text-meta)",
-                              color: "var(--fg-muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {ticket.lastMessagePreview}
-                          </div>
-                        ) : null}
-                      </td>
-                      <td className="col-customer">
-                        <span
-                          style={{
-                            display: "block",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            color: "var(--fg-secondary)",
-                          }}
-                        >
-                          {customer?.name ?? customer?.email ?? "Customer"}
-                        </span>
-                      </td>
-                      <td className="col-assignee">
-                        <span
-                          style={{
-                            display: "block",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            color: assignee ? "var(--fg-secondary)" : "var(--fg-muted)",
-                          }}
-                        >
-                          {assignee ? assignee.name : "Unassigned"}
-                        </span>
-                      </td>
-                      <td className="col-updated">
-                        <div
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            alignItems: "flex-end",
-                            gap: "2px",
-                          }}
-                        >
-                          <span className="thread-msg-meta">
-                            {formatRelativeTime(ticket.updatedAt)}
-                          </span>
-                          {sla ? (
-                            <span
-                              className={cn("sla-badge", `sla-badge--${sla.tone}`)}
-                              aria-label={sla.label}
-                            >
-                              {sla.label}
-                            </span>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-
-            {!isSearching && listQuery.isFetchNextPageError ? (
-              <div style={{ padding: "12px 16px", textAlign: "center" }}>
-                <ErrorState
-                  title="Could not load more tickets"
-                  error={listQuery.error}
-                  onRetry={() => {
-                    void listQuery.fetchNextPage();
-                  }}
-                  retryLabel="Retry loading more"
+            <FormError
+              message={source.isError ? getErrorMessage(source.error) : null}
+              style={{ margin: "12px 16px" }}
+            />
+            {tickets.length === 0 ? (
+              <div style={{ padding: "16px" }}>
+                <EmptyState
+                  title={isSearching ? "No matching tickets" : "No tickets in this queue"}
+                  description={
+                    isSearching
+                      ? searchMeta.hint
+                      : "Tickets matching the active queue and priority filter will appear here."
+                  }
+                  action={
+                    isSearching || filters.priority ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => resetSearch({ priority: "" })}
+                      >
+                        Reset filters
+                      </Button>
+                    ) : (
+                      <Button variant="primary" size="sm" onClick={onOpenCreateDialog}>
+                        Create ticket
+                      </Button>
+                    )
+                  }
                 />
               </div>
-            ) : !isSearching && listQuery.hasNextPage ? (
-              <div style={{ padding: "12px 16px", textAlign: "center" }}>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  loading={listQuery.isFetchingNextPage}
-                  onClick={() => {
-                    void listQuery.fetchNextPage();
-                  }}
-                >
-                  Load more tickets
-                </Button>
-              </div>
-            ) : null}
+            ) : (
+              <table className="ticket-table">
+                <thead>
+                  <tr>
+                    <th className="col-check" scope="col">
+                      <input
+                        type="checkbox"
+                        aria-label="Select visible tickets"
+                        checked={selectedIds.length >= Math.min(tickets.length, MAX_BULK_SELECTION)}
+                        onChange={toggleAll}
+                      />
+                    </th>
+                    {COLUMNS.map(([className, label]) => (
+                      <th key={label} className={className} scope="col">
+                        {label}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {tickets.map((ticket) => (
+                    <TicketRow
+                      key={ticket.id}
+                      ticket={ticket}
+                      filters={filters}
+                      assigneeName={assigneeName(ticket)}
+                      now={now}
+                      selected={ticket.id === selectedTicketId}
+                      checked={selectedIds.includes(ticket.id)}
+                      onToggle={toggleTicket}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {isSearching ? null : (
+              <LoadMore
+                list={list}
+                label="Load more tickets"
+                variant="ghost"
+                style={{ padding: "12px 16px" }}
+              />
+            )}
           </>
         )}
       </div>

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { CryptoIntegrityError } from "../shared/errors";
 import {
+  concatBytes,
   decodeBase64Url,
   encodeBase64Url,
   toArrayBufferBytes,
@@ -100,16 +101,6 @@ export interface BackupArchiveCrypto {
   readonly encKeyVersion: string;
   encryptChunk(chunk: Uint8Array | string, meta: BackupChunkMeta): Promise<Uint8Array<ArrayBuffer>>;
   decryptChunk(encryptedChunk: Uint8Array, meta: BackupChunkMeta): Promise<Uint8Array<ArrayBuffer>>;
-  decryptChunkText(encryptedChunk: Uint8Array, meta: BackupChunkMeta): Promise<string>;
-  encryptTableChunks(
-    tableName: string,
-    chunks: readonly (Uint8Array | string)[],
-  ): Promise<Uint8Array<ArrayBuffer>[]>;
-  decryptTableChunks(
-    tableName: string,
-    encryptedChunks: readonly Uint8Array[],
-    expectedChunkCount: number,
-  ): Promise<Uint8Array<ArrayBuffer>[]>;
   encryptBackupManifest(
     tables: Readonly<Record<string, BackupTableManifestEntry>>,
     options?: { readonly createdAt?: number },
@@ -182,6 +173,44 @@ export function buildBackupChunkAad(
   );
 }
 
+function randomBytes(length: number): Uint8Array<ArrayBuffer> {
+  return crypto.getRandomValues(new Uint8Array(length));
+}
+
+function aesGcmParams(
+  iv: Uint8Array<ArrayBuffer>,
+  aad: Uint8Array<ArrayBuffer>,
+): SubtleCryptoEncryptAlgorithm {
+  return { name: "AES-GCM", iv, additionalData: aad, tagLength: BACKUP_TAG_BYTES * 8 };
+}
+
+/** AES-256-GCM encrypts under a fresh random IV. */
+async function seal(
+  key: CryptoKey,
+  aad: Uint8Array<ArrayBuffer>,
+  plaintext: Uint8Array<ArrayBuffer>,
+): Promise<{ readonly iv: Uint8Array<ArrayBuffer>; readonly ciphertext: Uint8Array<ArrayBuffer> }> {
+  const iv = randomBytes(BACKUP_IV_BYTES);
+  const ciphertext = await crypto.subtle.encrypt(aesGcmParams(iv, aad), key, plaintext);
+  return { iv, ciphertext: new Uint8Array(ciphertext) };
+}
+
+/** AES-256-GCM decrypts, throwing `CryptoIntegrityError(failure)` when authentication fails. */
+async function open(
+  key: CryptoKey,
+  aad: Uint8Array<ArrayBuffer>,
+  sealed: { readonly iv: Uint8Array<ArrayBuffer>; readonly ciphertext: Uint8Array<ArrayBuffer> },
+  failure: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  try {
+    return new Uint8Array(
+      await crypto.subtle.decrypt(aesGcmParams(sealed.iv, aad), key, sealed.ciphertext),
+    );
+  } catch {
+    throw new CryptoIntegrityError(failure);
+  }
+}
+
 async function derivePassphraseKek(
   normalizedPassphrase: string,
   salt: Uint8Array<ArrayBuffer>,
@@ -194,20 +223,43 @@ async function derivePassphraseKek(
     ["deriveKey"],
   );
   return crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      hash: "SHA-256",
-      salt,
-      iterations: PBKDF2_ITERATIONS,
-    },
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS },
     baseKey,
-    {
-      name: "AES-GCM",
-      length: 256,
-    },
+    { name: "AES-GCM", length: 256 },
     false,
     ["encrypt", "decrypt"],
   );
+}
+
+/** Encrypts a 32-byte DEK and returns the `<iv>:<ct>` tail shared by both wrapped formats. */
+async function sealDek(
+  kek: CryptoKey,
+  rawDek: Uint8Array,
+  context: BackupScopeContext,
+): Promise<string> {
+  if (rawDek.byteLength !== BACKUP_DEK_BYTES) {
+    throw new CryptoIntegrityError("Backup DEK must be exactly 32 bytes (256 bits).");
+  }
+  const { iv, ciphertext } = await seal(
+    kek,
+    buildBackupDekAad(context.backupId, context.organizationId),
+    toArrayBufferBytes(rawDek),
+  );
+  return `${encodeBase64Url(iv)}:${encodeBase64Url(ciphertext)}`;
+}
+
+/** Decodes one base64url field of a wrapped DEK, which must have exactly `byteLength` bytes. */
+function decodeWrappedField(value: string, byteLength: number): Uint8Array<ArrayBuffer> {
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = decodeBase64Url(value);
+  } catch {
+    throw new CryptoIntegrityError("Malformed base64url payload in wrapped backup DEK.");
+  }
+  if (bytes.byteLength !== byteLength) {
+    throw new CryptoIntegrityError("Invalid field length in wrapped backup DEK.");
+  }
+  return bytes;
 }
 
 /**
@@ -220,32 +272,13 @@ export async function wrapBackupDekWithOrgKey(
   context: BackupScopeContext,
   keyId: string = keyring.activeKeyId,
 ): Promise<string> {
-  assertBackupIds(context.organizationId, context.backupId);
   if (keyId !== keyring.activeKeyId) {
     throw new CryptoIntegrityError("New backups must wrap their DEK under the active key.");
   }
-  const dekBytes = toArrayBufferBytes(rawDek);
-  if (dekBytes.byteLength !== BACKUP_DEK_BYTES) {
-    throw new CryptoIntegrityError("Backup DEK must be exactly 32 bytes (256 bits).");
-  }
-
+  assertBackupIds(context.organizationId, context.backupId);
   const kek = await keyring.getFleDataKey(keyId, context.organizationId);
-  const iv = new Uint8Array(BACKUP_IV_BYTES);
-  crypto.getRandomValues(iv);
-  const aad = buildBackupDekAad(context.backupId, context.organizationId);
-
-  const ciphertextBuf = await crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv,
-      additionalData: aad,
-      tagLength: BACKUP_TAG_BYTES * 8,
-    },
-    kek,
-    dekBytes,
-  );
-
-  return `${ORG_WRAPPED_DEK_PREFIX}:${WRAPPED_DEK_VERSION}:${keyId}:${encodeBase64Url(iv)}:${encodeBase64Url(new Uint8Array(ciphertextBuf))}`;
+  const sealed = await sealDek(kek, rawDek, context);
+  return `${ORG_WRAPPED_DEK_PREFIX}:${WRAPPED_DEK_VERSION}:${keyId}:${sealed}`;
 }
 
 /**
@@ -278,45 +311,17 @@ export async function unwrapBackupDekWithOrgKey(
     throw new CryptoIntegrityError("Wrapped backup DEK references an unknown encryption key.");
   }
 
-  let iv: Uint8Array<ArrayBuffer>;
-  let ciphertext: Uint8Array<ArrayBuffer>;
-  try {
-    iv = decodeBase64Url(ivB64);
-    ciphertext = decodeBase64Url(ctB64);
-  } catch {
-    throw new CryptoIntegrityError("Malformed base64url payload in wrapped backup DEK.");
-  }
-
-  if (iv.byteLength !== BACKUP_IV_BYTES || ciphertext.byteLength !== BACKUP_DEK_CT_BYTES) {
-    throw new CryptoIntegrityError("Invalid IV or ciphertext length in wrapped backup DEK.");
-  }
-
-  const kek = await keyring.getFleDataKey(keyId, context.organizationId);
-  const aad = buildBackupDekAad(context.backupId, context.organizationId);
-
-  try {
-    const plainBuf = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: aad,
-        tagLength: BACKUP_TAG_BYTES * 8,
-      },
-      kek,
-      ciphertext,
-    );
-    const dek = new Uint8Array(plainBuf);
-    if (dek.byteLength !== BACKUP_DEK_BYTES) {
-      dek.fill(0);
-      throw new CryptoIntegrityError("Unwrapped backup DEK has invalid key length.");
-    }
-    return { dek, keyId };
-  } catch (err) {
-    if (err instanceof CryptoIntegrityError) {
-      throw err;
-    }
-    throw new CryptoIntegrityError("Org-wrapped backup DEK authentication failed.");
-  }
+  const sealed = {
+    iv: decodeWrappedField(ivB64, BACKUP_IV_BYTES),
+    ciphertext: decodeWrappedField(ctB64, BACKUP_DEK_CT_BYTES),
+  };
+  const dek = await open(
+    await keyring.getFleDataKey(keyId, context.organizationId),
+    buildBackupDekAad(context.backupId, context.organizationId),
+    sealed,
+    "Org-wrapped backup DEK authentication failed.",
+  );
+  return { dek, keyId };
 }
 
 /**
@@ -330,30 +335,13 @@ export async function wrapBackupDekWithPassphrase(
 ): Promise<string> {
   assertBackupIds(context.organizationId, context.backupId);
   const normalizedPassphrase = validatePasswordPolicy(passphrase);
-  const dekBytes = toArrayBufferBytes(rawDek);
-  if (dekBytes.byteLength !== BACKUP_DEK_BYTES) {
-    throw new CryptoIntegrityError("Backup DEK must be exactly 32 bytes (256 bits).");
-  }
-
-  const salt = new Uint8Array(BACKUP_SALT_BYTES);
-  const iv = new Uint8Array(BACKUP_IV_BYTES);
-  crypto.getRandomValues(salt);
-  crypto.getRandomValues(iv);
-
-  const kek = await derivePassphraseKek(normalizedPassphrase, salt);
-  const aad = buildBackupDekAad(context.backupId, context.organizationId);
-  const ciphertextBuf = await crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv,
-      additionalData: aad,
-      tagLength: BACKUP_TAG_BYTES * 8,
-    },
-    kek,
-    dekBytes,
+  const salt = randomBytes(BACKUP_SALT_BYTES);
+  const sealed = await sealDek(
+    await derivePassphraseKek(normalizedPassphrase, salt),
+    rawDek,
+    context,
   );
-
-  return `${PASSPHRASE_WRAPPED_DEK_PREFIX}:${WRAPPED_DEK_VERSION}:${WRAPPED_DEK_ITERATIONS_PART}:${encodeBase64Url(salt)}:${encodeBase64Url(iv)}:${encodeBase64Url(new Uint8Array(ciphertextBuf))}`;
+  return `${PASSPHRASE_WRAPPED_DEK_PREFIX}:${WRAPPED_DEK_VERSION}:${WRAPPED_DEK_ITERATIONS_PART}:${encodeBase64Url(salt)}:${sealed}`;
 }
 
 /**
@@ -390,51 +378,17 @@ export async function unwrapBackupDekWithPassphrase(
     throw new CryptoIntegrityError("Unsupported passphrase-wrapped backup DEK header.");
   }
 
-  let salt: Uint8Array<ArrayBuffer>;
-  let iv: Uint8Array<ArrayBuffer>;
-  let ciphertext: Uint8Array<ArrayBuffer>;
-  try {
-    salt = decodeBase64Url(saltB64);
-    iv = decodeBase64Url(ivB64);
-    ciphertext = decodeBase64Url(ctB64);
-  } catch {
-    throw new CryptoIntegrityError("Malformed base64url payload in passphrase-wrapped DEK.");
-  }
-
-  if (
-    salt.byteLength !== BACKUP_SALT_BYTES ||
-    iv.byteLength !== BACKUP_IV_BYTES ||
-    ciphertext.byteLength !== BACKUP_DEK_CT_BYTES
-  ) {
-    throw new CryptoIntegrityError("Invalid salt, IV, or ciphertext length in wrapped backup DEK.");
-  }
-
-  const kek = await derivePassphraseKek(normalizePassword(passphrase), salt);
-  const aad = buildBackupDekAad(context.backupId, context.organizationId);
-
-  try {
-    const plainBuf = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: aad,
-        tagLength: BACKUP_TAG_BYTES * 8,
-      },
-      kek,
-      ciphertext,
-    );
-    const dek = new Uint8Array(plainBuf);
-    if (dek.byteLength !== BACKUP_DEK_BYTES) {
-      dek.fill(0);
-      throw new CryptoIntegrityError("Unwrapped backup DEK has invalid key length.");
-    }
-    return dek;
-  } catch (err) {
-    if (err instanceof CryptoIntegrityError) {
-      throw err;
-    }
-    throw new CryptoIntegrityError("Passphrase-wrapped backup DEK authentication failed.");
-  }
+  const salt = decodeWrappedField(saltB64, BACKUP_SALT_BYTES);
+  const sealed = {
+    iv: decodeWrappedField(ivB64, BACKUP_IV_BYTES),
+    ciphertext: decodeWrappedField(ctB64, BACKUP_DEK_CT_BYTES),
+  };
+  return open(
+    await derivePassphraseKek(normalizePassword(passphrase), salt),
+    buildBackupDekAad(context.backupId, context.organizationId),
+    sealed,
+    "Passphrase-wrapped backup DEK authentication failed.",
+  );
 }
 
 /**
@@ -453,18 +407,6 @@ export async function rewrapBackupDek(
   } finally {
     dek.fill(0);
   }
-}
-
-function encodeFrame(
-  magic: Uint8Array,
-  iv: Uint8Array<ArrayBuffer>,
-  ciphertext: Uint8Array<ArrayBuffer>,
-): Uint8Array<ArrayBuffer> {
-  const frame = new Uint8Array(magic.byteLength + iv.byteLength + ciphertext.byteLength);
-  frame.set(magic, 0);
-  frame.set(iv, magic.byteLength);
-  frame.set(ciphertext, magic.byteLength + iv.byteLength);
-  return frame;
 }
 
 function decodeFrame(
@@ -487,42 +429,60 @@ function decodeFrame(
   };
 }
 
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function requireJsonObject(value: unknown, label: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new CryptoIntegrityError(`${label} must be a JSON object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
 function normalizeAndValidateManifestTables(
   tables: unknown,
 ): Record<string, BackupTableManifestEntry> {
-  if (tables === null || typeof tables !== "object" || Array.isArray(tables)) {
-    throw new CryptoIntegrityError("Backup manifest tables must be a JSON object.");
-  }
   const normalized: Record<string, BackupTableManifestEntry> = {};
-  for (const [tableName, entry] of Object.entries(tables as Record<string, unknown>)) {
+  for (const [tableName, entry] of Object.entries(
+    requireJsonObject(tables, "Backup manifest tables"),
+  )) {
     if (tableName.trim().length === 0) {
       throw new CryptoIntegrityError("Backup manifest contains an empty table name.");
     }
-    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new CryptoIntegrityError("Backup manifest table entry must be an object.");
-    }
-    const rec = entry as Record<string, unknown>;
-    const expectedChunkCount = rec.expectedChunkCount;
-    const rowCount = rec.rowCount;
-    if (
-      typeof expectedChunkCount !== "number" ||
-      !Number.isSafeInteger(expectedChunkCount) ||
-      expectedChunkCount < 0
-    ) {
+    const { expectedChunkCount, rowCount } = requireJsonObject(
+      entry,
+      "Backup manifest table entry",
+    );
+    if (!isNonNegativeInteger(expectedChunkCount)) {
       throw new CryptoIntegrityError(
         "Backup manifest expectedChunkCount must be a non-negative integer.",
       );
     }
-    if (
-      rowCount !== undefined &&
-      (typeof rowCount !== "number" || !Number.isSafeInteger(rowCount) || rowCount < 0)
-    ) {
+    if (rowCount !== undefined && !isNonNegativeInteger(rowCount)) {
       throw new CryptoIntegrityError("Backup manifest rowCount must be a non-negative integer.");
     }
     normalized[tableName] =
       rowCount === undefined ? { expectedChunkCount } : { expectedChunkCount, rowCount };
   }
   return normalized;
+}
+
+function buildManifest(
+  scope: BackupScopeContext,
+  tables: unknown,
+  createdAt: unknown,
+): BackupArchiveManifest {
+  if (createdAt !== undefined && !isNonNegativeInteger(createdAt)) {
+    throw new CryptoIntegrityError("Backup manifest createdAt must be a non-negative integer.");
+  }
+  return {
+    version: BACKUP_MANIFEST_SCHEMA_VERSION,
+    backupId: scope.backupId,
+    organizationId: scope.organizationId,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    tables: normalizeAndValidateManifestTables(tables),
+  };
 }
 
 /**
@@ -555,9 +515,9 @@ export async function decryptBackupManifest(
  * - Manifest AAD: `["backup-manifest-v1", backupId, organizationId]`
  * - Chunk AAD: `["backup-v1", backupId, tableName, chunkSeq, isFinalChunk]`
  *
- * `decryptTableChunks` requires `expectedChunkCount` (from the authenticated manifest) so
- * deleting all chunks of a non-empty table, reordering, truncating, duplicating, or swapping
- * chunks always throws `CryptoIntegrityError`.
+ * The chunk AAD makes reordering, truncating, duplicating, or swapping chunks throw
+ * `CryptoIntegrityError`. Readers must also compare the number of chunks with the authenticated
+ * manifest's `expectedChunkCount`, which is what detects deleting every chunk of a table.
  */
 export async function createBackupArchiveCrypto(
   options: CreateBackupArchiveCryptoOptions,
@@ -566,260 +526,35 @@ export async function createBackupArchiveCrypto(
   assertBackupIds(organizationId, backupId);
   const scope: BackupScopeContext = { organizationId, backupId };
 
-  let wrappedDek: string;
-  let encKeyVersion: string;
-  let rawDekBytes: Uint8Array<ArrayBuffer>;
-
-  if (options.passphrase !== undefined) {
-    if (options.wrappedDek === undefined) {
-      rawDekBytes = new Uint8Array(BACKUP_DEK_BYTES);
-      crypto.getRandomValues(rawDekBytes);
-      try {
-        wrappedDek = await wrapBackupDekWithPassphrase(rawDekBytes, options.passphrase, scope);
-      } catch (err) {
-        rawDekBytes.fill(0);
-        throw err;
-      }
-      encKeyVersion = "passphrase";
+  // Reopens the archive when a wrapped DEK is given, otherwise wraps a fresh random DEK.
+  let wrappedDek = options.wrappedDek;
+  let encKeyVersion = "passphrase";
+  let rawDek: Uint8Array<ArrayBuffer>;
+  if (wrappedDek === undefined) {
+    rawDek = randomBytes(BACKUP_DEK_BYTES);
+    if (options.passphrase !== undefined) {
+      wrappedDek = await wrapBackupDekWithPassphrase(rawDek, options.passphrase, scope);
     } else {
-      wrappedDek = options.wrappedDek;
-      rawDekBytes = await unwrapBackupDekWithPassphrase(wrappedDek, options.passphrase, scope);
-      encKeyVersion = "passphrase";
+      const { keyring, keyId = keyring.activeKeyId } = options;
+      wrappedDek = await wrapBackupDekWithOrgKey(keyring, rawDek, scope, keyId);
+      encKeyVersion = keyId;
     }
+  } else if (options.passphrase !== undefined) {
+    rawDek = await unwrapBackupDekWithPassphrase(wrappedDek, options.passphrase, scope);
   } else {
-    const { keyring } = options;
-    if (options.wrappedDek === undefined) {
-      const requestedKeyId = options.keyId ?? keyring.activeKeyId;
-      if (requestedKeyId !== keyring.activeKeyId) {
-        throw new CryptoIntegrityError("New backups must wrap their DEK under the active key.");
-      }
-      rawDekBytes = new Uint8Array(BACKUP_DEK_BYTES);
-      crypto.getRandomValues(rawDekBytes);
-      try {
-        wrappedDek = await wrapBackupDekWithOrgKey(keyring, rawDekBytes, scope, requestedKeyId);
-      } catch (err) {
-        rawDekBytes.fill(0);
-        throw err;
-      }
-      encKeyVersion = requestedKeyId;
-    } else {
-      wrappedDek = options.wrappedDek;
-      const unwrapped = await unwrapBackupDekWithOrgKey(keyring, wrappedDek, scope);
-      rawDekBytes = unwrapped.dek;
-      encKeyVersion = unwrapped.keyId;
-    }
+    const unwrapped = await unwrapBackupDekWithOrgKey(options.keyring, wrappedDek, scope);
+    rawDek = unwrapped.dek;
+    encKeyVersion = unwrapped.keyId;
   }
 
   let dekKey: CryptoKey;
   try {
-    dekKey = await crypto.subtle.importKey("raw", rawDekBytes, { name: "AES-GCM" }, false, [
+    dekKey = await crypto.subtle.importKey("raw", rawDek, { name: "AES-GCM" }, false, [
       "encrypt",
       "decrypt",
     ]);
   } finally {
-    rawDekBytes.fill(0);
-  }
-
-  async function encryptChunk(
-    chunk: Uint8Array | string,
-    meta: BackupChunkMeta,
-  ): Promise<Uint8Array<ArrayBuffer>> {
-    const aad = buildBackupChunkAad(backupId, meta);
-    const plaintext = typeof chunk === "string" ? utf8Encode(chunk) : toArrayBufferBytes(chunk);
-    const iv = new Uint8Array(BACKUP_IV_BYTES);
-    crypto.getRandomValues(iv);
-
-    const ciphertextBuf = await crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: aad,
-        tagLength: BACKUP_TAG_BYTES * 8,
-      },
-      dekKey,
-      plaintext,
-    );
-    return encodeFrame(BACKUP_CHUNK_MAGIC, iv, new Uint8Array(ciphertextBuf));
-  }
-
-  async function decryptChunk(
-    encryptedChunk: Uint8Array,
-    meta: BackupChunkMeta,
-  ): Promise<Uint8Array<ArrayBuffer>> {
-    const aad = buildBackupChunkAad(backupId, meta);
-    const { iv, ciphertext } = decodeFrame(encryptedChunk, BACKUP_CHUNK_MAGIC, "chunk");
-
-    try {
-      const plaintextBuf = await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv,
-          additionalData: aad,
-          tagLength: BACKUP_TAG_BYTES * 8,
-        },
-        dekKey,
-        ciphertext,
-      );
-      return new Uint8Array(plaintextBuf);
-    } catch {
-      throw new CryptoIntegrityError(
-        "Encrypted backup chunk authentication failed (reordered, truncated, or tampered).",
-      );
-    }
-  }
-
-  async function decryptChunkText(
-    encryptedChunk: Uint8Array,
-    meta: BackupChunkMeta,
-  ): Promise<string> {
-    const bytes = await decryptChunk(encryptedChunk, meta);
-    try {
-      return utf8Decode(bytes);
-    } catch {
-      throw new CryptoIntegrityError("Decrypted backup chunk is not valid UTF-8.");
-    }
-  }
-
-  async function encryptTableChunks(
-    tableName: string,
-    chunks: readonly (Uint8Array | string)[],
-  ): Promise<Uint8Array<ArrayBuffer>[]> {
-    if (typeof tableName !== "string" || tableName.trim().length === 0) {
-      throw new CryptoIntegrityError("Backup tableName must be a non-empty string.");
-    }
-    const out: Uint8Array<ArrayBuffer>[] = [];
-    for (let i = 0; i < chunks.length; i++) {
-      out.push(
-        await encryptChunk(chunks[i]!, {
-          tableName,
-          chunkSeq: i,
-          isFinalChunk: i === chunks.length - 1,
-        }),
-      );
-    }
-    return out;
-  }
-
-  async function decryptTableChunks(
-    tableName: string,
-    encryptedChunks: readonly Uint8Array[],
-    expectedChunkCount: number,
-  ): Promise<Uint8Array<ArrayBuffer>[]> {
-    if (typeof tableName !== "string" || tableName.trim().length === 0) {
-      throw new CryptoIntegrityError("Backup tableName must be a non-empty string.");
-    }
-    if (!Number.isSafeInteger(expectedChunkCount) || expectedChunkCount < 0) {
-      throw new CryptoIntegrityError("Backup expectedChunkCount must be a non-negative integer.");
-    }
-    if (encryptedChunks.length !== expectedChunkCount) {
-      throw new CryptoIntegrityError(
-        "Backup table chunk count does not match authenticated expectedChunkCount.",
-      );
-    }
-    const out: Uint8Array<ArrayBuffer>[] = [];
-    for (let i = 0; i < encryptedChunks.length; i++) {
-      out.push(
-        await decryptChunk(encryptedChunks[i]!, {
-          tableName,
-          chunkSeq: i,
-          isFinalChunk: i === encryptedChunks.length - 1,
-        }),
-      );
-    }
-    return out;
-  }
-
-  async function encryptManifest(
-    tables: Readonly<Record<string, BackupTableManifestEntry>>,
-    manifestOptions?: { readonly createdAt?: number },
-  ): Promise<Uint8Array<ArrayBuffer>> {
-    const normalizedTables = normalizeAndValidateManifestTables(tables);
-    const createdAt = manifestOptions?.createdAt;
-    if (
-      createdAt !== undefined &&
-      (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0)
-    ) {
-      throw new CryptoIntegrityError("Backup manifest createdAt must be a non-negative integer.");
-    }
-
-    const manifestPayload: BackupArchiveManifest = {
-      version: BACKUP_MANIFEST_SCHEMA_VERSION,
-      backupId,
-      organizationId,
-      ...(createdAt !== undefined ? { createdAt } : {}),
-      tables: normalizedTables,
-    };
-
-    const aad = buildBackupManifestAad(backupId, organizationId);
-    const iv = new Uint8Array(BACKUP_IV_BYTES);
-    crypto.getRandomValues(iv);
-    const ciphertextBuf = await crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: aad,
-        tagLength: BACKUP_TAG_BYTES * 8,
-      },
-      dekKey,
-      utf8Encode(JSON.stringify(manifestPayload)),
-    );
-    return encodeFrame(BACKUP_MANIFEST_MAGIC, iv, new Uint8Array(ciphertextBuf));
-  }
-
-  async function decryptManifest(encryptedManifest: Uint8Array): Promise<BackupArchiveManifest> {
-    const aad = buildBackupManifestAad(backupId, organizationId);
-    const { iv, ciphertext } = decodeFrame(encryptedManifest, BACKUP_MANIFEST_MAGIC, "manifest");
-
-    let plainBuf: ArrayBuffer;
-    try {
-      plainBuf = await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv,
-          additionalData: aad,
-          tagLength: BACKUP_TAG_BYTES * 8,
-        },
-        dekKey,
-        ciphertext,
-      );
-    } catch {
-      throw new CryptoIntegrityError("Encrypted backup manifest authentication failed.");
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(utf8Decode(new Uint8Array(plainBuf)));
-    } catch {
-      throw new CryptoIntegrityError("Decrypted backup manifest is not valid JSON.");
-    }
-
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new CryptoIntegrityError("Decrypted backup manifest must be an object.");
-    }
-    const rec = parsed as Record<string, unknown>;
-    if (
-      rec.version !== BACKUP_MANIFEST_SCHEMA_VERSION ||
-      rec.backupId !== backupId ||
-      rec.organizationId !== organizationId
-    ) {
-      throw new CryptoIntegrityError("Decrypted backup manifest identity or version mismatch.");
-    }
-    const createdAt = rec.createdAt;
-    if (
-      createdAt !== undefined &&
-      (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt < 0)
-    ) {
-      throw new CryptoIntegrityError("Decrypted backup manifest has invalid createdAt.");
-    }
-    const tables = normalizeAndValidateManifestTables(rec.tables);
-
-    return {
-      version: 1,
-      backupId,
-      organizationId,
-      ...(createdAt !== undefined ? { createdAt } : {}),
-      tables,
-    };
+    rawDek.fill(0);
   }
 
   return {
@@ -827,12 +562,56 @@ export async function createBackupArchiveCrypto(
     backupId,
     wrappedDek,
     encKeyVersion,
-    encryptChunk,
-    decryptChunk,
-    decryptChunkText,
-    encryptTableChunks,
-    decryptTableChunks,
-    encryptBackupManifest: encryptManifest,
-    decryptBackupManifest: decryptManifest,
+
+    async encryptChunk(chunk, meta) {
+      const { iv, ciphertext } = await seal(
+        dekKey,
+        buildBackupChunkAad(backupId, meta),
+        typeof chunk === "string" ? utf8Encode(chunk) : toArrayBufferBytes(chunk),
+      );
+      return concatBytes(BACKUP_CHUNK_MAGIC, iv, ciphertext);
+    },
+
+    async decryptChunk(encryptedChunk, meta) {
+      return open(
+        dekKey,
+        buildBackupChunkAad(backupId, meta),
+        decodeFrame(encryptedChunk, BACKUP_CHUNK_MAGIC, "chunk"),
+        "Encrypted backup chunk authentication failed (reordered, truncated, or tampered).",
+      );
+    },
+
+    async encryptBackupManifest(tables, manifestOptions) {
+      const { iv, ciphertext } = await seal(
+        dekKey,
+        buildBackupManifestAad(backupId, organizationId),
+        utf8Encode(JSON.stringify(buildManifest(scope, tables, manifestOptions?.createdAt))),
+      );
+      return concatBytes(BACKUP_MANIFEST_MAGIC, iv, ciphertext);
+    },
+
+    async decryptBackupManifest(encryptedManifest) {
+      const plaintext = await open(
+        dekKey,
+        buildBackupManifestAad(backupId, organizationId),
+        decodeFrame(encryptedManifest, BACKUP_MANIFEST_MAGIC, "manifest"),
+        "Encrypted backup manifest authentication failed.",
+      );
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(utf8Decode(plaintext));
+      } catch {
+        throw new CryptoIntegrityError("Decrypted backup manifest is not valid JSON.");
+      }
+      const manifest = requireJsonObject(parsed, "Decrypted backup manifest");
+      if (
+        manifest.version !== BACKUP_MANIFEST_SCHEMA_VERSION ||
+        manifest.backupId !== backupId ||
+        manifest.organizationId !== organizationId
+      ) {
+        throw new CryptoIntegrityError("Decrypted backup manifest identity or version mismatch.");
+      }
+      return buildManifest(scope, manifest.tables, manifest.createdAt);
+    },
   };
 }

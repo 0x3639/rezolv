@@ -6,28 +6,23 @@ import ticketSlaKernel from "../../src/core/generated/ticket_sla.mjs";
 import {
   aadEquals,
   AdapterValidationError,
-  addBusinessMinutes,
-  addBusinessMinutesFast,
   addBusinessMinutesZoned,
   allowsAutoReply,
   apiScopesToAuthzScopes,
   applySnooze,
   applyWake,
   assertNat,
-  assertU32,
   AUTHZ_OPS,
   AUTHZ_ROLES,
   authorize,
   AUTO_SUBMITTED_HEADERS,
   BEND_NAT_MAX,
   buildThreadReferences,
-  businessMinutesBetween,
   canDecryptWithKeyring,
   canManageMember,
   checkDestination,
   checkDualAuth,
   checkFleWrite,
-  checkHost,
   chunkD1Params,
   claimSingleUseToken,
   classifyInboundMail,
@@ -44,17 +39,13 @@ import {
   getRoleRank,
   IdCanonicalizer,
   intersectRoles,
-  ipv4FromHextets,
   isBlockedIpv4,
   isBlockedIpv6,
   isFleEncryptedColumn,
   isInboxAllowed,
   isKeyInRing,
-  isNonPublicIpv4,
   isOpenForCounts,
   isRfc3834Automated,
-  isRuleExecuted,
-  isScheduleOpen,
   isSessionValid,
   matchesQueue,
   MAX_ACTIVE_KEYS,
@@ -67,6 +58,7 @@ import {
   MAX_REFERENCES,
   MAX_RULE_RUNS,
   MAX_RULES,
+  maxReachableBusinessMinutes,
   planCustomerMerge,
   planSafeIdentityDelete,
   planTicketErasure,
@@ -76,13 +68,10 @@ import {
   projectDsarAttachments,
   projectDsarCustomer,
   QUEUE_KINDS,
-  queueCountIncrement,
   redactOutboundJobs,
   rotatePrimaryIdentity,
   scopePermitsOp,
-  SESSION_EVENTS,
   stepMailDelivery,
-  stepSession,
   stripTrailingDots,
   TICKET_LIFECYCLE_STATUSES,
   toBendList,
@@ -107,7 +96,6 @@ import {
   type QueueTicketView,
   type TicketLifecycleStatus,
   type TicketSlaState,
-  type WeekSchedule,
 } from "../../src/core/adapters";
 
 const FC_SEED = process.env.FC_SEED ? Number.parseInt(process.env.FC_SEED, 10) : undefined;
@@ -436,11 +424,7 @@ describe("Tier 1 Adapter 1 — authz (Tenant, Inbox, Scopes, RBAC, Dual-Auth, To
     expect(isSessionValid(active)).toBe(true);
     expect(isSessionValid({ ...active, userDisabled: true })).toBe(false);
     expect(isSessionValid({ ...active, memberDisabled: true })).toBe(false);
-    for (const ev of SESSION_EVENTS) {
-      const next = stepSession(active, ev);
-      expect(next.state).toBe("invalidated");
-      expect(isSessionValid(next)).toBe(false);
-    }
+    expect(isSessionValid({ state: "invalidated", gen: 2 })).toBe(false);
   });
 });
 
@@ -554,76 +538,57 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
     );
   });
 
-  it("proves 100% parity between addBusinessMinutesFast, addBusinessMinutes, and raw ticket_sla.mjs kernel across fast-check schedules", () => {
-    const scheduleArb: fc.Arbitrary<WeekSchedule> = fc
-      .tuple(
-        fc.integer({ min: 1, max: 0x7f }),
-        fc.integer({ min: 0, max: 1439 }),
-        fc.integer({ min: 1, max: 1440 }),
-      )
-      .filter(([, start, end]) => end > start)
-      .map(([dayMask, openStartMin, openEndMin]) => ({ dayMask, openStartMin, openEndMin }));
-
-    // G2-M11: direct parity against raw Bend 2 generated kernel (`ticketSlaKernel.add_business_minutes`)
+  it("proves addBusinessMinutesZoned equals the raw ticket_sla.mjs kernel on weekly UTC schedules (law business_hours_monotonic)", () => {
     fc.assert(
       fc.property(
-        scheduleArb,
+        fc
+          .tuple(
+            fc.integer({ min: 1, max: 0x7f }),
+            fc.integer({ min: 0, max: 1439 }),
+            fc.integer({ min: 1, max: 1440 }),
+          )
+          .filter(([, start, end]) => end > start),
         fc.integer({ min: 0, max: 50_000 }),
-        fc.integer({ min: 0, max: 2_500 }),
-        fc.integer({ min: 0, max: 15_000 }),
-        (schedule, startMin, budgetMinutes, maxScanSteps) => {
-          const bendSched = {
-            $: "Sched" as const,
-            day_mask: schedule.dayMask,
-            open_start_min: schedule.openStartMin,
-            open_end_min: schedule.openEndMin,
-          };
-          const rawKernelOut = ticketSlaKernel.add_business_minutes(
-            maxScanSteps,
-            budgetMinutes,
-            bendSched,
-            startMin,
+        fc.integer({ min: 1, max: 2_500 }),
+        ([dayMask, startMinute, endMinute], startMin, seedBudget) => {
+          // At most 10 open weeks, so the minute-by-minute kernel stays fast on narrow schedules.
+          const openDays = [0, 1, 2, 3, 4, 5, 6].filter((d) => ((dayMask >>> d) & 1) === 1);
+          const weekly = openDays.length * (endMinute - startMinute);
+          const budget = Math.min(seedBudget, weekly * 10);
+          const kernelDeadline = (minutes: number): number =>
+            ticketSlaKernel.add_business_minutes(
+              12 * 10_080,
+              minutes,
+              {
+                $: "Sched",
+                day_mask: dayMask,
+                open_start_min: startMinute,
+                open_end_min: endMinute,
+              },
+              startMin,
+            );
+          // The kernel names the last open minute itself, the engine the instant it ends; and the
+          // kernel's epoch week starts on 1970-01-01, a Thursday (4).
+          const engineDeadline = addBusinessMinutesZoned(
+            {
+              timeZone: "UTC",
+              days: openDays.map((d) => ({
+                dayOfWeek: ((d + 4) % 7) as 0 | 1 | 2 | 3 | 4 | 5 | 6,
+                enabled: true,
+                startMinute,
+                endMinute,
+              })),
+            },
+            (startMin + 1) * 60_000,
+            budget,
           );
-          const viaFast = addBusinessMinutesFast(schedule, startMin, budgetMinutes, maxScanSteps);
-          const viaAdapter = addBusinessMinutes(schedule, startMin, budgetMinutes, maxScanSteps);
-          expect(viaFast).toBe(rawKernelOut);
-          expect(viaAdapter).toBe(rawKernelOut);
-          expect(viaFast).toBeGreaterThanOrEqual(startMin);
-        },
-      ),
-      fcParams(200),
-    );
-
-    // Multi-week algebraic skip parity (up to 40,000 open minutes)
-    fc.assert(
-      fc.property(
-        scheduleArb,
-        fc.integer({ min: 0, max: 100_000 }),
-        fc.integer({ min: 0, max: 40_000 }),
-        (schedule, startMin, budgetMinutes) => {
-          const viaBend = addBusinessMinutes(schedule, startMin, budgetMinutes);
-          const viaFast = addBusinessMinutesFast(schedule, startMin, budgetMinutes);
-          expect(viaFast).toBe(viaBend);
-          expect(viaFast).toBeGreaterThanOrEqual(startMin);
-
-          const nextFast = addBusinessMinutesFast(schedule, startMin, budgetMinutes + 1);
-          expect(nextFast).toBeGreaterThanOrEqual(viaFast);
-          if (budgetMinutes > 0) {
-            expect(isScheduleOpen(schedule, viaFast)).toBe(true);
-          }
+          expect(engineDeadline).toBe((kernelDeadline(budget) + 1) * 60_000);
+          expect(kernelDeadline(budget)).toBeGreaterThan(startMin);
+          expect(kernelDeadline(budget + 1)).toBeGreaterThan(kernelDeadline(budget));
         },
       ),
       fcParams(300),
     );
-
-    const emptySched: WeekSchedule = { dayMask: 0, openStartMin: 540, openEndMin: 1020 };
-    expect(addBusinessMinutes(emptySched, 1000, 30, 50)).toBe(1050);
-    expect(addBusinessMinutesFast(emptySched, 1000, 30, 50)).toBe(1050);
-    expect(addBusinessMinutes(emptySched, 1000, 0)).toBe(1000);
-    expect(addBusinessMinutesFast(emptySched, 1000, 0)).toBe(1000);
-
-    const mF: WeekSchedule = { dayMask: 0b0011111, openStartMin: 540, openEndMin: 1020 };
-    expect(addBusinessMinutesFast(mF, 0, 500, 120)).toBe(addBusinessMinutes(mF, 0, 500, 120));
   });
 
   it("verifies G2-M8 IANA-zoned business hours (DST spring-forward/fall-back, overnight shifts, holidays & 525,600-min ceiling)", () => {
@@ -647,7 +612,6 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
     const friStart = Date.parse("2026-03-06T21:00:00Z");
     const deadline = addBusinessMinutesZoned(nyBusiness, friStart, 120);
     expect(new Date(deadline).toISOString()).toBe("2026-03-10T14:00:00.000Z");
-    expect(businessMinutesBetween(nyBusiness, friStart, deadline)).toBe(120);
 
     // DST spring-forward Sunday 2026-03-08 (02:00 jumps to 03:00) on 24h schedule: 01:30 EST -> +60m = 03:30 EDT (07:30Z)
     const ny24x7: BusinessHoursSchedule = {
@@ -662,13 +626,11 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
     const springStart = Date.parse("2026-03-08T06:30:00Z"); // 01:30 EST
     const springEnd = addBusinessMinutesZoned(ny24x7, springStart, 60);
     expect(new Date(springEnd).toISOString()).toBe("2026-03-08T07:30:00.000Z");
-    expect(businessMinutesBetween(ny24x7, springStart, springEnd)).toBe(60);
 
     // DST fall-back Sunday 2026-11-01 (02:00 repeats as 01:00 EST): 00:30 EDT (04:30Z) + 120m = 01:30 EST (06:30Z)
     const fallStart = Date.parse("2026-11-01T04:30:00Z");
     const fallEnd = addBusinessMinutesZoned(ny24x7, fallStart, 120);
     expect(new Date(fallEnd).toISOString()).toBe("2026-11-01T06:30:00.000Z");
-    expect(businessMinutesBetween(ny24x7, fallStart, fallEnd)).toBe(120);
 
     // Overnight shift crossing midnight (22:00-02:00 UTC Mon)
     const overnight: BusinessHoursSchedule = {
@@ -678,12 +640,12 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
     const monNight = Date.parse("2026-01-05T23:00:00Z"); // Monday 23:00 UTC
     const tueMorning = addBusinessMinutesZoned(overnight, monNight, 120);
     expect(new Date(tueMorning).toISOString()).toBe("2026-01-06T01:00:00.000Z");
-    expect(businessMinutesBetween(overnight, monNight, tueMorning)).toBe(120);
 
-    // Large multi-week round-trip up to 525,600 minutes
+    // Large multi-week span: 525,600 open minutes of a 24/7 schedule are exactly as many minutes
     const yearStart = Date.parse("2026-01-01T00:00:00Z");
-    const yearEnd = addBusinessMinutesZoned(ny24x7, yearStart, MAX_BUSINESS_MINUTES);
-    expect(businessMinutesBetween(ny24x7, yearStart, yearEnd)).toBe(MAX_BUSINESS_MINUTES);
+    expect(addBusinessMinutesZoned(ny24x7, yearStart, MAX_BUSINESS_MINUTES)).toBe(
+      yearStart + MAX_BUSINESS_MINUTES * 60_000,
+    );
 
     // Fail-closed: empty schedule, invalid timezone, budget > 525,600, or horizon exhaustion throws AdapterValidationError (never wall-clock fallback)
     expect(() =>
@@ -707,6 +669,39 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
     expect(() => addBusinessMinutesZoned(sparseSched, yearStart, 10_000)).toThrow(
       AdapterValidationError,
     );
+  });
+
+  it("always reaches maxReachableBusinessMinutes, whatever the start date, holidays and DST", () => {
+    const sundayShift = (startMinute: number, holidays: string[] = []): BusinessHoursSchedule => ({
+      timeZone: "America/New_York",
+      days: [{ dayOfWeek: 0, enabled: true, startMinute, endMinute: startMinute + 60 }],
+      holidays,
+    });
+    const thousandSundays = Array.from({ length: 1_000 }, (_, week) =>
+      new Date(Date.UTC(2026, 0, 4 + week * 7)).toISOString().slice(0, 10),
+    );
+    const schedules = [
+      sundayShift(540),
+      // 02:00-03:00 does not exist on the spring-forward Sunday.
+      sundayShift(120),
+      sundayShift(120, thousandSundays),
+    ];
+    for (const schedule of schedules) {
+      const reachable = maxReachableBusinessMinutes(schedule);
+      expect(reachable).toBeGreaterThan(0);
+      for (const start of ["2026-01-01", "2031-07-04", "2045-12-31"]) {
+        const deadline = addBusinessMinutesZoned(schedule, Date.parse(start), reachable);
+        // Deadlines are handed to the kernel as U32 seconds.
+        expect(deadline / 1_000).toBeLessThan(U32_MAX);
+      }
+    }
+    expect(maxReachableBusinessMinutes({ timeZone: "UTC", days: [] })).toBe(0);
+    expect(
+      maxReachableBusinessMinutes({
+        timeZone: "UTC",
+        days: [{ dayOfWeek: 1, enabled: true, startMinute: 540, endMinute: 1_020 }],
+      }),
+    ).toBe(MAX_BUSINESS_MINUTES);
   });
 
   it("matches a minute-by-minute brute-force oracle across midnight-boundary & unusual DST timezones (G2-M8)", () => {
@@ -760,25 +755,6 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
       );
     };
 
-    const bruteBetween = (sched: BusinessHoursSchedule, startMs: number, endMs: number): number => {
-      const fmt = new Intl.DateTimeFormat("en-US", {
-        timeZone: sched.timeZone,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hourCycle: "h23",
-      });
-      let count = 0;
-      for (let t = startMs; t < endMs; t += 60_000) {
-        if (isLocalMinuteOpen(fmt, sched, t)) {
-          count += 1;
-        }
-      }
-      return count;
-    };
-
     const bruteAdd = (sched: BusinessHoursSchedule, startMs: number, budget: number): number => {
       const fmt = new Intl.DateTimeFormat("en-US", {
         timeZone: sched.timeZone,
@@ -823,29 +799,22 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
 
       // 24x7 schedule across a 24h wall window MUST equal exact 1,440 wall minutes!
       const s24 = make24x7(c.tz);
-      expect(businessMinutesBetween(s24, startMs, endMs), `24x7 between (${c.tz})`).toBe(1_440);
       expect(addBusinessMinutesZoned(s24, startMs, c.budget), `24x7 add (${c.tz})`).toBe(endMs);
 
       // Daytime 09:00-17:00 schedule matches brute-force oracle minute-for-minute
       const sWork = makeWorkday(c.tz);
-      const expectedBetween = bruteBetween(sWork, startMs, endMs);
-      expect(businessMinutesBetween(sWork, startMs, endMs), `work between (${c.tz})`).toBe(
-        expectedBetween,
-      );
       expect(addBusinessMinutesZoned(sWork, startMs, 300), `work add (${c.tz})`).toBe(
         bruteAdd(sWork, startMs, 300),
       );
     }
   });
 
-  it("enforces automation rule deduplication and independent-spec queue/count parity with snooze & inbox exclusion", () => {
+  it("enforces automation rule deduplication and independent-spec queue parity with snooze & inbox exclusion", () => {
     const runs = [
       { eventKey: "ev_1", ruleId: "rule_a" },
       { eventKey: "ev_1", ruleId: "rule_c" },
       { eventKey: "ev_2", ruleId: "rule_b" },
     ];
-    expect(isRuleExecuted(runs, "ev_1", "rule_a")).toBe(true);
-    expect(isRuleExecuted(runs, "ev_1", "rule_b")).toBe(false);
     expect(filterUnexecutedRules(["rule_a", "rule_b", "rule_c", "rule_d"], runs, "ev_1")).toEqual([
       "rule_b",
       "rule_d",
@@ -871,14 +840,13 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
           expect(actual).toEqual(expected);
           for (const rid of executedForEvent) {
             expect(actual).not.toContain(rid);
-            expect(isRuleExecuted(executedRuns, targetEvent, rid)).toBe(true);
           }
         },
       ),
       fcParams(200),
     );
 
-    // G2-M11: compare matchesQueue & queueCountIncrement against INDEPENDENT TS reference spec
+    // G2-M11: compare matchesQueue against INDEPENDENT TS reference spec
     fc.assert(
       fc.property(
         queueArb,
@@ -899,9 +867,7 @@ describe("Tier 1 Adapter 2 — ticket-sla (Lifecycle, Snooze, Business Hours, DS
           };
           const refMatched = referenceMatchesQueue(queue, view, "usr_1");
           const matched = matchesQueue(queue, view, "usr_1");
-          const inc = queueCountIncrement(queue, view, "usr_1");
           expect(matched).toBe(refMatched);
-          expect(inc).toBe(refMatched ? 1 : 0);
 
           if (isSnoozed || !inboxAllowed) {
             expect(matched).toBe(false);
@@ -1239,7 +1205,6 @@ describe("Tier 1 Adapter 5 — ssrf (RFC 6890/9637 IPv4/IPv6, Transitional, Trai
       { a: 255, b: 255, c: 255, d: 255 },
     ];
     for (const ip of blockedV4Samples) {
-      expect(isNonPublicIpv4(ip)).toBe(true);
       expect(isBlockedIpv4(ip, false)).toBe(true);
       expect(checkDestination("https", { kind: "ipv4", ip }, false)).toBe("rejected");
     }
@@ -1264,7 +1229,7 @@ describe("Tier 1 Adapter 5 — ssrf (RFC 6890/9637 IPv4/IPv6, Transitional, Trai
       { a: 198, b: 20, c: 0, d: 1 },
     ];
     for (const ip of publicV4Samples) {
-      expect(isNonPublicIpv4(ip)).toBe(false);
+      expect(isBlockedIpv4(ip, false)).toBe(false);
       expect(checkDestination("https", { kind: "ipv4", ip }, false)).toBe("allowed");
       expect(checkDestination("http", { kind: "ipv4", ip }, false)).toBe("rejected");
       expect(checkDestination("other", { kind: "ipv4", ip }, true)).toBe("rejected");
@@ -1304,29 +1269,18 @@ describe("Tier 1 Adapter 5 — ssrf (RFC 6890/9637 IPv4/IPv6, Transitional, Trai
 
     expect(isBlockedIpv6([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], false)).toBe(false);
 
-    expect(ipv4FromHextets(0xa9fe, 0xa9fe)).toEqual({ a: 169, b: 254, c: 169, d: 254 });
-    expect(
-      checkHost(
-        {
-          kind: "domain",
-          isLocalhostOrLocal: false,
-          isCloudMetadataHost: true,
-          matchesSelfHost: false,
-        },
-        true,
-      ),
-    ).toBe("rejected");
-    expect(
-      checkHost(
-        {
-          kind: "domain",
-          isLocalhostOrLocal: false,
-          isCloudMetadataHost: false,
-          matchesSelfHost: true,
-        },
-        true,
-      ),
-    ).toBe("rejected");
+    for (const [isCloudMetadataHost, matchesSelfHost] of [
+      [true, false],
+      [false, true],
+    ] as const) {
+      expect(
+        checkDestination(
+          "https",
+          { kind: "domain", isLocalhostOrLocal: false, isCloudMetadataHost, matchesSelfHost },
+          true,
+        ),
+      ).toBe("rejected");
+    }
   });
 
   it("fuzzes stripTrailingDots idempotence and classifyRedirectPath safety invariants", () => {
@@ -1767,12 +1721,6 @@ describe("Tier 1 Adapter 7 — crypto-fle (Canonical Column Inventory, 6-Field A
 
 describe("Adversarial Fail-Closed Zod & Marshal Boundary Tests (AdapterValidationError)", () => {
   it("rejects numeric overflow, NaN, Infinity, floats, and negative values", () => {
-    expect(() => assertU32(-1)).toThrow(AdapterValidationError);
-    expect(() => assertU32(U32_MAX + 1)).toThrow(AdapterValidationError);
-    expect(() => assertU32(Number.NaN)).toThrow(AdapterValidationError);
-    expect(() => assertU32(Number.POSITIVE_INFINITY)).toThrow(AdapterValidationError);
-    expect(() => assertU32(1.5)).toThrow(AdapterValidationError);
-
     expect(() => assertNat(-1)).toThrow(AdapterValidationError);
     expect(() => assertNat(BEND_NAT_MAX + 1)).toThrow(AdapterValidationError);
     expect(() => assertNat(Number.NaN)).toThrow(AdapterValidationError);
@@ -1798,18 +1746,16 @@ describe("Adversarial Fail-Closed Zod & Marshal Boundary Tests (AdapterValidatio
       AdapterValidationError,
     );
 
-    expect(() => isScheduleOpen({ dayMask: 128, openStartMin: 0, openEndMin: 60 }, 0)).toThrow(
-      AdapterValidationError,
-    );
-    expect(() => isScheduleOpen({ dayMask: 1, openStartMin: 0, openEndMin: 1441 }, 0)).toThrow(
-      AdapterValidationError,
-    );
-    expect(() =>
-      addBusinessMinutes({ dayMask: 0, openStartMin: 540, openEndMin: 1020 }, 0, 30),
-    ).toThrow(AdapterValidationError);
-    expect(() =>
-      addBusinessMinutesFast({ dayMask: 127, openStartMin: 0, openEndMin: 1440 }, 0, -1),
-    ).toThrow(AdapterValidationError);
+    const schedule = (day: object): BusinessHoursSchedule => ({
+      timeZone: "UTC",
+      days: [{ dayOfWeek: 1, enabled: true, startMinute: 540, endMinute: 1_020, ...day }],
+    });
+    for (const badDay of [{ dayOfWeek: 7 }, { endMinute: 1_441 }, { startMinute: -1 }]) {
+      expect(() => addBusinessMinutesZoned(schedule(badDay), 0, 30)).toThrow(
+        AdapterValidationError,
+      );
+    }
+    expect(() => addBusinessMinutesZoned(schedule({}), 0, -1)).toThrow(AdapterValidationError);
   });
 
   it("rejects oversized arrays, oversized strings, invalid enums, extra strict fields & canonicalizer bounds", () => {
@@ -1824,7 +1770,7 @@ describe("Adversarial Fail-Closed Zod & Marshal Boundary Tests (AdapterValidatio
       eventKey: "ev",
       ruleId: `r_${i}`,
     }));
-    expect(() => isRuleExecuted(tooManyRuns, "ev", "r_0")).toThrow(AdapterValidationError);
+    expect(() => filterUnexecutedRules(["r_0"], tooManyRuns, "ev")).toThrow(AdapterValidationError);
 
     const tooManyRefs = Array.from({ length: 501 }, (_, i) => `<m${i}@rezolv.help>`);
     expect(() => buildThreadReferences(tooManyRefs, "<last@rezolv.help>")).toThrow(

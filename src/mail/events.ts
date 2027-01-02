@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import * as z from "zod";
-import { decryptField, type Keyring } from "../crypto";
+import { decryptRow, type Keyring } from "../crypto";
 import type { Env } from "../env";
 import { sanitizeLogPayload } from "../security";
 import { generateId, ID_PREFIXES } from "../shared/ids";
-import type { MailProviderId, SystemMailStatus } from "../shared/types";
-import { computeMailSuppressionBlindIndex, normalizeMessageId } from "./utils";
+import type { MailProviderId } from "../shared/types";
+import { batchRows, computeMailSuppressionBlindIndex, normalizeMessageId } from "./utils";
 
-export const CLOUDFLARE_EMAIL_EVENT_TYPES = [
-  "cf.email.sending.message.delivered",
-  "cf.email.sending.message.bounced",
-  "cf.email.sending.message.failed",
-  "cf.email.sending.message.rejected",
-  "cf.email.sending.message.complained",
-  "cf.email.sending.message.deferred",
+const DELIVERY_KINDS = [
+  "delivered",
+  "bounced",
+  "failed",
+  "rejected",
+  "complained",
+  "deferred",
 ] as const;
+export type NormalizedDeliveryKind = (typeof DELIVERY_KINDS)[number];
 
-export type CloudflareEmailEventType = (typeof CLOUDFLARE_EMAIL_EVENT_TYPES)[number];
+const CLOUDFLARE_EVENT_PREFIX = "cf.email.sending.message.";
+const UNMATCHED_RETRY_DELAY_SECONDS = 60;
+/** Webhook and consumer clocks may differ slightly when stored events are matched to a send. */
+const PENDING_EVENT_CLOCK_SLACK_MS = 5 * 60_000;
 
-export type NormalizedDeliveryKind =
-  "delivered" | "bounced" | "failed" | "rejected" | "complained" | "deferred";
+/** Kinds that end a delivery, with the `terminal_reason` they leave on the outbound job. */
+const TERMINAL_REASON_BY_KIND: Partial<Readonly<Record<NormalizedDeliveryKind, string>>> = {
+  complained: "complained",
+  bounced: "provider_bounced",
+  rejected: "provider_rejected",
+  failed: "provider_failed",
+};
 
 export interface NormalizedDeliveryEvent {
   readonly provider: MailProviderId;
@@ -50,13 +59,22 @@ export interface ProcessEmailEventsBatchResult {
   readonly invalid: number;
 }
 
+const UNMATCHED: ApplyDeliveryEventResult = {
+  deduplicated: false,
+  matched: false,
+  target: "none",
+  suppressionRecorded: false,
+};
+
+const timestampSchema = z.union([z.string(), z.number()]).optional();
+
 const cloudflareEmailEventSchema = z.object({
-  type: z.enum(CLOUDFLARE_EMAIL_EVENT_TYPES),
-  timestamp: z.union([z.string(), z.number()]).optional(),
+  type: z.string().startsWith(CLOUDFLARE_EVENT_PREFIX),
+  timestamp: timestampSchema,
   payload: z.object({
     eventId: z.string().min(1).max(256),
     messageId: z.string().min(1).max(998),
-    timestamp: z.union([z.string(), z.number()]).optional(),
+    timestamp: timestampSchema,
     delivery: z
       .object({
         status: z.string().max(64).optional(),
@@ -68,96 +86,146 @@ const cloudflareEmailEventSchema = z.object({
   }),
 });
 
+/** Payload stored while an event waits for its message (`pending` is removed once applied). */
+const pendingPayloadSchema = z.object({
+  eventType: z.string(),
+  providerMessageId: z.string(),
+  smtpCode: z.string().nullable(),
+  category: z.string().nullable(),
+  timestamp: z.union([z.string(), z.number()]).nullable(),
+  pending: z.object({ kind: z.enum(DELIVERY_KINDS), isHardBounce: z.boolean() }),
+});
+
 interface OutboundMatchRow {
   readonly id: string;
   readonly organization_id: string;
-  readonly message_id: string;
-  readonly terminal_reason: string | null;
   readonly envelope: string;
 }
 
-interface SystemMailMatchRow {
-  readonly id: string;
-  readonly status: string;
+export interface PendingDeliveryEventRow {
+  readonly provider: string;
+  readonly external_event_id: string;
+  readonly payload: string;
 }
 
 function formatSafeSmtpCode(
-  smtpStatusCode: number | string | undefined,
-  smtpEnhancedStatusCode: string | undefined,
+  statusCode: number | string | undefined,
+  enhancedCode: string | undefined,
 ): string | null {
-  const parts: string[] = [];
-  if (smtpStatusCode !== undefined && String(smtpStatusCode).trim().length > 0) {
-    const codeStr = String(smtpStatusCode).trim();
-    if (/^\d{3}$/.test(codeStr)) {
-      parts.push(codeStr);
-    }
-  }
-  if (smtpEnhancedStatusCode && /^\d\.\d{1,3}\.\d{1,3}$/.test(smtpEnhancedStatusCode.trim())) {
-    parts.push(smtpEnhancedStatusCode.trim());
-  }
+  const status = String(statusCode ?? "").trim();
+  const enhanced = (enhancedCode ?? "").trim();
+  const parts = [
+    /^\d{3}$/.test(status) ? status : "",
+    /^\d\.\d{1,3}\.\d{1,3}$/.test(enhanced) ? enhanced : "",
+  ].filter((part) => part.length > 0);
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
-function isHardBounceSignal(
+/**
+ * Only a permanent failure may suppress a customer for good: soft / transient categories and 4xx
+ * SMTP codes are temporary, while a bounce without any detail counts as permanent.
+ */
+export function isHardBounceSignal(
   kind: NormalizedDeliveryKind,
   smtpCode: string | null,
   category: string | null,
 ): boolean {
-  if (kind !== "bounced") {
+  if (kind !== "bounced" || /soft|transient|temp|undetermined/i.test(category ?? "")) {
     return false;
   }
-  const catLower = (category ?? "").toLowerCase();
-  if (catLower.includes("soft") || catLower.includes("transient") || catLower.includes("temp")) {
-    return false;
-  }
-  if (catLower.includes("hard") || catLower.includes("permanent")) {
-    return true;
-  }
-  if (smtpCode) {
-    if (smtpCode.startsWith("4")) {
-      return false;
-    }
-    if (smtpCode.startsWith("5")) {
-      return true;
-    }
-  }
-  return true;
+  return /hard|permanent/i.test(category ?? "") || !smtpCode?.startsWith("4");
 }
 
-const SAFE_SMTP_CODE_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
-
-function sanitizeSmtpCodeValue(raw: string | null | undefined): string | null {
-  if (typeof raw !== "string") {
-    return null;
-  }
-  const trimmed = raw.trim();
-  return SAFE_SMTP_CODE_RE.test(trimmed) ? trimmed : null;
+/** Accepts only one code-like token or `550 5.7.1`, so free-text diagnostics (PII) are never stored. */
+function sanitizeSmtpCode(raw: string | null): string | null {
+  const trimmed = raw?.trim() ?? "";
+  return /^(?:[\w.-]{1,40}|\d{3} \d\.\d{1,3}\.\d{1,3})$/.test(trimmed) ? trimmed : null;
 }
 
 function buildSafeDeliveryError(eventType: string, smtpCode: string | null): string {
-  const sanitizedEvent = eventType.replace(/[^\w.-]/g, "").slice(0, 80);
-  const safeSmtp = sanitizeSmtpCodeValue(smtpCode);
-  if (safeSmtp) {
-    return `${sanitizedEvent} (SMTP ${safeSmtp})`;
-  }
-  return sanitizedEvent;
+  const safeType = eventType.replace(/[^\w.-]/g, "").slice(0, 80);
+  return smtpCode ? `${safeType} (SMTP ${smtpCode})` : safeType;
 }
 
-function kindToSystemMailStatus(kind: NormalizedDeliveryKind): SystemMailStatus {
-  switch (kind) {
-    case "delivered":
-      return "delivered";
-    case "bounced":
-      return "bounced";
-    case "failed":
-      return "failed";
-    case "rejected":
-      return "rejected";
-    case "complained":
-      return "complained";
-    case "deferred":
-      return "deferred";
+/**
+ * Mirrors a finished outbound job onto its message. A job that waits for a (re)send has no
+ * `terminal_reason`, so its message keeps its `queued` state.
+ */
+export function syncMessageDeliveryStatus(d1: D1Database, jobId: string): D1PreparedStatement {
+  return d1
+    .prepare(
+      `UPDATE messages
+       SET delivery_status = CASE j.status WHEN 'sent' THEN 'sent' ELSE 'failed' END
+       FROM outbound_mail_jobs j
+       WHERE j.id = ?
+         AND messages.id = j.message_id
+         AND messages.organization_id = j.organization_id
+         AND (j.status = 'sent' OR j.terminal_reason IS NOT NULL)`,
+    )
+    .bind(jobId);
+}
+
+function buildOutboundJobUpdate(
+  d1: D1Database,
+  jobId: string,
+  kind: NormalizedDeliveryKind,
+  safeError: string,
+  nowMs: number,
+): D1PreparedStatement {
+  const terminalReason = TERMINAL_REASON_BY_KIND[kind];
+  if (terminalReason) {
+    // The first terminal reason stays and a job queued for a resend is not touched by events of
+    // the previous email. Only a spam complaint overrides both: that customer gets no more mail.
+    return d1
+      .prepare(
+        `UPDATE outbound_mail_jobs
+         SET status = 'failed', terminal_reason = ?1, last_error = ?2, updated_at = ?3
+         WHERE id = ?4 AND (status = 'sent' OR ?1 = 'complained')`,
+      )
+      .bind(terminalReason, safeError, nowMs, jobId);
   }
+  // Events arrive out of order: a late `delivered` / `deferred` never revives a bounced job.
+  return d1
+    .prepare(
+      `UPDATE outbound_mail_jobs
+       SET terminal_reason = NULL, last_error = ?, updated_at = ?
+       WHERE id = ? AND status = 'sent'`,
+    )
+    .bind(kind === "delivered" ? null : safeError, nowMs, jobId);
+}
+
+async function buildSuppressionInsert(
+  d1: D1Database,
+  keyring: Keyring,
+  job: OutboundMatchRow,
+  reason: "complained" | "hard_bounced",
+  recordId: string,
+  nowMs: number,
+): Promise<D1PreparedStatement | null> {
+  const { envelope } = await decryptRow(keyring, "outbound_mail_jobs", job, ["envelope"]);
+  const { to } = JSON.parse(envelope) as { readonly to?: unknown };
+  if (typeof to !== "string" || !to.includes("@")) {
+    return null;
+  }
+  const blindIdx = await computeMailSuppressionBlindIndex(keyring, job.organization_id, to);
+  // `complained` upgrades a lower reason and is never downgraded by a hard bounce.
+  return d1
+    .prepare(
+      `INSERT INTO mail_suppressions (
+         id, organization_id, address_blind_idx, reason, source_event_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(organization_id, address_blind_idx) DO UPDATE
+       SET reason = excluded.reason, source_event_id = excluded.source_event_id
+       WHERE excluded.reason = 'complained'`,
+    )
+    .bind(
+      generateId(ID_PREFIXES.mailSuppression),
+      job.organization_id,
+      blindIdx,
+      reason,
+      recordId,
+      nowMs,
+    );
 }
 
 /**
@@ -166,6 +234,8 @@ function kindToSystemMailStatus(kind: NormalizedDeliveryKind): SystemMailStatus 
  * - Deduplicates on `(provider, external_event_id)` in `provider_delivery_events` storing ONLY
  *   a strict PII-redacted JSON subset (`eventType`, `providerMessageId`, `smtpCode`, `category`, `timestamp`).
  * - Matches `outbound_mail_jobs` OR `system_mail_deliveries` by normalized `<providerMessageId>`.
+ *   An event without a match stays stored and is applied when the send commits that id
+ *   (`applyPendingDeliveryEvents`).
  * - Records permanent `mail_suppressions` on `complained` or hard `bounced`, keeping `complained` immutable!
  */
 export async function applyNormalizedDeliveryEvent(
@@ -174,297 +244,214 @@ export async function applyNormalizedDeliveryEvent(
   event: NormalizedDeliveryEvent,
   nowMs: number = Date.now(),
 ): Promise<ApplyDeliveryEventResult> {
-  const normalizedMsgId = normalizeMessageId(event.providerMessageId);
-  if (!normalizedMsgId) {
-    return { deduplicated: false, matched: false, target: "none", suppressionRecorded: false };
+  const providerMessageId = normalizeMessageId(event.providerMessageId);
+  if (!providerMessageId) {
+    return UNMATCHED;
   }
-
-  // Strictly PII-redacted subset — ZERO recipient, subject, or raw smtpResponse!
-  const safeSmtpCode = sanitizeSmtpCodeValue(event.smtpCode);
-  const redactedPayloadJson = JSON.stringify({
+  const { kind, isHardBounce } = event;
+  const smtpCode = sanitizeSmtpCode(event.smtpCode);
+  const payload = JSON.stringify({
     eventType: event.eventType,
-    providerMessageId: normalizedMsgId,
-    smtpCode: safeSmtpCode,
+    providerMessageId,
+    smtpCode,
     category: event.category,
     timestamp: event.timestamp,
+    pending: { kind, isHardBounce },
   });
 
-  const pdeId = generateId(ID_PREFIXES.providerDeliveryEvent);
-  const inserted = await d1
-    .prepare(
-      `INSERT INTO provider_delivery_events (
-         id, provider, external_event_id, event_type, payload, processed_at, created_at
-       ) VALUES (?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(provider, external_event_id) DO NOTHING
-       RETURNING id`,
-    )
-    .bind(pdeId, event.provider, event.externalEventId, event.eventType, redactedPayloadJson, nowMs)
-    .first<{ id: string }>();
-
-  let recordId = inserted?.id ?? null;
-
-  if (!recordId) {
-    const existing = await d1
+  // Insert before looking for the message: the send commits its provider id and reads the stored
+  // events in one transaction too, so one of the two sides always sees the other.
+  const [, recordRes, jobRes, systemMailRes] = await d1.batch([
+    d1
       .prepare(
-        `SELECT id, processed_at
-         FROM provider_delivery_events
-         WHERE provider = ? AND external_event_id = ?
-         LIMIT 1`,
+        `INSERT INTO provider_delivery_events (
+           id, provider, external_event_id, event_type, payload, processed_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(provider, external_event_id) DO NOTHING`,
       )
-      .bind(event.provider, event.externalEventId)
-      .first<{ id: string; processed_at: number | null }>();
+      .bind(
+        generateId(ID_PREFIXES.providerDeliveryEvent),
+        event.provider,
+        event.externalEventId,
+        event.eventType,
+        payload,
+        nowMs,
+      ),
+    d1
+      .prepare(
+        `SELECT id, processed_at FROM provider_delivery_events
+         WHERE provider = ? AND external_event_id = ?`,
+      )
+      .bind(event.provider, event.externalEventId),
+    d1
+      .prepare(
+        `SELECT id, organization_id, envelope FROM outbound_mail_jobs
+         WHERE provider_message_id = ? LIMIT 1`,
+      )
+      .bind(providerMessageId),
+    d1
+      .prepare("SELECT id FROM system_mail_deliveries WHERE provider_message_id = ?")
+      .bind(providerMessageId),
+  ]);
 
-    if (!existing || existing.processed_at !== null) {
-      return { deduplicated: true, matched: true, target: "none", suppressionRecorded: false };
-    }
-    recordId = existing.id;
+  const record = batchRows<{ id: string; processed_at: number | null }>(recordRes)[0];
+  if (!record || record.processed_at !== null) {
+    return { deduplicated: true, matched: true, target: "none", suppressionRecorded: false };
   }
-
-  // 1. Try matching ticket outbound_mail_jobs
-  const outboundJob = await d1
+  const markProcessed = d1
     .prepare(
-      `SELECT id, organization_id, message_id, terminal_reason, envelope
-       FROM outbound_mail_jobs
-       WHERE provider_message_id = ?
-       LIMIT 1`,
+      `UPDATE provider_delivery_events
+       SET processed_at = ?, payload = json_remove(payload, '$.pending')
+       WHERE id = ?`,
     )
-    .bind(normalizedMsgId)
-    .first<OutboundMatchRow>();
+    .bind(nowMs, record.id);
+  const safeError = buildSafeDeliveryError(event.eventType, smtpCode);
 
-  if (outboundJob) {
-    const safeError = buildSafeDeliveryError(event.eventType, event.smtpCode);
-    const statements: D1PreparedStatement[] = [];
-    let suppressionRecorded = false;
-
-    if (event.kind === "complained") {
-      // Immutable spam complaint state
-      statements.push(
-        d1
-          .prepare(
-            `UPDATE outbound_mail_jobs
-             SET status = 'failed',
-                 terminal_reason = 'complained',
-                 last_error = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-          )
-          .bind(safeError, nowMs, outboundJob.id),
-        d1
-          .prepare(
-            `UPDATE messages SET delivery_status = 'failed'
-             WHERE id = ? AND organization_id = ?`,
-          )
-          .bind(outboundJob.message_id, outboundJob.organization_id),
-      );
-    } else if (event.kind === "bounced" || event.kind === "failed" || event.kind === "rejected") {
-      const terminalReason =
-        event.kind === "bounced"
-          ? "provider_bounced"
-          : event.kind === "rejected"
-            ? "provider_rejected"
-            : "provider_failed";
-
-      // Never overwrite an immutable `complained` terminal reason!
-      statements.push(
-        d1
-          .prepare(
-            `UPDATE outbound_mail_jobs
-             SET status = 'failed',
-                 terminal_reason = ?,
-                 last_error = ?,
-                 updated_at = ?
-             WHERE id = ? AND COALESCE(terminal_reason, '') != 'complained'`,
-          )
-          .bind(terminalReason, safeError, nowMs, outboundJob.id),
-        d1
-          .prepare(
-            `UPDATE messages SET delivery_status = 'failed'
-             WHERE id = ? AND organization_id = ?`,
-          )
-          .bind(outboundJob.message_id, outboundJob.organization_id),
-      );
-    } else if (event.kind === "deferred") {
-      statements.push(
-        d1
-          .prepare(
-            `UPDATE outbound_mail_jobs
-             SET last_error = ?, updated_at = ?
-             WHERE id = ? AND COALESCE(terminal_reason, '') != 'complained'`,
-          )
-          .bind(safeError, nowMs, outboundJob.id),
-      );
-    } else if (event.kind === "delivered") {
-      statements.push(
-        d1
-          .prepare(
-            `UPDATE outbound_mail_jobs
-             SET status = 'sent', terminal_reason = NULL, last_error = NULL, updated_at = ?
-             WHERE id = ? AND COALESCE(terminal_reason, '') != 'complained'`,
-          )
-          .bind(nowMs, outboundJob.id),
-        d1
-          .prepare(
-            `UPDATE messages SET delivery_status = 'sent'
-             WHERE id = ? AND organization_id = ?
-               AND EXISTS (
-                 SELECT 1 FROM outbound_mail_jobs
-                 WHERE id = ? AND COALESCE(terminal_reason, '') != 'complained'
-               )`,
-          )
-          .bind(outboundJob.message_id, outboundJob.organization_id, outboundJob.id),
-      );
-    }
-
-    // Record permanent mail_suppressions on complained or hard bounced
-    if (event.kind === "complained" || event.isHardBounce) {
+  const job = batchRows<OutboundMatchRow>(jobRes)[0];
+  if (job) {
+    const statusUpdates = [
+      buildOutboundJobUpdate(d1, job.id, kind, safeError, nowMs),
+      syncMessageDeliveryStatus(d1, job.id),
+    ];
+    let suppression: D1PreparedStatement | null = null;
+    if (kind === "complained" || isHardBounce) {
+      const reason = kind === "complained" ? "complained" : "hard_bounced";
       try {
-        const plainEnvelopeJson = await decryptField(
-          keyring,
-          {
-            organizationId: outboundJob.organization_id,
-            tableName: "outbound_mail_jobs",
-            rowId: outboundJob.id,
-            columnName: "envelope",
-          },
-          outboundJob.envelope,
-        );
-        const parsedEnv = JSON.parse(plainEnvelopeJson) as { readonly to?: unknown };
-        if (typeof parsedEnv.to === "string" && parsedEnv.to.includes("@")) {
-          const blindIdx = await computeMailSuppressionBlindIndex(
-            keyring,
-            outboundJob.organization_id,
-            parsedEnv.to,
-          );
-          const supId = generateId(ID_PREFIXES.mailSuppression);
-          if (event.kind === "complained") {
-            // Complained upgrades any lower suppression reason and stays immutable
-            statements.push(
-              d1
-                .prepare(
-                  `INSERT INTO mail_suppressions (
-                     id, organization_id, address_blind_idx, reason, source_event_id, created_at
-                   ) VALUES (?, ?, ?, 'complained', ?, ?)
-                   ON CONFLICT(organization_id, address_blind_idx) DO UPDATE
-                   SET reason = 'complained', source_event_id = excluded.source_event_id`,
-                )
-                .bind(supId, outboundJob.organization_id, blindIdx, recordId, nowMs),
-            );
-          } else {
-            // Hard bounce NEVER downgrades an existing `complained` suppression!
-            statements.push(
-              d1
-                .prepare(
-                  `INSERT INTO mail_suppressions (
-                     id, organization_id, address_blind_idx, reason, source_event_id, created_at
-                   ) VALUES (?, ?, ?, 'hard_bounced', ?, ?)
-                   ON CONFLICT(organization_id, address_blind_idx) DO NOTHING`,
-                )
-                .bind(supId, outboundJob.organization_id, blindIdx, recordId, nowMs),
-            );
-          }
-          suppressionRecorded = true;
-        }
+        suppression = await buildSuppressionInsert(d1, keyring, job, reason, record.id, nowMs);
       } catch (err: unknown) {
+        // Without its suppression the event is not done: show the failure to agents, but leave the
+        // event unprocessed so that the provider or the queue delivers it again.
         console.error(
           sanitizeLogPayload({
             event: "mail_suppression_record_failed",
-            jobId: outboundJob.id,
-            organizationId: outboundJob.organization_id,
+            jobId: job.id,
+            organizationId: job.organization_id,
             error: err,
           }),
         );
+        await d1.batch(statusUpdates);
+        throw err;
       }
     }
-
-    statements.push(
-      d1
-        .prepare("UPDATE provider_delivery_events SET processed_at = ? WHERE id = ?")
-        .bind(nowMs, recordId),
-    );
-
-    await d1.batch(statements);
+    await d1.batch([...statusUpdates, ...(suppression ? [suppression] : []), markProcessed]);
     return {
       deduplicated: false,
       matched: true,
       target: "outbound_mail_jobs",
-      suppressionRecorded,
+      suppressionRecorded: suppression !== null,
     };
   }
 
-  // 2. Try matching system_mail_deliveries (password reset / invitation mail — zero DLQ retries!)
-  const sysMail = await d1
+  const systemMail = batchRows<{ id: string }>(systemMailRes)[0];
+  if (!systemMail) {
+    return UNMATCHED;
+  }
+  const replaceable = TERMINAL_REASON_BY_KIND[kind]
+    ? "status != 'complained'"
+    : "status IN ('sent', 'deferred')";
+  await d1.batch([
+    d1
+      .prepare(
+        `UPDATE system_mail_deliveries
+         SET status = ?, last_error = ?, updated_at = ?
+         WHERE id = ? AND ${replaceable}`,
+      )
+      .bind(kind, kind === "delivered" ? null : safeError, nowMs, systemMail.id),
+    markProcessed,
+  ]);
+  return {
+    deduplicated: false,
+    matched: true,
+    target: "system_mail_deliveries",
+    suppressionRecorded: false,
+  };
+}
+
+/**
+ * Selects stored events for a provider message id. Run it in the same `d1.batch()` as the commit of
+ * that id (after it) and pass the rows to `applyPendingDeliveryEvents`.
+ */
+export function selectPendingDeliveryEvents(
+  d1: D1Database,
+  providerMessageId: string,
+  sentSinceMs: number,
+): D1PreparedStatement {
+  return d1
     .prepare(
-      `SELECT id, status
-       FROM system_mail_deliveries
-       WHERE provider_message_id = ?
-       LIMIT 1`,
+      `SELECT provider, external_event_id, payload
+       FROM provider_delivery_events
+       WHERE created_at >= ?
+         AND processed_at IS NULL
+         AND json_extract(payload, '$.providerMessageId') = ?
+       ORDER BY created_at ASC
+       LIMIT 20`,
     )
-    .bind(normalizedMsgId)
-    .first<SystemMailMatchRow>();
+    .bind(sentSinceMs - PENDING_EVENT_CLOCK_SLACK_MS, providerMessageId);
+}
 
-  if (sysMail) {
-    const nextStatus = kindToSystemMailStatus(event.kind);
-    const safeError =
-      event.kind === "delivered" ? null : buildSafeDeliveryError(event.eventType, event.smtpCode);
-
-    await d1.batch([
-      d1
-        .prepare(
-          `UPDATE system_mail_deliveries
-           SET status = ?,
-               last_error = ?,
-               updated_at = ?
-           WHERE id = ? AND status != 'complained'`,
-        )
-        .bind(nextStatus, safeError, nowMs, sysMail.id),
-      d1
-        .prepare("UPDATE provider_delivery_events SET processed_at = ? WHERE id = ?")
-        .bind(nowMs, recordId),
-    ]);
-
-    return {
-      deduplicated: false,
-      matched: true,
-      target: "system_mail_deliveries",
-      suppressionRecorded: false,
-    };
+/**
+ * Applies events that a provider reported before the send was committed. Never throws: the mail is
+ * already out, so a failure here must not be mistaken for a failed send.
+ */
+export async function applyPendingDeliveryEvents(
+  d1: D1Database,
+  keyring: Keyring,
+  rows: readonly PendingDeliveryEventRow[],
+  nowMs: number,
+): Promise<void> {
+  for (const row of rows) {
+    try {
+      const { pending, ...stored } = pendingPayloadSchema.parse(JSON.parse(row.payload));
+      await applyNormalizedDeliveryEvent(
+        d1,
+        keyring,
+        {
+          ...stored,
+          ...pending,
+          provider: row.provider as MailProviderId,
+          externalEventId: row.external_event_id,
+        },
+        nowMs,
+      );
+    } catch (err: unknown) {
+      console.error(
+        sanitizeLogPayload({
+          event: "pending_delivery_event_failed",
+          provider: row.provider,
+          error: err,
+        }),
+      );
+    }
   }
-
-  return { deduplicated: false, matched: false, target: "none", suppressionRecorded: false };
 }
 
 /**
  * Parses a Cloudflare `rezolv-email-events` message payload into a `NormalizedDeliveryEvent`.
  * Returns `null` if the payload does not conform to `cf.email.sending.message.*`.
  */
-export function parseCloudflareEmailEvent(body: unknown): NormalizedDeliveryEvent | null {
+function parseCloudflareEmailEvent(body: unknown): NormalizedDeliveryEvent | null {
   const parsed = cloudflareEmailEventSchema.safeParse(body);
   if (!parsed.success) {
     return null;
   }
-
   const { type, payload, timestamp } = parsed.data;
-  const kindSuffix = type.slice("cf.email.sending.message.".length) as NormalizedDeliveryKind;
-  const normalizedMsgId = normalizeMessageId(payload.messageId);
-  if (!normalizedMsgId) {
+  const kind = DELIVERY_KINDS.find((known) => type === `${CLOUDFLARE_EVENT_PREFIX}${known}`);
+  const providerMessageId = normalizeMessageId(payload.messageId);
+  if (!kind || !providerMessageId) {
     return null;
   }
-
-  const smtpCode = formatSafeSmtpCode(
-    payload.delivery?.smtpStatusCode,
-    payload.delivery?.smtpEnhancedStatusCode,
-  );
-  const category = payload.delivery?.category ?? payload.delivery?.status ?? null;
-
+  const { delivery } = payload;
+  const smtpCode = formatSafeSmtpCode(delivery?.smtpStatusCode, delivery?.smtpEnhancedStatusCode);
+  const category = delivery?.category ?? delivery?.status ?? null;
   return {
     provider: "cloudflare",
     externalEventId: payload.eventId,
     eventType: type,
-    kind: kindSuffix,
-    providerMessageId: normalizedMsgId,
+    kind,
+    providerMessageId,
     smtpCode,
     category,
-    isHardBounce: isHardBounceSignal(kindSuffix, smtpCode, category),
+    isHardBounce: isHardBounceSignal(kind, smtpCode, category),
     timestamp: payload.timestamp ?? timestamp ?? null,
   };
 }
@@ -473,7 +460,7 @@ export function parseCloudflareEmailEvent(body: unknown): NormalizedDeliveryEven
  * Consumes a batch of Cloudflare Email Sending delivery events from `rezolv-email-events`.
  * - Acks matched `outbound_mail_jobs` and `system_mail_deliveries` immediately (zero DLQ storm!).
  * - Deduplicates on `(provider, external_event_id)`.
- * - Retries unmatched events with 60s delay (covering narrow pre-commit race).
+ * - Retries unmatched and failed events with 60s delay, each message on its own.
  * - Acks malformed/unrecognized payloads cleanly after sanitized logging.
  */
 export async function processEmailEventsBatch(
@@ -484,53 +471,49 @@ export async function processEmailEventsBatch(
   opts: { readonly nowMs?: number } = {},
 ): Promise<ProcessEmailEventsBatchResult> {
   const nowMs = opts.nowMs ?? Date.now();
-  let acked = 0;
-  let retried = 0;
-  let deduplicated = 0;
-  let matchedOutbound = 0;
-  let matchedSystemMail = 0;
-  let invalid = 0;
+  const counts = {
+    acked: 0,
+    retried: 0,
+    deduplicated: 0,
+    matchedOutbound: 0,
+    matchedSystemMail: 0,
+    invalid: 0,
+  };
 
   for (const msg of messages) {
     const normalized = parseCloudflareEmailEvent(msg.body);
+    let handled = true;
     if (!normalized) {
-      invalid += 1;
+      counts.invalid += 1;
       console.warn(
-        sanitizeLogPayload({
-          event: "email_event_invalid_payload",
-          queueMessageId: msg.id,
-        }),
+        sanitizeLogPayload({ event: "email_event_invalid_payload", queueMessageId: msg.id }),
       );
-      msg.ack();
-      acked += 1;
-      continue;
+    } else {
+      try {
+        const res = await applyNormalizedDeliveryEvent(d1, keyring, normalized, nowMs);
+        handled = res.matched;
+        counts.deduplicated += res.deduplicated ? 1 : 0;
+        counts.matchedOutbound += res.target === "outbound_mail_jobs" ? 1 : 0;
+        counts.matchedSystemMail += res.target === "system_mail_deliveries" ? 1 : 0;
+      } catch (err: unknown) {
+        handled = false;
+        console.error(
+          sanitizeLogPayload({
+            event: "email_event_processing_error",
+            queueMessageId: msg.id,
+            error: err,
+          }),
+        );
+      }
     }
 
-    const res = await applyNormalizedDeliveryEvent(d1, keyring, normalized, nowMs);
-    if (res.deduplicated) {
-      deduplicated += 1;
+    if (handled) {
       msg.ack();
-      acked += 1;
-    } else if (res.matched) {
-      if (res.target === "outbound_mail_jobs") {
-        matchedOutbound += 1;
-      } else if (res.target === "system_mail_deliveries") {
-        matchedSystemMail += 1;
-      }
-      msg.ack();
-      acked += 1;
+      counts.acked += 1;
     } else {
-      msg.retry({ delaySeconds: 60 });
-      retried += 1;
+      msg.retry({ delaySeconds: UNMATCHED_RETRY_DELAY_SECONDS });
+      counts.retried += 1;
     }
   }
-
-  return {
-    acked,
-    retried,
-    deduplicated,
-    matchedOutbound,
-    matchedSystemMail,
-    invalid,
-  };
+  return counts;
 }

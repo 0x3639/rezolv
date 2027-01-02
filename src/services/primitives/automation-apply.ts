@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import * as z from "zod";
-import { filterUnexecutedRules, MAX_RULES, type BusinessHoursSchedule } from "../../core";
-import { decryptField, isEncryptedEnvelope, type Keyring } from "../../crypto";
+import { filterUnexecutedRules, MAX_RULES } from "../../core";
+import { decryptRow, isEncryptedEnvelope, type Keyring } from "../../crypto";
 import { isUniqueConstraintError } from "../../db/d1-helpers";
 import type { RequestWaitUntil } from "../../middleware/types";
 import { sanitizeLogPayload } from "../../security";
@@ -13,15 +13,33 @@ import {
   type TicketPriority,
   type TicketStatus,
 } from "../../shared/types";
-import { buildActivityLogStatement } from "./activity-log";
+import { buildActivityLogValues } from "./activity-log";
+import { insertRows, query, queryAll, TicketRows, type Query } from "./batch";
 import {
-  computeStatusTimestamps,
-  computeTicketSlaTargets,
-  loadOrgBusinessHours,
-  resolveMatchingSlaPolicy,
-  type SlaPolicyRecord,
+  activeMembersQuery,
+  DEFAULT_TAG_COLOR,
+  ensureTag,
+  tagsQuery,
+  teamsQuery,
+  type TagRef,
+} from "./references";
+import {
+  buildTicketSetClause,
+  computeContextSlaTargets,
+  parseSlaContext,
+  planSnooze,
+  planStatusChange,
+  slaContextQueries,
+  type SlaContext,
 } from "./sla-targets";
-import { emitWebhookEvent, type WebhookEnv } from "./webhook-emit";
+import {
+  deriveTicketEvents,
+  prepareWebhookDeliveries,
+  sendWebhookDeliveries,
+  webhookEndpointsQuery,
+  type WebhookEndpointRow,
+  type WebhookEnv,
+} from "./webhook-emit";
 
 export const MAX_AUTOMATION_RULES = MAX_RULES; // 50
 export const MAX_AUTOMATION_CONDITIONS = 5;
@@ -105,6 +123,7 @@ export const automationActionsListSchema = z
 
 export interface ApplyAutomationsTicket {
   readonly id: string;
+  readonly number?: number;
   readonly inboxId: string | null;
   readonly customerId: string;
   /** Plaintext or `enc:v1:...` FLE ciphertext (decrypted in-memory when encrypted). */
@@ -125,17 +144,30 @@ export interface ApplyAutomationsTicket {
   readonly version: number;
 }
 
-export interface ApplyAutomationsInput {
+export interface AutomationRuleRow {
+  readonly id: string;
+  readonly name: string;
+  readonly conditions: string;
+  readonly actions: string;
+}
+
+/** What a caller already read, so that an organization without rules costs no round trip. */
+export interface PreloadedAutomationContext {
+  readonly rules: readonly AutomationRuleRow[];
+  readonly sla: SlaContext;
+  readonly endpoints: readonly WebhookEndpointRow[];
+}
+
+export interface ApplyAutomationsInput<T extends ApplyAutomationsTicket = ApplyAutomationsTicket> {
   readonly organizationId: string;
   readonly eventKey: string;
-  readonly ticket: ApplyAutomationsTicket;
-  readonly customerTagIds?: readonly string[];
-  readonly ticketTagIds?: readonly string[];
+  readonly ticket: T;
   readonly nowMs?: number;
   readonly env?: WebhookEnv;
   readonly selfHosts?: ReadonlySet<string> | readonly string[];
   readonly waitUntil?: RequestWaitUntil;
   readonly requestId?: string | null;
+  readonly preloaded?: PreloadedAutomationContext;
   readonly onSearchRefreshNeeded?: (ticketId: string) => Promise<void> | void;
 }
 
@@ -145,40 +177,56 @@ export interface AppliedAutomationActionRecord {
   readonly value: string | number;
 }
 
-export interface ApplyAutomationsResult {
+export interface ApplyAutomationsResult<T extends ApplyAutomationsTicket = ApplyAutomationsTicket> {
   readonly executedRuleIds: readonly string[];
   readonly skippedRuleIds: readonly string[];
   readonly appliedActions: readonly AppliedAutomationActionRecord[];
-  readonly ticket: ApplyAutomationsTicket;
+  /** The ticket as the executed rules left it, including refreshed SLA targets. */
+  readonly ticket: T;
 }
 
-interface AutomationRuleDbRow {
+/** Enabled rules in execution order; rules sharing a position run in the order they were created. */
+export function automationRulesQuery(
+  d1: D1Database,
+  organizationId: string,
+): Query<AutomationRuleRow> {
+  return query(
+    d1,
+    `SELECT id, name, conditions, actions
+     FROM automation_rules
+     WHERE organization_id = ? AND enabled = 1
+     ORDER BY position ASC, created_at ASC, id ASC
+     LIMIT ?`,
+    organizationId,
+    MAX_AUTOMATION_RULES,
+  );
+}
+
+interface AutomationRule {
   readonly id: string;
   readonly name: string;
-  readonly position: number;
-  readonly conditions: string;
-  readonly actions: string;
+  readonly conditions: readonly AutomationCondition[];
+  readonly actions: readonly AutomationAction[];
 }
 
-interface MutableTicketState {
-  id: string;
-  inboxId: string | null;
-  customerId: string;
-  subject: string;
-  status: TicketStatus;
-  priority: TicketPriority;
-  assignedUserId: string | null;
-  assignedTeamId: string | null;
-  createdAt: number;
-  resolvedAt: number | null;
-  closedAt: number | null;
-  waitingSince: number | null;
-  snoozedUntil: number | null;
-  snoozeStartedAt: number | null;
-  snoozedTotalMs: number;
-  firstResponseAt: number | null;
-  slaBreachNotifiedAt: number | null;
-  version: number;
+function parseRule(organizationId: string, row: AutomationRuleRow): AutomationRule[] {
+  try {
+    const conditions = automationConditionsListSchema.safeParse(JSON.parse(row.conditions));
+    const actions = automationActionsListSchema.safeParse(JSON.parse(row.actions));
+    return conditions.success && actions.success
+      ? [{ id: row.id, name: row.name, conditions: conditions.data, actions: actions.data }]
+      : [];
+  } catch (err: unknown) {
+    console.error(
+      sanitizeLogPayload({
+        event: "automation_rule_parse_failed",
+        organizationId,
+        ruleId: row.id,
+        error: err,
+      }),
+    );
+    return [];
+  }
 }
 
 function isTagId(raw: string): boolean {
@@ -189,141 +237,207 @@ function normalizeTagLookupValue(raw: string): string {
   return isTagId(raw) ? raw : raw.trim().toLowerCase();
 }
 
-function evaluateCondition(
-  condition: AutomationCondition,
-  ticket: MutableTicketState,
-  subjectLower: string,
-  customerTags: ReadonlySet<string>,
-  ticketTags: ReadonlySet<string>,
-): boolean {
-  switch (condition.type) {
-    case "inbox_id": {
-      const eq = ticket.inboxId === condition.value;
-      return condition.operator === "not_equals" ? !eq : eq;
-    }
-    case "priority": {
-      const eq = ticket.priority === condition.value;
-      return condition.operator === "not_equals" ? !eq : eq;
-    }
-    case "status": {
-      const eq = ticket.status === condition.value;
-      return condition.operator === "not_equals" ? !eq : eq;
-    }
-    case "subject_contains": {
-      const contains = subjectLower.includes(condition.value.toLowerCase());
-      return condition.operator === "not_contains" ? !contains : contains;
-    }
-    case "customer_tag": {
-      const has = customerTags.has(normalizeTagLookupValue(condition.value));
-      return condition.operator === "not_has" ? !has : has;
-    }
-    case "ticket_tag": {
-      const has = ticketTags.has(normalizeTagLookupValue(condition.value));
-      return condition.operator === "not_has" ? !has : has;
-    }
-  }
+/** Both ways a rule can name a tag. */
+function tagTokens(tags: readonly TagRef[]): Set<string> {
+  return new Set(tags.flatMap((tag) => [tag.id, tag.name.toLowerCase()]));
 }
 
-async function loadCustomerTagTokens(
+interface MatchState {
+  readonly ticket: ApplyAutomationsTicket;
+  readonly subjectLower: string;
+  readonly customerTags: ReadonlySet<string>;
+  readonly ticketTags: ReadonlySet<string>;
+}
+
+function matchesCondition(condition: AutomationCondition, state: MatchState): boolean {
+  const isMatch = (() => {
+    switch (condition.type) {
+      case "inbox_id":
+        return state.ticket.inboxId === condition.value;
+      case "priority":
+        return state.ticket.priority === condition.value;
+      case "status":
+        return state.ticket.status === condition.value;
+      case "subject_contains":
+        return state.subjectLower.includes(condition.value.toLowerCase());
+      case "customer_tag":
+        return state.customerTags.has(normalizeTagLookupValue(condition.value));
+      case "ticket_tag":
+        return state.ticketTags.has(normalizeTagLookupValue(condition.value));
+    }
+  })();
+  return condition.operator?.startsWith("not_") ? !isMatch : isMatch;
+}
+
+/** Whether a rule could match without knowing any tags yet. */
+function mayMatch(rule: AutomationRule, state: MatchState): boolean {
+  return rule.conditions.every(
+    (c) => c.type === "customer_tag" || c.type === "ticket_tag" || matchesCondition(c, state),
+  );
+}
+
+/** Loads, in one round trip, everything the given rules can refer to plus their previous runs. */
+async function loadAutomationRefs(
   d1: D1Database,
-  organizationId: string,
-  customerId: string,
-): Promise<Set<string>> {
-  const res = await d1
-    .prepare(
-      `SELECT t.id, t.name
-       FROM customer_tags ct
-       INNER JOIN tags t ON t.id = ct.tag_id
-       WHERE ct.organization_id = ? AND ct.customer_id = ?
-       LIMIT 100`,
-    )
-    .bind(organizationId, customerId)
-    .all<{ id: string; name: string }>();
-  const tokens = new Set<string>();
-  for (const row of res.results) {
-    tokens.add(row.id);
-    tokens.add(row.name.toLowerCase());
-  }
-  return tokens;
+  input: ApplyAutomationsInput,
+  rules: readonly AutomationRule[],
+) {
+  const { organizationId, ticket, preloaded } = input;
+  const actions = rules.flatMap((rule) => rule.actions);
+  const actionValues = (...types: readonly AutomationAction["type"][]) =>
+    actions.filter((a) => types.includes(a.type)).map((a) => String(a.value));
+  const hasCondition = (type: AutomationCondition["type"]) =>
+    rules.some((rule) => rule.conditions.some((c) => c.type === type));
+  const attachedTagsQuery = (owner: "customer" | "ticket", ownerId: string) =>
+    hasCondition(`${owner}_tag`)
+      ? query<TagRef>(
+          d1,
+          `SELECT t.id, t.name, t.color
+           FROM ${owner}_tags link
+           INNER JOIN tags t ON t.id = link.tag_id
+           WHERE link.organization_id = ? AND link.${owner}_id = ?
+           LIMIT 100`,
+          organizationId,
+          ownerId,
+        )
+      : null;
+
+  const slaQueries = slaContextQueries(d1, organizationId);
+
+  const rows = await queryAll(d1, {
+    runs: query<{ rule_id: string }>(
+      d1,
+      "SELECT rule_id FROM automation_runs WHERE organization_id = ? AND event_key = ? LIMIT 200",
+      organizationId,
+      input.eventKey,
+    ),
+    customerTags: attachedTagsQuery("customer", ticket.customerId),
+    ticketTags: attachedTagsQuery("ticket", ticket.id),
+    members: activeMembersQuery(d1, organizationId, actionValues("assign_user")),
+    teams: teamsQuery(d1, organizationId, actionValues("assign_team")),
+    tags: tagsQuery(
+      d1,
+      organizationId,
+      actionValues("add_tag", "remove_tag").map(normalizeTagLookupValue),
+    ),
+    hours: preloaded ? null : slaQueries.hours,
+    policies: preloaded ? null : slaQueries.policies,
+    endpoints: preloaded ? null : webhookEndpointsQuery(d1, organizationId),
+  });
+  return {
+    executedRuleIds: rows.runs.map((run) => run.rule_id),
+    customerTags: tagTokens(rows.customerTags),
+    ticketTags: tagTokens(rows.ticketTags),
+    memberIds: new Set(rows.members.map((member) => member.id)),
+    teamIds: new Set(rows.teams.map((team) => team.id)),
+    tags: new Map(rows.tags.flatMap((tag) => [[tag.id, tag] as const, [tag.name, tag] as const])),
+    sla: preloaded?.sla ?? parseSlaContext(organizationId, rows.hours[0]?.value, rows.policies),
+    endpoints: preloaded?.endpoints ?? rows.endpoints,
+  };
 }
 
-async function loadTicketTagTokens(
-  d1: D1Database,
-  organizationId: string,
-  ticketId: string,
-): Promise<Set<string>> {
-  const res = await d1
-    .prepare(
-      `SELECT t.id, t.name
-       FROM ticket_tags tt
-       INNER JOIN tags t ON t.id = tt.tag_id
-       WHERE tt.organization_id = ? AND tt.ticket_id = ?
-       LIMIT 100`,
-    )
-    .bind(organizationId, ticketId)
-    .all<{ id: string; name: string }>();
-  const tokens = new Set<string>();
-  for (const row of res.results) {
-    tokens.add(row.id);
-    tokens.add(row.name.toLowerCase());
-  }
-  return tokens;
-}
+type AutomationRefs = Awaited<ReturnType<typeof loadAutomationRefs>>;
 
+/** The tag an `add_tag` action names, created on first use when it is named rather than referenced. */
 async function resolveOrCreateTag(
   d1: D1Database,
   organizationId: string,
-  rawTagValue: string,
+  refs: AutomationRefs,
+  rawValue: string,
   nowMs: number,
-): Promise<{ readonly id: string; readonly name: string } | null> {
-  if (isTagId(rawTagValue)) {
-    const existing = await d1
-      .prepare("SELECT id, name FROM tags WHERE organization_id = ? AND id = ? LIMIT 1")
-      .bind(organizationId, rawTagValue)
-      .first<{ id: string; name: string }>();
-    return existing ?? null;
+): Promise<TagRef> {
+  const key = normalizeTagLookupValue(rawValue);
+  const known = refs.tags.get(key);
+  if (known) {
+    return known;
   }
-
-  const normalizedName = rawTagValue.trim().toLowerCase();
-  if (normalizedName.length === 0) {
-    return null;
+  if (key.length === 0 || isTagId(key)) {
+    throw new Error("Target tag could not be resolved.");
   }
-
-  const newTagId = generateId(ID_PREFIXES.tag);
-  await d1
-    .prepare(
-      `INSERT INTO tags (id, organization_id, name, color, created_at)
-       VALUES (?, ?, ?, '#696569', ?)
-       ON CONFLICT(organization_id, name) DO NOTHING`,
-    )
-    .bind(newTagId, organizationId, normalizedName, nowMs)
-    .run();
-
-  const row = await d1
-    .prepare("SELECT id, name FROM tags WHERE organization_id = ? AND name = ? LIMIT 1")
-    .bind(organizationId, normalizedName)
-    .first<{ id: string; name: string }>();
-  return row ?? null;
+  const tag = await ensureTag(d1, organizationId, key, DEFAULT_TAG_COLOR, nowMs);
+  refs.tags.set(key, tag);
+  return tag;
 }
 
-async function findExistingTag(
+interface ActionPlan {
+  /** Ticket columns the action sets. */
+  readonly changes?: Partial<ApplyAutomationsTicket>;
+  readonly addTag?: TagRef;
+  readonly removeTag?: TagRef;
+  readonly activity?: { readonly type: string; readonly metadata: Record<string, unknown> };
+}
+
+async function planAction(
   d1: D1Database,
   organizationId: string,
-  rawTagValue: string,
-): Promise<{ readonly id: string; readonly name: string } | null> {
-  if (isTagId(rawTagValue)) {
-    const row = await d1
-      .prepare("SELECT id, name FROM tags WHERE organization_id = ? AND id = ? LIMIT 1")
-      .bind(organizationId, rawTagValue)
-      .first<{ id: string; name: string }>();
-    return row ?? null;
+  action: AutomationAction,
+  ticket: ApplyAutomationsTicket,
+  refs: AutomationRefs,
+  nowMs: number,
+): Promise<ActionPlan> {
+  switch (action.type) {
+    case "set_priority":
+      return {
+        changes: { priority: action.value },
+        activity: {
+          type: "automation.priority_changed",
+          metadata: { fromPriority: ticket.priority, toPriority: action.value },
+        },
+      };
+    case "set_status":
+      return {
+        changes: planStatusChange(ticket, action.value, nowMs),
+        activity: {
+          type: "automation.status_changed",
+          metadata: { fromStatus: ticket.status, toStatus: action.value },
+        },
+      };
+    case "assign_user":
+      if (!refs.memberIds.has(action.value)) {
+        throw new Error("Target assignee is not an active workspace member.");
+      }
+      return {
+        changes: { assignedUserId: action.value },
+        activity: { type: "automation.assigned", metadata: { assignedUserId: action.value } },
+      };
+    case "assign_team":
+      if (!refs.teamIds.has(action.value)) {
+        throw new Error("Target team does not exist in this organization.");
+      }
+      return {
+        changes: { assignedTeamId: action.value },
+        activity: { type: "automation.team_assigned", metadata: { assignedTeamId: action.value } },
+      };
+    case "add_tag": {
+      const tag = await resolveOrCreateTag(d1, organizationId, refs, action.value, nowMs);
+      return {
+        addTag: tag,
+        activity: { type: "automation.tag_added", metadata: { tagId: tag.id } },
+      };
+    }
+    case "remove_tag": {
+      const tag = refs.tags.get(normalizeTagLookupValue(action.value));
+      return tag
+        ? {
+            removeTag: tag,
+            activity: { type: "automation.tag_removed", metadata: { tagId: tag.id } },
+          }
+        : {};
+    }
+    case "snooze_minutes": {
+      if (ticket.status === "resolved" || ticket.status === "closed") {
+        throw new Error("Cannot snooze a resolved or closed ticket.");
+      }
+      const snoozedUntil = nowMs + action.value * 60_000;
+      return {
+        changes: planSnooze(ticket, snoozedUntil, nowMs),
+        activity: {
+          type: "automation.snoozed",
+          metadata: { snoozeMinutes: action.value, snoozedUntil },
+        },
+      };
+    }
   }
-  const normalizedName = rawTagValue.trim().toLowerCase();
-  const row = await d1
-    .prepare("SELECT id, name FROM tags WHERE organization_id = ? AND name = ? LIMIT 1")
-    .bind(organizationId, normalizedName)
-    .first<{ id: string; name: string }>();
-  return row ?? null;
 }
 
 /**
@@ -331,601 +445,143 @@ async function findExistingTag(
  * - Filters already-executed rules via Bend 2 `filterUnexecutedRules` AND claims each matched
  *   rule atomically via `automation_runs` `UNIQUE(organization_id, event_key, rule_id)`.
  * - Decrypts FLE `ticket.subject` in-memory before matching `subject_contains`.
- * - Batches D1 writes cleanly via `d1.batch(...)` to stay well inside Free-tier 50-query budgets.
+ * - Reads everything the rules refer to in one batch and writes each executed rule in one batch, to
+ *   stay well inside Free-tier 50-query budgets.
  * - Preserves full side-effect parity: SLA recalculation on `set_priority`, canonical
- *   `computeStatusTimestamps` on `set_status`, active-member re-check + assignment/notification on
+ *   `planStatusChange` on `set_status`, active-member re-check + assignment/notification on
  *   `assign_user`, search refresh callback on tag mutations, and PII-safe `activity_logs`.
  */
-export async function applyAutomations(
+export async function applyAutomations<T extends ApplyAutomationsTicket>(
   d1: D1Database,
   keyring: Keyring,
-  input: ApplyAutomationsInput,
-): Promise<ApplyAutomationsResult> {
-  const nowMs = input.nowMs ?? Date.now();
+  input: ApplyAutomationsInput<T>,
+): Promise<ApplyAutomationsResult<T>> {
+  const { organizationId, eventKey, env, selfHosts, waitUntil, nowMs = Date.now() } = input;
+  const ruleRows =
+    input.preloaded?.rules ??
+    (await automationRulesQuery(d1, organizationId).all<AutomationRuleRow>()).results;
+  const rules = ruleRows.flatMap((row) => parseRule(organizationId, row));
 
-  const [rulesRes, runsRes] = await d1.batch([
-    d1
-      .prepare(
-        `SELECT id, name, position, conditions, actions
-         FROM automation_rules
-         WHERE organization_id = ? AND enabled = 1
-         ORDER BY position ASC, id ASC
-         LIMIT ?`,
-      )
-      .bind(input.organizationId, MAX_AUTOMATION_RULES),
-    d1
-      .prepare(
-        `SELECT rule_id, event_key
-         FROM automation_runs
-         WHERE organization_id = ? AND event_key = ?
-         LIMIT 200`,
-      )
-      .bind(input.organizationId, input.eventKey),
-  ]);
+  const needsSubject = rules.some((r) => r.conditions.some((c) => c.type === "subject_contains"));
+  const { subject } =
+    needsSubject && isEncryptedEnvelope(input.ticket.subject)
+      ? await decryptRow(keyring, "tickets", input.ticket, ["subject"], { organizationId })
+      : input.ticket;
+  const subjectLower = subject.toLowerCase();
 
-  const enabledRules = (rulesRes?.results ?? []) as unknown as AutomationRuleDbRow[];
-  if (enabledRules.length === 0) {
-    return {
-      executedRuleIds: [],
-      skippedRuleIds: [],
-      appliedActions: [],
-      ticket: input.ticket,
-    };
+  let ticket = input.ticket;
+  const initialState = {
+    ticket,
+    subjectLower,
+    customerTags: new Set<string>(),
+    ticketTags: new Set<string>(),
+  };
+  // Only an executed rule changes what later rules see, so if none can match now, none will.
+  if (!rules.some((rule) => mayMatch(rule, initialState))) {
+    return { executedRuleIds: [], skippedRuleIds: [], appliedActions: [], ticket };
   }
 
-  const existingRuns = (
-    (runsRes?.results ?? []) as unknown as Array<{
-      rule_id: string;
-      event_key: string;
-    }>
-  ).map((r) => ({
-    eventKey: r.event_key,
-    ruleId: r.rule_id,
-  }));
-
-  const allRuleIds = enabledRules.map((r) => r.id);
-  const unexecutedRuleIds = new Set(
-    filterUnexecutedRules(allRuleIds, existingRuns, input.eventKey),
+  const refs = await loadAutomationRefs(d1, input, rules);
+  const unexecuted = new Set(
+    filterUnexecutedRules(
+      rules.map((rule) => rule.id),
+      refs.executedRuleIds.map((ruleId) => ({ eventKey, ruleId })),
+      eventKey,
+    ),
   );
-  const skippedRuleIds = allRuleIds.filter((id) => !unexecutedRuleIds.has(id));
-
-  if (unexecutedRuleIds.size === 0) {
-    return {
-      executedRuleIds: [],
-      skippedRuleIds,
-      appliedActions: [],
-      ticket: input.ticket,
-    };
-  }
-
-  const plaintextSubject = isEncryptedEnvelope(input.ticket.subject)
-    ? await decryptField(
-        keyring,
-        {
-          organizationId: input.organizationId,
-          tableName: "tickets",
-          rowId: input.ticket.id,
-          columnName: "subject",
-        },
-        input.ticket.subject,
-      )
-    : input.ticket.subject;
-  const subjectLower = plaintextSubject.toLowerCase();
-
-  const ticketState: MutableTicketState = {
-    ...input.ticket,
-    subject: plaintextSubject,
-  };
-
-  // Parse all remaining candidate rules upfront to know whether we need to query tag sets.
-  const parsedCandidates: Array<{
-    readonly rule: AutomationRuleDbRow;
-    readonly conditions: readonly AutomationCondition[];
-    readonly actions: readonly AutomationAction[];
-  }> = [];
-
-  let needsCustomerTags = false;
-  let needsTicketTags = false;
-
-  for (const rule of enabledRules) {
-    if (!unexecutedRuleIds.has(rule.id)) {
-      continue;
-    }
-    try {
-      const condParsed = automationConditionsListSchema.safeParse(JSON.parse(rule.conditions));
-      const actParsed = automationActionsListSchema.safeParse(JSON.parse(rule.actions));
-      if (!condParsed.success || !actParsed.success) {
-        continue;
-      }
-      for (const c of condParsed.data) {
-        if (c.type === "customer_tag") needsCustomerTags = true;
-        if (c.type === "ticket_tag") needsTicketTags = true;
-      }
-      parsedCandidates.push({
-        rule,
-        conditions: condParsed.data,
-        actions: actParsed.data,
-      });
-    } catch (err: unknown) {
-      console.error(
-        sanitizeLogPayload({
-          event: "automation_rule_parse_failed",
-          organizationId: input.organizationId,
-          ruleId: rule.id,
-          error: err,
-        }),
-      );
-    }
-  }
-
-  const customerTags =
-    input.customerTagIds !== undefined
-      ? new Set(input.customerTagIds.map(normalizeTagLookupValue))
-      : needsCustomerTags
-        ? await loadCustomerTagTokens(d1, input.organizationId, ticketState.customerId)
-        : new Set<string>();
-
-  const ticketTags =
-    input.ticketTagIds !== undefined
-      ? new Set(input.ticketTagIds.map(normalizeTagLookupValue))
-      : needsTicketTags
-        ? await loadTicketTagTokens(d1, input.organizationId, ticketState.id)
-        : new Set<string>();
-
-  // Memoize org business hours & priority SLA policy lookups across actions in this invocation.
-  let businessHoursLoaded = false;
-  let cachedBusinessHours: BusinessHoursSchedule | null = null;
-  const cachedSlaPolicyByPriority = new Map<TicketPriority, SlaPolicyRecord | null>();
-
-  const getSlaContext = async (
-    priority: TicketPriority,
-  ): Promise<{
-    readonly businessHours: BusinessHoursSchedule | null;
-    readonly policy: SlaPolicyRecord | null;
-  }> => {
-    if (!businessHoursLoaded) {
-      cachedBusinessHours = await loadOrgBusinessHours(d1, input.organizationId);
-      businessHoursLoaded = true;
-    }
-    let policy = cachedSlaPolicyByPriority.get(priority);
-    if (policy === undefined) {
-      policy = await resolveMatchingSlaPolicy(d1, input.organizationId, priority);
-      cachedSlaPolicyByPriority.set(priority, policy);
-    }
-    return { businessHours: cachedBusinessHours, policy };
-  };
-
   const executedRuleIds: string[] = [];
+  const skippedRuleIds = rules.map((rule) => rule.id).filter((id) => !unexecuted.has(id));
   const appliedActions: AppliedAutomationActionRecord[] = [];
-  let searchRefreshNeeded = false;
+  let ticketTags: ReadonlySet<string> = refs.ticketTags;
+  let tagsChanged = false;
 
-  for (const candidate of parsedCandidates) {
-    const matched = candidate.conditions.every((cond) =>
-      evaluateCondition(cond, ticketState, subjectLower, customerTags, ticketTags),
-    );
-    if (!matched) {
+  for (const rule of rules) {
+    const state = { ticket, subjectLower, customerTags: refs.customerTags, ticketTags };
+    if (!unexecuted.has(rule.id) || !rule.conditions.every((c) => matchesCondition(c, state))) {
       continue;
     }
 
-    const prevTicketSnapshot: MutableTicketState = { ...ticketState };
-    const prevTicketTagsSnapshot = new Set(ticketTags);
-    const prevSearchRefreshNeeded: boolean = searchRefreshNeeded;
+    // Plan the rule on copies: they replace the current state only once its batch has committed.
+    let next: T = ticket;
+    let changes: Partial<ApplyAutomationsTicket> = {};
+    const nextTags = new Set(ticketTags);
+    const applied: AutomationAction[] = [];
+    const rows = new TicketRows();
+    const tagStatements: D1PreparedStatement[] = [];
 
-    const ruleAppliedLog: Array<{ type: AutomationAction["type"]; value: string | number }> = [];
-    const ruleAppliedRecords: AppliedAutomationActionRecord[] = [];
-    const ruleBatchStatements: D1PreparedStatement[] = [];
-    const pendingWebhooks: Array<{
-      readonly event: string;
-      readonly payload: Record<string, unknown>;
-    }> = [];
-
-    for (const action of candidate.actions) {
+    for (const action of rule.actions) {
       try {
-        switch (action.type) {
-          case "set_priority": {
-            const previousPriority = ticketState.priority;
-            const { businessHours, policy } = await getSlaContext(action.value);
-            ticketState.priority = action.value;
-            ticketState.version += 1;
-            const targets = computeTicketSlaTargets(policy, businessHours, ticketState, nowMs);
-            ticketState.slaBreachNotifiedAt = null;
-
-            ruleBatchStatements.push(
-              d1
-                .prepare(
-                  `UPDATE tickets
-                   SET priority = ?,
-                       sla_policy_id = ?,
-                       first_response_due_at = ?,
-                       resolution_due_at = ?,
-                       next_sla_due_at = ?,
-                       next_sla_kind = ?,
-                       sla_state = ?,
-                       sla_breach_notified_at = NULL,
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE organization_id = ? AND id = ?`,
-                )
-                .bind(
-                  action.value,
-                  targets.slaPolicyId,
-                  targets.firstResponseDueAt,
-                  targets.resolutionDueAt,
-                  targets.nextSlaDueAt,
-                  targets.nextSlaKind,
-                  targets.slaState,
-                  nowMs,
-                  input.organizationId,
-                  ticketState.id,
-                ),
-              buildActivityLogStatement(d1, {
-                organizationId: input.organizationId,
-                ticketId: ticketState.id,
-                actorType: "automation",
-                actorLabel: candidate.rule.name,
-                eventType: "automation.priority_changed",
-                entityType: "ticket",
-                entityId: ticketState.id,
-                metadata: {
-                  ruleId: candidate.rule.id,
-                  fromPriority: previousPriority,
-                  toPriority: action.value,
-                },
-                requestId: input.requestId,
-                createdAt: nowMs,
-              }).statement,
-            );
-            break;
-          }
-
-          case "set_status": {
-            const previousStatus = ticketState.status;
-            const timestamps = computeStatusTimestamps(ticketState, action.value, nowMs);
-            const { businessHours, policy } = await getSlaContext(ticketState.priority);
-            ticketState.status = action.value;
-            ticketState.resolvedAt = timestamps.resolvedAt;
-            ticketState.closedAt = timestamps.closedAt;
-            ticketState.waitingSince = timestamps.waitingSince;
-            ticketState.version += 1;
-            const targets = computeTicketSlaTargets(policy, businessHours, ticketState, nowMs);
-            ticketState.slaBreachNotifiedAt = null;
-
-            ruleBatchStatements.push(
-              d1
-                .prepare(
-                  `UPDATE tickets
-                   SET status = ?,
-                       resolved_at = ?,
-                       closed_at = ?,
-                       waiting_since = ?,
-                       sla_policy_id = ?,
-                       first_response_due_at = ?,
-                       resolution_due_at = ?,
-                       next_sla_due_at = ?,
-                       next_sla_kind = ?,
-                       sla_state = ?,
-                       sla_breach_notified_at = NULL,
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE organization_id = ? AND id = ?`,
-                )
-                .bind(
-                  action.value,
-                  timestamps.resolvedAt,
-                  timestamps.closedAt,
-                  timestamps.waitingSince,
-                  targets.slaPolicyId,
-                  targets.firstResponseDueAt,
-                  targets.resolutionDueAt,
-                  targets.nextSlaDueAt,
-                  targets.nextSlaKind,
-                  targets.slaState,
-                  nowMs,
-                  input.organizationId,
-                  ticketState.id,
-                ),
-              buildActivityLogStatement(d1, {
-                organizationId: input.organizationId,
-                ticketId: ticketState.id,
-                actorType: "automation",
-                actorLabel: candidate.rule.name,
-                eventType: "automation.status_changed",
-                entityType: "ticket",
-                entityId: ticketState.id,
-                metadata: {
-                  ruleId: candidate.rule.id,
-                  fromStatus: previousStatus,
-                  toStatus: action.value,
-                },
-                requestId: input.requestId,
-                createdAt: nowMs,
-              }).statement,
-            );
-
-            if (previousStatus !== action.value) {
-              pendingWebhooks.push({
-                event: "ticket.status_changed",
-                payload: {
-                  ticketId: ticketState.id,
-                  previousStatus,
-                  status: action.value,
-                },
-              });
-            }
-            break;
-          }
-
-          case "assign_user": {
-            const activeMember = await d1
-              .prepare(
-                `SELECT m.user_id
-                 FROM organization_memberships m
-                 INNER JOIN users u ON u.id = m.user_id
-                 WHERE m.organization_id = ?
-                   AND m.user_id = ?
-                   AND m.disabled_at IS NULL
-                   AND u.disabled_at IS NULL
-                 LIMIT 1`,
-              )
-              .bind(input.organizationId, action.value)
-              .first<{ user_id: string }>();
-
-            if (!activeMember) {
-              throw new Error("Target assignee is not an active workspace member.");
-            }
-
-            const assignmentId = generateId(ID_PREFIXES.ticketAssignment);
-            const notificationId = generateId(ID_PREFIXES.notification);
-            ticketState.assignedUserId = action.value;
-            ticketState.version += 1;
-
-            ruleBatchStatements.push(
-              d1
-                .prepare(
-                  `UPDATE tickets
-                   SET assigned_user_id = ?, version = version + 1, updated_at = ?
-                   WHERE organization_id = ? AND id = ?`,
-                )
-                .bind(action.value, nowMs, input.organizationId, ticketState.id),
-              d1
-                .prepare(
-                  `INSERT INTO ticket_assignments (
-                     id, organization_id, ticket_id, assigned_to_user_id, assigned_by_user_id, created_at
-                   ) VALUES (?, ?, ?, ?, NULL, ?)`,
-                )
-                .bind(assignmentId, input.organizationId, ticketState.id, action.value, nowMs),
-              d1
-                .prepare(
-                  `INSERT INTO notifications (
-                     id, organization_id, user_id, ticket_id, type, title, read_at, created_at
-                   ) VALUES (?, ?, ?, ?, 'ticket_assigned', 'Ticket assigned by automation', NULL, ?)`,
-                )
-                .bind(notificationId, input.organizationId, action.value, ticketState.id, nowMs),
-              buildActivityLogStatement(d1, {
-                organizationId: input.organizationId,
-                ticketId: ticketState.id,
-                actorType: "automation",
-                actorLabel: candidate.rule.name,
-                eventType: "automation.assigned",
-                entityType: "ticket",
-                entityId: ticketState.id,
-                metadata: {
-                  ruleId: candidate.rule.id,
-                  assignedUserId: action.value,
-                },
-                requestId: input.requestId,
-                createdAt: nowMs,
-              }).statement,
-            );
-
-            pendingWebhooks.push({
-              event: "ticket.assigned",
-              payload: {
-                ticketId: ticketState.id,
-                assignedUserId: action.value,
-              },
-            });
-            break;
-          }
-
-          case "assign_team": {
-            const team = await d1
-              .prepare("SELECT id FROM teams WHERE organization_id = ? AND id = ? LIMIT 1")
-              .bind(input.organizationId, action.value)
-              .first<{ id: string }>();
-
-            if (!team) {
-              throw new Error("Target team does not exist in this organization.");
-            }
-
-            ticketState.assignedTeamId = action.value;
-            ticketState.version += 1;
-
-            ruleBatchStatements.push(
-              d1
-                .prepare(
-                  `UPDATE tickets
-                   SET assigned_team_id = ?, version = version + 1, updated_at = ?
-                   WHERE organization_id = ? AND id = ?`,
-                )
-                .bind(action.value, nowMs, input.organizationId, ticketState.id),
-              buildActivityLogStatement(d1, {
-                organizationId: input.organizationId,
-                ticketId: ticketState.id,
-                actorType: "automation",
-                actorLabel: candidate.rule.name,
-                eventType: "automation.team_assigned",
-                entityType: "ticket",
-                entityId: ticketState.id,
-                metadata: {
-                  ruleId: candidate.rule.id,
-                  assignedTeamId: action.value,
-                },
-                requestId: input.requestId,
-                createdAt: nowMs,
-              }).statement,
-            );
-            break;
-          }
-
-          case "add_tag": {
-            const tag = await resolveOrCreateTag(d1, input.organizationId, action.value, nowMs);
-            if (!tag) {
-              throw new Error("Target tag could not be resolved.");
-            }
-            ticketTags.add(tag.id);
-            ticketTags.add(tag.name.toLowerCase());
-            searchRefreshNeeded = true;
-
-            ruleBatchStatements.push(
-              d1
-                .prepare(
-                  `INSERT INTO ticket_tags (organization_id, ticket_id, tag_id)
-                   VALUES (?, ?, ?)
-                   ON CONFLICT(ticket_id, tag_id) DO NOTHING`,
-                )
-                .bind(input.organizationId, ticketState.id, tag.id),
-              buildActivityLogStatement(d1, {
-                organizationId: input.organizationId,
-                ticketId: ticketState.id,
-                actorType: "automation",
-                actorLabel: candidate.rule.name,
-                eventType: "automation.tag_added",
-                entityType: "ticket",
-                entityId: ticketState.id,
-                metadata: {
-                  ruleId: candidate.rule.id,
-                  tagId: tag.id,
-                },
-                requestId: input.requestId,
-                createdAt: nowMs,
-              }).statement,
-            );
-            break;
-          }
-
-          case "remove_tag": {
-            const tag = await findExistingTag(d1, input.organizationId, action.value);
-            if (tag) {
-              ticketTags.delete(tag.id);
-              ticketTags.delete(tag.name.toLowerCase());
-              searchRefreshNeeded = true;
-
-              ruleBatchStatements.push(
-                d1
-                  .prepare(
-                    `DELETE FROM ticket_tags
-                     WHERE organization_id = ? AND ticket_id = ? AND tag_id = ?`,
-                  )
-                  .bind(input.organizationId, ticketState.id, tag.id),
-                buildActivityLogStatement(d1, {
-                  organizationId: input.organizationId,
-                  ticketId: ticketState.id,
-                  actorType: "automation",
-                  actorLabel: candidate.rule.name,
-                  eventType: "automation.tag_removed",
-                  entityType: "ticket",
-                  entityId: ticketState.id,
-                  metadata: {
-                    ruleId: candidate.rule.id,
-                    tagId: tag.id,
-                  },
-                  requestId: input.requestId,
-                  createdAt: nowMs,
-                }).statement,
-              );
-            }
-            break;
-          }
-
-          case "snooze_minutes": {
-            const wakeAt = nowMs + action.value * 60_000;
-            const bankedMs =
-              ticketState.snoozedUntil !== null &&
-              ticketState.snoozeStartedAt !== null &&
-              nowMs > ticketState.snoozeStartedAt
-                ? nowMs - ticketState.snoozeStartedAt
-                : 0;
-            const nextSnoozedTotalMs = ticketState.snoozedTotalMs + bankedMs;
-
-            ticketState.snoozedUntil = wakeAt;
-            ticketState.snoozeStartedAt = nowMs;
-            ticketState.snoozedTotalMs = nextSnoozedTotalMs;
-            ticketState.version += 1;
-
-            ruleBatchStatements.push(
-              d1
-                .prepare(
-                  `UPDATE tickets
-                   SET snoozed_until = ?,
-                       snooze_started_at = ?,
-                       snoozed_total_ms = ?,
-                       first_response_due_at = CASE
-                         WHEN first_response_due_at IS NOT NULL THEN first_response_due_at + ?
-                         ELSE NULL
-                       END,
-                       resolution_due_at = CASE
-                         WHEN resolution_due_at IS NOT NULL THEN resolution_due_at + ?
-                         ELSE NULL
-                       END,
-                       next_sla_due_at = CASE
-                         WHEN next_sla_due_at IS NOT NULL THEN next_sla_due_at + ?
-                         ELSE NULL
-                       END,
-                       sla_state = CASE
-                         WHEN sla_state != 'none' THEN 'ok'
-                         ELSE 'none'
-                       END,
-                       version = version + 1,
-                       updated_at = ?
-                   WHERE organization_id = ? AND id = ?`,
-                )
-                .bind(
-                  wakeAt,
-                  nowMs,
-                  nextSnoozedTotalMs,
-                  bankedMs,
-                  bankedMs,
-                  bankedMs,
-                  nowMs,
-                  input.organizationId,
-                  ticketState.id,
-                ),
-              buildActivityLogStatement(d1, {
-                organizationId: input.organizationId,
-                ticketId: ticketState.id,
-                actorType: "automation",
-                actorLabel: candidate.rule.name,
-                eventType: "automation.snoozed",
-                entityType: "ticket",
-                entityId: ticketState.id,
-                metadata: {
-                  ruleId: candidate.rule.id,
-                  snoozeMinutes: action.value,
-                  snoozedUntil: wakeAt,
-                },
-                requestId: input.requestId,
-                createdAt: nowMs,
-              }).statement,
-            );
-            break;
-          }
+        const plan = await planAction(d1, organizationId, action, next, refs, nowMs);
+        changes = { ...changes, ...plan.changes };
+        next = { ...next, ...plan.changes };
+        if (plan.addTag) {
+          tagTokens([plan.addTag]).forEach((token) => nextTags.add(token));
+          tagStatements.push(
+            insertRows(
+              d1,
+              "ticket_tags",
+              [{ organizationId, ticketId: ticket.id, tagId: plan.addTag.id }],
+              { suffix: "ON CONFLICT DO NOTHING" },
+            ),
+          );
         }
-
-        ruleAppliedLog.push({ type: action.type, value: action.value });
-        ruleAppliedRecords.push({
-          ruleId: candidate.rule.id,
-          actionType: action.type,
-          value: action.value,
-        });
+        if (plan.removeTag) {
+          tagTokens([plan.removeTag]).forEach((token) => nextTags.delete(token));
+          tagStatements.push(
+            query(
+              d1,
+              "DELETE FROM ticket_tags WHERE organization_id = ? AND ticket_id = ? AND tag_id = ?",
+              organizationId,
+              ticket.id,
+              plan.removeTag.id,
+            ),
+          );
+        }
+        if (action.type === "assign_user") {
+          rows.add("ticket_assignments", ticket, {
+            id: generateId(ID_PREFIXES.ticketAssignment),
+            organizationId,
+            ticketId: ticket.id,
+            assignedToUserId: action.value,
+            createdAt: nowMs,
+          });
+          rows.add("notifications", ticket, {
+            id: generateId(ID_PREFIXES.notification),
+            organizationId,
+            userId: action.value,
+            ticketId: ticket.id,
+            type: "ticket_assigned",
+            title: "Ticket assigned by automation",
+            createdAt: nowMs,
+          });
+        }
+        if (plan.activity) {
+          rows.add(
+            "activity_logs",
+            ticket,
+            buildActivityLogValues({
+              organizationId,
+              ticketId: ticket.id,
+              actorType: "automation",
+              actorLabel: rule.name,
+              eventType: plan.activity.type,
+              entityType: "ticket",
+              entityId: ticket.id,
+              metadata: { ruleId: rule.id, ...plan.activity.metadata },
+              requestId: input.requestId,
+              createdAt: nowMs,
+            }),
+          );
+        }
+        applied.push(action);
       } catch (err: unknown) {
         // Spec 01 §3.5: log structured action error without aborting remaining rules/actions.
         console.error(
           sanitizeLogPayload({
             event: "automation_action_failed",
-            organizationId: input.organizationId,
-            ruleId: candidate.rule.id,
-            ticketId: ticketState.id,
+            organizationId,
+            ruleId: rule.id,
+            ticketId: ticket.id,
             actionType: action.type,
             error: err,
           }),
@@ -933,68 +589,83 @@ export async function applyAutomations(
       }
     }
 
+    const ticketUpdates: D1PreparedStatement[] = [];
+    if (Object.keys(changes).length > 0) {
+      if ("priority" in changes || "status" in changes || "snoozedUntil" in changes) {
+        const targets = computeContextSlaTargets(refs.sla, next, nowMs);
+        changes = { ...changes, ...targets };
+        next = { ...next, ...targets };
+      }
+      next = { ...next, version: ticket.version + 1 };
+      const set = buildTicketSetClause({ ...changes, updatedAt: nowMs });
+      ticketUpdates.push(
+        query(
+          d1,
+          `UPDATE tickets SET ${set.sql}, version = version + 1
+           WHERE organization_id = ? AND id = ?`,
+          ...set.params,
+          organizationId,
+          ticket.id,
+        ),
+      );
+    }
+
+    const deliveries =
+      env && selfHosts
+        ? await prepareWebhookDeliveries(
+            keyring,
+            refs.endpoints,
+            organizationId,
+            deriveTicketEvents(ticket, next, tagStatements.length > 0 ? ["tags"] : []),
+            nowMs,
+            waitUntil !== undefined,
+          )
+        : [];
+    for (const { row } of deliveries) {
+      rows.add("webhook_deliveries", ticket, row);
+    }
+
     // Fold the `automation_runs` UNIQUE claim into the per-rule atomic `d1.batch(...)`:
     // - Concurrent duplicate execution trips `UNIQUE(organization_id, event_key, rule_id)` and rolls back all mutations.
     // - Transient D1 batch failure rolls back `automation_runs` atomically so retry never permanently skips the rule.
-    const runId = generateId(ID_PREFIXES.automationRun);
-    const insertRunStmt = d1
-      .prepare(
-        `INSERT INTO automation_runs (
-           id, organization_id, rule_id, ticket_id, event_key, applied, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        runId,
-        input.organizationId,
-        candidate.rule.id,
-        ticketState.id,
-        input.eventKey,
-        JSON.stringify(ruleAppliedLog),
-        nowMs,
-      );
-
+    const run = {
+      id: generateId(ID_PREFIXES.automationRun),
+      organizationId,
+      ruleId: rule.id,
+      ticketId: ticket.id,
+      eventKey,
+      applied: JSON.stringify(applied),
+      createdAt: nowMs,
+    };
     try {
-      await d1.batch([insertRunStmt, ...ruleBatchStatements]);
+      await d1.batch([
+        insertRows(d1, "automation_runs", [run]),
+        ...ticketUpdates,
+        ...rows.inserts(d1),
+        ...tagStatements,
+      ]);
     } catch (err: unknown) {
-      Object.assign(ticketState, prevTicketSnapshot);
-      ticketTags.clear();
-      for (const tagToken of prevTicketTagsSnapshot) {
-        ticketTags.add(tagToken);
-      }
-      searchRefreshNeeded = prevSearchRefreshNeeded;
-
-      if (isUniqueConstraintError(err, "automation_runs") || isUniqueConstraintError(err)) {
-        skippedRuleIds.push(candidate.rule.id);
+      if (isUniqueConstraintError(err)) {
+        skippedRuleIds.push(rule.id);
         continue;
       }
       throw err;
     }
 
-    executedRuleIds.push(candidate.rule.id);
-    appliedActions.push(...ruleAppliedRecords);
-
-    if (input.env && input.selfHosts) {
-      for (const hook of pendingWebhooks) {
-        await emitWebhookEvent(d1, keyring, input.env, {
-          organizationId: input.organizationId,
-          event: hook.event,
-          payload: hook.payload,
-          selfHosts: input.selfHosts,
-          waitUntil: input.waitUntil,
-          nowMs,
-        });
-      }
+    ticket = next;
+    ticketTags = nextTags;
+    tagsChanged ||= tagStatements.length > 0;
+    executedRuleIds.push(rule.id);
+    appliedActions.push(
+      ...applied.map(({ type, value }) => ({ ruleId: rule.id, actionType: type, value })),
+    );
+    if (env && selfHosts) {
+      waitUntil?.(sendWebhookDeliveries(d1, keyring, env, { selfHosts }, deliveries, nowMs));
     }
   }
 
-  if (searchRefreshNeeded && input.onSearchRefreshNeeded) {
-    await input.onSearchRefreshNeeded(ticketState.id);
+  if (tagsChanged && input.onSearchRefreshNeeded) {
+    await input.onSearchRefreshNeeded(ticket.id);
   }
-
-  return {
-    executedRuleIds,
-    skippedRuleIds,
-    appliedActions,
-    ticket: ticketState,
-  };
+  return { executedRuleIds, skippedRuleIds, appliedActions, ticket };
 }

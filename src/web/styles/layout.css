@@ -285,8 +285,7 @@
   }
 
   /* Auth 2-column split surface */
-  .auth-layout,
-  .auth-surface {
+  .auth-layout {
     display: grid;
     grid-template-columns: minmax(400px, 560px) minmax(360px, 1fr);
     min-height: 100dvh;
@@ -356,8 +355,7 @@
   }
 
   /* Public CSAT Rating Page (440px centered card) */
-  .csat-layout,
-  .rate-page {
+  .csat-layout {
     min-height: 100dvh;
     display: flex;
     flex-direction: column;
@@ -432,8 +430,7 @@
       grid-template-columns: minmax(0, 1fr);
     }
 
-    .auth-layout,
-    .auth-surface {
+    .auth-layout {
       grid-template-columns: minmax(0, 1fr);
     }
 

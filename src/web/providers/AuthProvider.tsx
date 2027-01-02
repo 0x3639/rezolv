@@ -17,12 +17,14 @@ import { api, ApiError, UNAUTHENTICATED_EVENT } from "../lib/api";
 import { purgeAllClientState } from "../lib/queryClient";
 import type { AuthSession, OkResponse, SwitchWorkspaceResponse } from "../types/api";
 
-export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
+/** `error` means the session could not be checked, which says nothing about being signed out. */
+type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "error";
 
-export interface AuthContextValue {
+interface AuthContextValue {
   readonly status: AuthStatus;
   readonly session: AuthSession | null;
-  readonly error: ApiError | null;
+  /** What went wrong while `status` is `error`; `refresh` tries again. */
+  readonly error: unknown;
   readonly refresh: () => Promise<AuthSession | null>;
   /**
    * Defense-in-depth atomic state purge + fresh session fetch after Login, Signup,
@@ -35,7 +37,7 @@ export interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-export interface AuthProviderProps {
+interface AuthProviderProps {
   readonly children: ReactNode;
   /** Optional pre-hydrated session for deterministic unit tests (skips initial probe if provided). */
   readonly initialSession?: AuthSession | null;
@@ -45,57 +47,44 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
   const queryClient = useQueryClient();
   const hasInitialSession = initialSession !== undefined;
 
-  const [session, setSession] = useState<AuthSession | null>(
-    hasInitialSession ? initialSession : null,
+  const [session, setSession] = useState<AuthSession | null>(initialSession ?? null);
+  const [status, setStatus] = useState<AuthStatus>(
+    !hasInitialSession ? "loading" : initialSession ? "authenticated" : "unauthenticated",
   );
-  const [status, setStatus] = useState<AuthStatus>(() => {
-    if (!hasInitialSession) {
-      return "loading";
-    }
-    return initialSession ? "authenticated" : "unauthenticated";
-  });
-  const [error, setError] = useState<ApiError | null>(null);
+  const [error, setError] = useState<unknown>(null);
 
+  // Only the latest probe may write state; signing out invalidates probes in flight.
   const probeIdRef = useRef(0);
 
   const refresh = useCallback(async (): Promise<AuthSession | null> => {
-    const currentProbe = ++probeIdRef.current;
+    const probeId = ++probeIdRef.current;
+    const settle = (nextStatus: AuthStatus, nextSession: AuthSession | null, cause?: unknown) => {
+      if (probeIdRef.current === probeId) {
+        setSession(nextSession);
+        setStatus(nextStatus);
+        setError(cause ?? null);
+      }
+      return nextSession;
+    };
     try {
-      const next = await api<AuthSession>("/api/auth/me", {
-        method: "GET",
-        skipUnauthEvent: true,
-      });
-      if (probeIdRef.current !== currentProbe) {
-        return next;
-      }
-      setSession(next);
-      setStatus("authenticated");
-      setError(null);
-      return next;
-    } catch (err: unknown) {
-      if (probeIdRef.current !== currentProbe) {
-        return null;
-      }
-      if (err instanceof ApiError && err.status === 401) {
-        setSession(null);
-        setStatus("unauthenticated");
-        setError(null);
-        return null;
-      }
-      setSession(null);
-      setStatus("unauthenticated");
-      setError(
-        err instanceof ApiError
-          ? err
-          : new ApiError({
-              status: 0,
-              code: "network_error",
-              message: err instanceof Error ? err.message : "Failed to verify session.",
-            }),
+      return settle(
+        "authenticated",
+        await api<AuthSession>("/api/auth/me", { skipUnauthEvent: true }),
       );
-      return null;
+    } catch (err: unknown) {
+      return err instanceof ApiError && err.status === 401
+        ? settle("unauthenticated", null)
+        : settle("error", null, err);
     }
   }, []);
+
+  const clearSession = useCallback(async (): Promise<void> => {
+    probeIdRef.current += 1;
+    await purgeAllClientState(queryClient);
+    setSession(null);
+    setStatus("unauthenticated");
+    setError(null);
+  }, [queryClient]);
 
   const completeAuthTransition = useCallback(async (): Promise<AuthSession | null> => {
     await purgeAllClientState(queryClient);
@@ -105,19 +94,12 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
   const logout = useCallback(async (): Promise<void> => {
     probeIdRef.current += 1;
     try {
-      await api<OkResponse>("/api/auth/logout", {
-        method: "POST",
-        skipUnauthEvent: true,
-      });
+      await api<OkResponse>("/api/auth/logout", { method: "POST", skipUnauthEvent: true });
     } catch {
       // Even if the session was already revoked or offline, purge all client state unconditionally.
-    } finally {
-      await purgeAllClientState(queryClient);
-      setSession(null);
-      setStatus("unauthenticated");
-      setError(null);
     }
-  }, [queryClient]);
+    await clearSession();
+  }, [clearSession]);
 
   const switchWorkspace = useCallback(
     async (organizationId: string): Promise<AuthSession | null> => {
@@ -125,88 +107,27 @@ export function AuthProvider({ children, initialSession }: AuthProviderProps): R
         method: "POST",
         body: { organizationId },
       });
-      await purgeAllClientState(queryClient);
-      return refresh();
+      return completeAuthTransition();
     },
-    [queryClient, refresh],
+    [completeAuthTransition],
   );
 
   // Initial session probe on mount (skipped when `initialSession` is explicitly supplied in tests)
   useEffect(() => {
-    if (hasInitialSession) {
-      return;
+    if (!hasInitialSession) {
+      void refresh();
     }
-    const controller = new AbortController();
-    const currentProbe = ++probeIdRef.current;
-
-    void api<AuthSession>("/api/auth/me", {
-      method: "GET",
-      signal: controller.signal,
-      skipUnauthEvent: true,
-    })
-      .then((next) => {
-        if (controller.signal.aborted || probeIdRef.current !== currentProbe) {
-          return;
-        }
-        setSession(next);
-        setStatus("authenticated");
-        setError(null);
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted || probeIdRef.current !== currentProbe) {
-          return;
-        }
-        setSession(null);
-        setStatus("unauthenticated");
-        if (err instanceof ApiError && err.status === 401) {
-          setError(null);
-        } else {
-          setError(
-            err instanceof ApiError
-              ? err
-              : new ApiError({
-                  status: 0,
-                  code: "network_error",
-                  message: err instanceof Error ? err.message : "Failed to verify session.",
-                }),
-          );
-        }
-      });
-
-    return () => {
-      controller.abort();
-    };
-  }, [hasInitialSession]);
+  }, [hasInitialSession, refresh]);
 
   // Global 401 `unauthenticated` listener: atomic cache purge & redirect via RequireAuth
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const handleUnauthenticated = () => {
-      probeIdRef.current += 1;
-      void purgeAllClientState(queryClient).finally(() => {
-        setSession(null);
-        setStatus("unauthenticated");
-        setError(null);
-      });
-    };
+    const handleUnauthenticated = (): void => void clearSession();
     window.addEventListener(UNAUTHENTICATED_EVENT, handleUnauthenticated);
-    return () => {
-      window.removeEventListener(UNAUTHENTICATED_EVENT, handleUnauthenticated);
-    };
-  }, [queryClient]);
+    return () => window.removeEventListener(UNAUTHENTICATED_EVENT, handleUnauthenticated);
+  }, [clearSession]);
 
   const value = useMemo<AuthContextValue>(
-    () => ({
-      status,
-      session,
-      error,
-      refresh,
-      completeAuthTransition,
-      logout,
-      switchWorkspace,
-    }),
+    () => ({ status, session, error, refresh, completeAuthTransition, logout, switchWorkspace }),
     [status, session, error, refresh, completeAuthTransition, logout, switchWorkspace],
   );
 

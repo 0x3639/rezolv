@@ -1,32 +1,34 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
 import { useState, type FormEvent, type ReactElement } from "react";
+import { TICKET_PRIORITIES } from "../../../../shared/types";
 import {
   Badge,
   Button,
-  ConfirmAlertDialog,
+  CheckboxField,
+  ConfirmTargetDialog,
   EmptyState,
-  ErrorState,
-  SkeletonLines,
+  FormError,
+  SelectField,
+  TextField,
 } from "../../../components/ui";
-import { api, encodePathSegment, queryKeys } from "../../../lib";
-import { useAuth } from "../../../providers/AuthProvider";
-import { useToast } from "../../../providers/ToastProvider";
-import { TICKET_PRIORITIES } from "../../../../shared/types";
+import { useAppMutation } from "../../../hooks/useAppMutation";
+import { useSlaSettings } from "../../../hooks/useWorkspaceData";
+import { useWorkspace } from "../../../hooks/useWorkspace";
+import { api, encodePathSegment } from "../../../lib";
 import type {
   BusinessHoursDay,
   BusinessHoursSchedule,
   DayOfWeek,
-  SlaOverviewResponse,
+  OkResponse,
   SlaPolicyItem,
   TicketPriority,
 } from "../../../types/api";
-import { getErrorMessage, isAdminRole, SettingsSectionShell } from "./sectionMeta";
+import { SettingsQuerySection } from "./sectionMeta";
 
-const DAY_LABELS: readonly { readonly dayOfWeek: DayOfWeek; readonly name: string }[] = [
+const DAYS: readonly { readonly dayOfWeek: DayOfWeek; readonly name: string }[] = [
   { dayOfWeek: 0, name: "Sunday" },
   { dayOfWeek: 1, name: "Monday" },
   { dayOfWeek: 2, name: "Tuesday" },
@@ -50,12 +52,17 @@ const COMMON_TIMEZONES = [
   "Australia/Sydney",
 ] as const;
 
-const DEFAULT_DAYS: readonly BusinessHoursDay[] = DAY_LABELS.map(({ dayOfWeek }) => ({
-  dayOfWeek,
-  enabled: dayOfWeek >= 1 && dayOfWeek <= 5,
-  startMinute: 540,
-  endMinute: 1020,
-}));
+const PRIORITY_CHOICES: readonly { readonly value: TicketPriority | ""; readonly label: string }[] =
+  [
+    { value: "", label: "Default (all unmatched priorities)" },
+    ...TICKET_PRIORITIES.map((value) => ({ value, label: value })),
+  ];
+
+/** Policies and business hours feed the due dates shown in ticket lists and counts. */
+const SLA_QUERY_KEYS = [["sla-settings"], ["tickets"], ["ticket-counts"]];
+
+const DEFAULT_START_MINUTE = 9 * 60;
+const DEFAULT_END_MINUTE = 17 * 60;
 
 function minutesToTimeStr(minutes: number): string {
   const clamped = Math.max(0, Math.min(1439, minutes));
@@ -69,58 +76,48 @@ function timeStrToMinutes(value: string): number {
   const hh = Number(hhStr);
   const mm = Number(mmStr);
   if (!Number.isInteger(hh) || !Number.isInteger(mm)) {
-    return 540;
+    return DEFAULT_START_MINUTE;
   }
   return Math.max(0, Math.min(1440, hh * 60 + mm));
 }
 
-function normalizeDays(source: readonly BusinessHoursDay[] | undefined): BusinessHoursDay[] {
-  const map = new Map<DayOfWeek, BusinessHoursDay>();
-  for (const d of DEFAULT_DAYS) {
-    map.set(d.dayOfWeek, d);
-  }
-  if (source) {
-    for (const d of source) {
-      map.set(d.dayOfWeek, d);
-    }
-  }
-  return DAY_LABELS.map(({ dayOfWeek }) => map.get(dayOfWeek)!);
+/** One row per weekday; days the schedule does not mention default to Mon–Fri, 9 to 5. */
+function normalizeDays(source: readonly BusinessHoursDay[] = []): BusinessHoursDay[] {
+  return DAYS.map(
+    ({ dayOfWeek }) =>
+      source.find((day) => day.dayOfWeek === dayOfWeek) ?? {
+        dayOfWeek,
+        enabled: dayOfWeek >= 1 && dayOfWeek <= 5,
+        startMinute: DEFAULT_START_MINUTE,
+        endMinute: DEFAULT_END_MINUTE,
+      },
+  );
 }
 
 function BusinessHoursForm({
   initial,
   canEdit,
-  onSaved,
 }: {
   readonly initial: BusinessHoursSchedule | null;
   readonly canEdit: boolean;
-  readonly onSaved: () => Promise<void>;
 }): ReactElement {
-  const toast = useToast();
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
   const [timeZone, setTimeZone] = useState(initial?.timeZone ?? "UTC");
-  const [days, setDays] = useState<BusinessHoursDay[]>(() => normalizeDays(initial?.days));
-  const [holidays, setHolidays] = useState<string[]>(() => [...(initial?.holidays ?? [])]);
+  const [days, setDays] = useState(() => normalizeDays(initial?.days));
+  const [holidays, setHolidays] = useState<readonly string[]>(initial?.holidays ?? []);
   const [newHoliday, setNewHoliday] = useState("");
-  const [formError, setFormError] = useState<string | null>(null);
 
-  const saveMutation = useMutation({
-    mutationFn: (payload: BusinessHoursSchedule) =>
+  const save = useAppMutation({
+    mutationFn: (body: BusinessHoursSchedule) =>
       api<{ businessHours: BusinessHoursSchedule }>("/api/sla/business-hours", {
         method: "PUT",
-        body: payload,
+        body,
       }),
-    onSuccess: async () => {
-      setFormError(null);
-      await onSaved();
-      toast.success("Business hours saved.");
-    },
-    onError: (err) => {
-      const msg = getErrorMessage(err, "Failed to save business hours.");
-      setFormError(msg);
-      toast.error(msg);
-    },
+    invalidate: SLA_QUERY_KEYS,
+    success: "Business hours saved.",
+    errorFallback: "Failed to save business hours.",
   });
+  const locked = !canEdit || save.isPending;
 
   const updateDay = (dayOfWeek: DayOfWeek, patch: Partial<BusinessHoursDay>): void => {
     setDays((prev) => prev.map((d) => (d.dayOfWeek === dayOfWeek ? { ...d, ...patch } : d)));
@@ -129,75 +126,46 @@ function BusinessHoursForm({
   const handleAddHoliday = (): void => {
     const trimmed = newHoliday.trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-      setFormError("Holiday must be in YYYY-MM-DD format.");
+      save.setFormError("Holiday must be in YYYY-MM-DD format.");
       return;
     }
-    if (!holidays.includes(trimmed)) {
-      setHolidays((prev) => [...prev, trimmed].sort());
-    }
+    setHolidays((prev) => [...new Set([...prev, trimmed])].sort());
     setNewHoliday("");
-    setFormError(null);
+    save.setFormError(null);
   };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    if (!canEdit || saveMutation.isPending) {
+    if (locked) {
       return;
     }
     if (timeZone.trim().length === 0) {
-      setFormError("IANA timezone is required.");
+      save.setFormError("IANA timezone is required.");
       return;
     }
-    setFormError(null);
-    saveMutation.mutate({
-      enabled,
-      timeZone: timeZone.trim(),
-      days,
-      holidays,
-    });
+    save.mutate({ enabled, timeZone: timeZone.trim(), days, holidays });
   };
 
   return (
     <form className="card" onSubmit={handleSubmit} noValidate>
       <div className="card-header">
         <h3 className="card-title">Business Hours</h3>
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "6px",
-            fontSize: "var(--text-ui)",
-            cursor: "pointer",
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(e) => setEnabled(e.target.checked)}
-            disabled={!canEdit || saveMutation.isPending}
-          />
-          <span>Enforce business hours</span>
-        </label>
+        <CheckboxField checked={enabled} onChange={setEnabled} disabled={locked}>
+          Enforce business hours
+        </CheckboxField>
       </div>
 
-      {formError ? (
-        <div className="banner banner--red" role="alert" style={{ marginBottom: "12px" }}>
-          <span>{formError}</span>
-        </div>
-      ) : null}
+      <FormError message={save.formError} style={{ marginBottom: "12px" }} />
 
-      <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-        <div className="field">
-          <label className="field-label" htmlFor="sla-timezone">
-            IANA Timezone
-          </label>
-          <input
+      <div className="stack" style={{ gap: "14px" }}>
+        <div>
+          <TextField
             id="sla-timezone"
+            label="IANA Timezone"
             list="sla-timezone-list"
-            className="input"
             value={timeZone}
-            onChange={(e) => setTimeZone(e.target.value)}
-            disabled={!canEdit || saveMutation.isPending}
+            onChange={setTimeZone}
+            disabled={locked}
             placeholder="America/New_York"
           />
           <datalist id="sla-timezone-list">
@@ -207,13 +175,13 @@ function BusinessHoursForm({
           </datalist>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+        <div className="stack" style={{ gap: "8px" }}>
           <span className="field-label">Weekly Schedule</span>
-          {DAY_LABELS.map(({ dayOfWeek, name }) => {
-            const row = days.find((d) => d.dayOfWeek === dayOfWeek) ?? DEFAULT_DAYS[dayOfWeek]!;
+          {days.map((day) => {
+            const name = DAYS[day.dayOfWeek]?.name ?? "";
             return (
               <div
-                key={dayOfWeek}
+                key={day.dayOfWeek}
                 style={{
                   display: "grid",
                   gridTemplateColumns: "minmax(110px, 140px) repeat(2, minmax(110px, 1fr))",
@@ -221,81 +189,65 @@ function BusinessHoursForm({
                   gap: "10px",
                 }}
               >
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "8px",
-                    fontSize: "var(--text-ui)",
-                    cursor: "pointer",
-                  }}
+                <CheckboxField
+                  checked={day.enabled}
+                  onChange={(checked) => updateDay(day.dayOfWeek, { enabled: checked })}
+                  disabled={locked}
                 >
+                  {name}
+                </CheckboxField>
+                {(["start", "end"] as const).map((edge) => (
                   <input
-                    type="checkbox"
-                    checked={row.enabled}
-                    onChange={(e) => updateDay(dayOfWeek, { enabled: e.target.checked })}
-                    disabled={!canEdit || saveMutation.isPending}
+                    key={edge}
+                    type="time"
+                    aria-label={`${name} ${edge} time`}
+                    className="input input--sm"
+                    value={minutesToTimeStr(day[`${edge}Minute`])}
+                    onChange={(event) =>
+                      updateDay(day.dayOfWeek, {
+                        [`${edge}Minute`]: timeStrToMinutes(event.target.value),
+                      })
+                    }
+                    disabled={locked || !day.enabled}
                   />
-                  <span>{name}</span>
-                </label>
-                <input
-                  type="time"
-                  aria-label={`${name} start time`}
-                  className="input input--sm"
-                  value={minutesToTimeStr(row.startMinute)}
-                  onChange={(e) =>
-                    updateDay(dayOfWeek, { startMinute: timeStrToMinutes(e.target.value) })
-                  }
-                  disabled={!canEdit || !row.enabled || saveMutation.isPending}
-                />
-                <input
-                  type="time"
-                  aria-label={`${name} end time`}
-                  className="input input--sm"
-                  value={minutesToTimeStr(row.endMinute)}
-                  onChange={(e) =>
-                    updateDay(dayOfWeek, { endMinute: timeStrToMinutes(e.target.value) })
-                  }
-                  disabled={!canEdit || !row.enabled || saveMutation.isPending}
-                />
+                ))}
               </div>
             );
           })}
         </div>
 
-        <div className="field">
-          <label className="field-label" htmlFor="sla-new-holiday">
-            Holidays (YYYY-MM-DD)
-          </label>
-          <div className="input-group">
-            <input
-              id="sla-new-holiday"
-              type="date"
-              className="input input--sm"
-              value={newHoliday}
-              onChange={(e) => setNewHoliday(e.target.value)}
-              disabled={!canEdit || saveMutation.isPending}
-            />
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!canEdit || saveMutation.isPending || newHoliday.trim().length === 0}
-              onClick={handleAddHoliday}
-            >
-              Add holiday
-            </Button>
-          </div>
+        <div>
+          <TextField
+            id="sla-new-holiday"
+            label="Holidays (YYYY-MM-DD)"
+            type="date"
+            compact
+            value={newHoliday}
+            onChange={setNewHoliday}
+            disabled={locked}
+            addon={
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={locked || newHoliday.trim().length === 0}
+                onClick={handleAddHoliday}
+              >
+                Add holiday
+              </Button>
+            }
+          />
           {holidays.length > 0 ? (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "6px" }}>
-              {holidays.map((dateStr) => (
-                <Badge key={dateStr} tone="neutral" style={{ fontFamily: "var(--font-mono)" }}>
-                  {dateStr}
+            <div className="row" style={{ gap: "6px", marginTop: "12px" }}>
+              {holidays.map((date) => (
+                <Badge key={date} className="font-mono">
+                  {date}
                   {canEdit ? (
                     <button
                       type="button"
-                      aria-label={`Remove holiday ${dateStr}`}
-                      onClick={() => setHolidays((prev) => prev.filter((h) => h !== dateStr))}
-                      style={{ marginLeft: "4px", fontWeight: "var(--weight-bold)" }}
+                      className="strong"
+                      aria-label={`Remove holiday ${date}`}
+                      onClick={() => setHolidays((prev) => prev.filter((h) => h !== date))}
+                      style={{ marginLeft: "4px" }}
                     >
                       ×
                     </button>
@@ -312,7 +264,7 @@ function BusinessHoursForm({
             variant="primary"
             size="sm"
             disabled={!canEdit}
-            loading={saveMutation.isPending}
+            loading={save.isPending}
           >
             Save business hours
           </Button>
@@ -322,178 +274,118 @@ function BusinessHoursForm({
   );
 }
 
+type PolicyInput = Pick<
+  SlaPolicyItem,
+  "name" | "priority" | "firstResponseMinutes" | "resolutionMinutes" | "enabled"
+>;
+
 interface PolicyEditorProps {
   readonly editing: SlaPolicyItem | null;
   readonly busy: boolean;
-  readonly onSubmit: (payload: {
-    name: string;
-    priority: TicketPriority | null;
-    firstResponseMinutes: number | null;
-    resolutionMinutes: number | null;
-    enabled: boolean;
-  }) => void;
-  readonly onCancel?: () => void;
+  readonly onSubmit: (policy: PolicyInput) => void;
+  readonly onCancel: () => void;
+}
+
+/** Empty means "no target"; `undefined` marks anything that is not a positive integer. */
+function parseTargetMinutes(value: string): number | null | undefined {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const minutes = Number(trimmed);
+  return Number.isInteger(minutes) && minutes >= 1 ? minutes : undefined;
 }
 
 function PolicyEditor({ editing, busy, onSubmit, onCancel }: PolicyEditorProps): ReactElement {
   const [name, setName] = useState(editing?.name ?? "");
-  const [priority, setPriority] = useState<string>(editing?.priority ?? "");
-  const [firstResponse, setFirstResponse] = useState(
-    editing?.firstResponseMinutes != null ? String(editing.firstResponseMinutes) : "",
-  );
-  const [resolution, setResolution] = useState(
-    editing?.resolutionMinutes != null ? String(editing.resolutionMinutes) : "",
-  );
+  const [priority, setPriority] = useState<TicketPriority | "">(editing?.priority ?? "");
+  const [firstResponse, setFirstResponse] = useState(String(editing?.firstResponseMinutes ?? ""));
+  const [resolution, setResolution] = useState(String(editing?.resolutionMinutes ?? ""));
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    const trimmedName = name.trim();
-    if (!trimmedName) {
+    const firstResponseMinutes = parseTargetMinutes(firstResponse);
+    const resolutionMinutes = parseTargetMinutes(resolution);
+    if (!name.trim()) {
       setError("Policy name is required.");
-      return;
-    }
-    const frNum = firstResponse.trim() ? Number(firstResponse.trim()) : null;
-    const resNum = resolution.trim() ? Number(resolution.trim()) : null;
-    if (frNum !== null && (!Number.isInteger(frNum) || frNum < 1)) {
+    } else if (firstResponseMinutes === undefined) {
       setError("First response minutes must be a positive integer.");
-      return;
-    }
-    if (resNum !== null && (!Number.isInteger(resNum) || resNum < 1)) {
+    } else if (resolutionMinutes === undefined) {
       setError("Resolution minutes must be a positive integer.");
-      return;
-    }
-    if (frNum === null && resNum === null) {
+    } else if (firstResponseMinutes === null && resolutionMinutes === null) {
       setError("Set at least one of First Response or Resolution target minutes.");
-      return;
+    } else {
+      setError(null);
+      onSubmit({
+        name: name.trim(),
+        priority: priority || null,
+        firstResponseMinutes,
+        resolutionMinutes,
+        enabled,
+      });
     }
-    setError(null);
-    onSubmit({
-      name: trimmedName,
-      priority: priority ? (priority as TicketPriority) : null,
-      firstResponseMinutes: frNum,
-      resolutionMinutes: resNum,
-      enabled,
-    });
   };
 
   return (
     <form className="card card--surface" onSubmit={handleSubmit} noValidate>
-      <h4
-        style={{
-          fontSize: "var(--text-ui)",
-          fontWeight: "var(--weight-bold)",
-          marginBottom: "10px",
-        }}
-      >
+      <h4 className="strong" style={{ fontSize: "var(--text-ui)", marginBottom: "10px" }}>
         {editing ? `Edit SLA policy: ${editing.name}` : "Create SLA policy"}
       </h4>
-      {error ? (
-        <div className="banner banner--red" role="alert" style={{ marginBottom: "10px" }}>
-          <span>{error}</span>
-        </div>
-      ) : null}
+      <FormError message={error} style={{ marginBottom: "10px" }} />
 
       <div className="form-grid">
-        <div className="field">
-          <label className="field-label" htmlFor="sla-policy-name">
-            Policy name
-          </label>
-          <input
-            id="sla-policy-name"
-            className="input input--sm"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Urgent SLA"
-            disabled={busy}
-            required
-          />
-        </div>
-
-        <div className="field">
-          <label className="field-label" htmlFor="sla-policy-priority">
-            Applies to priority
-          </label>
-          <select
-            id="sla-policy-priority"
-            className="select select--sm"
-            value={priority}
-            onChange={(e) => setPriority(e.target.value)}
-            disabled={busy}
-          >
-            <option value="">Default (all unmatched priorities)</option>
-            {TICKET_PRIORITIES.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="field">
-          <label className="field-label" htmlFor="sla-policy-fr">
-            First response (minutes)
-          </label>
-          <input
-            id="sla-policy-fr"
-            type="number"
-            min={1}
-            className="input input--sm"
-            value={firstResponse}
-            onChange={(e) => setFirstResponse(e.target.value)}
-            placeholder="60"
-            disabled={busy}
-          />
-        </div>
-
-        <div className="field">
-          <label className="field-label" htmlFor="sla-policy-res">
-            Resolution (minutes)
-          </label>
-          <input
-            id="sla-policy-res"
-            type="number"
-            min={1}
-            className="input input--sm"
-            value={resolution}
-            onChange={(e) => setResolution(e.target.value)}
-            placeholder="480"
-            disabled={busy}
-          />
-        </div>
+        <TextField
+          id="sla-policy-name"
+          label="Policy name"
+          compact
+          value={name}
+          onChange={setName}
+          placeholder="Urgent SLA"
+          disabled={busy}
+          required
+        />
+        <SelectField
+          id="sla-policy-priority"
+          label="Applies to priority"
+          compact
+          value={priority}
+          onChange={setPriority}
+          options={PRIORITY_CHOICES}
+          disabled={busy}
+        />
+        <TextField
+          id="sla-policy-fr"
+          label="First response (minutes)"
+          type="number"
+          min={1}
+          compact
+          value={firstResponse}
+          onChange={setFirstResponse}
+          placeholder="60"
+          disabled={busy}
+        />
+        <TextField
+          id="sla-policy-res"
+          label="Resolution (minutes)"
+          type="number"
+          min={1}
+          compact
+          value={resolution}
+          onChange={setResolution}
+          placeholder="480"
+          disabled={busy}
+        />
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "12px",
-          flexWrap: "wrap",
-          marginTop: "12px",
-        }}
-      >
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "6px",
-            fontSize: "var(--text-ui)",
-            cursor: "pointer",
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(e) => setEnabled(e.target.checked)}
-            disabled={busy}
-          />
-          <span>Policy enabled</span>
-        </label>
+      <div className="row row--between" style={{ marginTop: "12px" }}>
+        <CheckboxField checked={enabled} onChange={setEnabled} disabled={busy}>
+          Policy enabled
+        </CheckboxField>
 
         <div className="form-actions">
-          {onCancel ? (
+          {editing ? (
             <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
               Cancel
             </Button>
@@ -508,248 +400,165 @@ function PolicyEditor({ editing, busy, onSubmit, onCancel }: PolicyEditorProps):
   );
 }
 
-export function SlaSection(): ReactElement {
-  const { session } = useAuth();
-  const canEdit = isAdminRole(session?.role);
-  const toast = useToast();
-  const queryClient = useQueryClient();
+const formatTarget = (minutes: number | null): string => (minutes != null ? `${minutes}m` : "—");
 
-  const [editingPolicy, setEditingPolicy] = useState<SlaPolicyItem | null>(null);
+export function SlaSection(): ReactElement {
+  const { isAdmin: canEdit, orgId } = useWorkspace();
+
+  // `null` edits nothing, i.e. shows the create form; `formKey` starts a fresh form.
+  const [editing, setEditing] = useState<SlaPolicyItem | null>(null);
+  const [formKey, setFormKey] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState<SlaPolicyItem | null>(null);
 
-  const query = useQuery({
-    queryKey: queryKeys.slaSettings(),
-    queryFn: ({ signal }) => api<SlaOverviewResponse>("/api/sla", { signal }),
-  });
-
-  const invalidateSla = async (): Promise<void> => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.slaSettings() }),
-      queryClient.invalidateQueries({ queryKey: queryKeys.tickets() }),
-      queryClient.invalidateQueries({ queryKey: queryKeys.ticketCounts() }),
-    ]);
+  const openEditor = (policy: SlaPolicyItem | null): void => {
+    setEditing(policy);
+    setFormKey((prev) => prev + 1);
   };
 
-  const createPolicyMutation = useMutation({
-    mutationFn: (payload: {
-      name: string;
-      priority: TicketPriority | null;
-      firstResponseMinutes: number | null;
-      resolutionMinutes: number | null;
-      enabled: boolean;
-    }) =>
-      api<{ policy: SlaPolicyItem }>("/api/sla/policies", {
-        method: "POST",
-        body: payload,
-      }),
-    onSuccess: async () => {
-      await invalidateSla();
-      toast.success("SLA policy created.");
-    },
-    onError: (err) => {
-      toast.error(getErrorMessage(err, "Failed to create SLA policy."));
-    },
+  const query = useSlaSettings(orgId);
+
+  const create = useAppMutation({
+    mutationFn: (body: PolicyInput) =>
+      api<{ policy: SlaPolicyItem }>("/api/sla/policies", { method: "POST", body }),
+    // An emptied form keeps a second click from creating the same policy again.
+    onSuccess: () => openEditor(null),
+    invalidate: SLA_QUERY_KEYS,
+    success: "SLA policy created.",
+    errorFallback: "Failed to create SLA policy.",
   });
 
-  const updatePolicyMutation = useMutation({
-    mutationFn: ({
-      id,
-      patch,
-    }: {
-      id: string;
-      patch: {
-        name?: string;
-        priority?: TicketPriority | null;
-        firstResponseMinutes?: number | null;
-        resolutionMinutes?: number | null;
-        enabled?: boolean;
-      };
-    }) =>
+  const update = useAppMutation({
+    mutationFn: ({ id, patch }: { readonly id: string; readonly patch: Partial<PolicyInput> }) =>
       api<{ policy: SlaPolicyItem }>(`/api/sla/policies/${encodePathSegment(id)}`, {
         method: "PATCH",
         body: patch,
       }),
-    onSuccess: async () => {
-      setEditingPolicy(null);
-      await invalidateSla();
-      toast.success("SLA policy updated.");
-    },
-    onError: (err) => {
-      toast.error(getErrorMessage(err, "Failed to update SLA policy."));
-    },
+    invalidate: SLA_QUERY_KEYS,
+    success: "SLA policy updated.",
+    errorFallback: "Failed to update SLA policy.",
   });
 
-  const deletePolicyMutation = useMutation({
-    mutationFn: (id: string) =>
-      api<{ ok: true }>(`/api/sla/policies/${encodePathSegment(id)}`, {
-        method: "DELETE",
-      }),
-    onSuccess: async () => {
+  const remove = useAppMutation({
+    mutationFn: ({ id }: SlaPolicyItem) =>
+      api<OkResponse>(`/api/sla/policies/${encodePathSegment(id)}`, { method: "DELETE" }),
+    onSuccess: (_, policy) => {
       setDeleteTarget(null);
-      await invalidateSla();
-      toast.success("SLA policy deleted.");
+      if (editing?.id === policy.id) {
+        openEditor(null);
+      }
     },
-    onError: (err) => {
-      toast.error(getErrorMessage(err, "Failed to delete SLA policy."));
-    },
+    invalidate: SLA_QUERY_KEYS,
+    success: "SLA policy deleted.",
+    errorFallback: "Failed to delete SLA policy.",
   });
-
-  if (query.isPending) {
-    return (
-      <SettingsSectionShell
-        id="sla"
-        title="SLA"
-        description="Configure IANA business hours, holiday exclusions, and response/resolution SLA policies."
-      >
-        <SkeletonLines lines={5} />
-      </SettingsSectionShell>
-    );
-  }
-
-  if (query.isError) {
-    return (
-      <SettingsSectionShell
-        id="sla"
-        title="SLA"
-        description="Configure IANA business hours, holiday exclusions, and response/resolution SLA policies."
-      >
-        <ErrorState
-          title="Could not load SLA configuration"
-          error={query.error}
-          onRetry={() => {
-            void query.refetch();
-          }}
-        />
-      </SettingsSectionShell>
-    );
-  }
-
-  const { businessHours, policies } = query.data;
-  const bhKey = JSON.stringify(businessHours ?? "none");
 
   return (
-    <SettingsSectionShell
+    <SettingsQuerySection
       id="sla"
-      title="SLA"
       description="Configure IANA business hours, holiday exclusions, and response/resolution SLA policies."
+      query={query}
+      errorTitle="Could not load SLA configuration"
     >
-      <BusinessHoursForm
-        key={bhKey}
-        initial={businessHours}
-        canEdit={canEdit}
-        onSaved={invalidateSla}
-      />
-
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-        <div className="card-header" style={{ marginBottom: 0 }}>
-          <h3 className="card-title">SLA Policies</h3>
-          <Badge tone="neutral">{policies.length}</Badge>
-        </div>
-
-        {canEdit ? (
-          <PolicyEditor
-            key={editingPolicy ? `${editingPolicy.id}:${editingPolicy.updatedAt}` : "new"}
-            editing={editingPolicy}
-            busy={createPolicyMutation.isPending || updatePolicyMutation.isPending}
-            onCancel={editingPolicy ? () => setEditingPolicy(null) : undefined}
-            onSubmit={(payload) => {
-              if (editingPolicy) {
-                updatePolicyMutation.mutate({ id: editingPolicy.id, patch: payload });
-              } else {
-                createPolicyMutation.mutate(payload);
-              }
-            }}
+      {({ businessHours, policies }) => (
+        <>
+          <BusinessHoursForm
+            key={JSON.stringify(businessHours)}
+            initial={businessHours}
+            canEdit={canEdit}
           />
-        ) : null}
 
-        {policies.length === 0 ? (
-          <EmptyState
-            title="No SLA policies configured"
-            description="Create priority-specific or default SLA policies to track first-response and resolution targets."
-          />
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-            {policies.map((policy) => (
-              <div
-                key={policy.id}
-                className="card"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "12px",
-                  flexWrap: "wrap",
+          <div className="card stack">
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <h3 className="card-title">SLA Policies</h3>
+              <Badge>{policies.length}</Badge>
+            </div>
+
+            {canEdit ? (
+              <PolicyEditor
+                key={formKey}
+                editing={editing}
+                busy={create.isPending || update.isPending}
+                onCancel={() => openEditor(null)}
+                onSubmit={(policy) => {
+                  if (editing) {
+                    update.mutate(
+                      { id: editing.id, patch: policy },
+                      // Pausing another policy must not close this editor.
+                      { onSuccess: () => openEditor(null) },
+                    );
+                  } else {
+                    create.mutate(policy);
+                  }
                 }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                  <div
-                    style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}
-                  >
-                    <span style={{ fontWeight: "var(--weight-bold)" }}>{policy.name}</span>
-                    <Badge tone={policy.priority ? "blue" : "violet"}>
-                      {policy.priority ? `Priority: ${policy.priority}` : "Default"}
-                    </Badge>
-                    <Badge tone={policy.enabled ? "green" : "neutral"}>
-                      {policy.enabled ? "Enabled" : "Paused"}
-                    </Badge>
-                  </div>
-                  <span className="field-hint">
-                    First response:{" "}
-                    {policy.firstResponseMinutes != null ? `${policy.firstResponseMinutes}m` : "—"}{" "}
-                    · Resolution:{" "}
-                    {policy.resolutionMinutes != null ? `${policy.resolutionMinutes}m` : "—"}
-                  </span>
-                </div>
+              />
+            ) : null}
 
-                {canEdit ? (
-                  <div className="form-actions">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={updatePolicyMutation.isPending}
-                      onClick={() =>
-                        updatePolicyMutation.mutate({
-                          id: policy.id,
-                          patch: { enabled: !policy.enabled },
-                        })
-                      }
-                    >
-                      {policy.enabled ? "Pause" : "Enable"}
-                    </Button>
-                    <Button variant="ghost" size="sm" onClick={() => setEditingPolicy(policy)}>
-                      Edit
-                    </Button>
-                    <Button variant="danger" size="sm" onClick={() => setDeleteTarget(policy)}>
-                      <Trash2 size={14} aria-hidden="true" />
-                      Delete
-                    </Button>
+            {policies.length === 0 ? (
+              <EmptyState
+                title="No SLA policies configured"
+                description="Create priority-specific or default SLA policies to track first-response and resolution targets."
+              />
+            ) : (
+              <div className="stack" style={{ gap: "8px" }}>
+                {policies.map((policy) => (
+                  <div key={policy.id} className="card row row--between">
+                    <div className="stack" style={{ gap: "4px" }}>
+                      <div className="row">
+                        <span className="strong">{policy.name}</span>
+                        <Badge tone={policy.priority ? "blue" : "violet"}>
+                          {policy.priority ? `Priority: ${policy.priority}` : "Default"}
+                        </Badge>
+                        <Badge tone={policy.enabled ? "green" : "neutral"}>
+                          {policy.enabled ? "Enabled" : "Paused"}
+                        </Badge>
+                      </div>
+                      <span className="field-hint">
+                        First response: {formatTarget(policy.firstResponseMinutes)} · Resolution:{" "}
+                        {formatTarget(policy.resolutionMinutes)}
+                      </span>
+                    </div>
+
+                    {canEdit ? (
+                      <div className="form-actions">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          // The open editor has its own switch and would overwrite this one.
+                          disabled={update.isPending || editing?.id === policy.id}
+                          onClick={() =>
+                            update.mutate({ id: policy.id, patch: { enabled: !policy.enabled } })
+                          }
+                        >
+                          {policy.enabled ? "Pause" : "Enable"}
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => openEditor(policy)}>
+                          Edit
+                        </Button>
+                        <Button variant="danger" size="sm" onClick={() => setDeleteTarget(policy)}>
+                          <Trash2 size={14} aria-hidden="true" />
+                          Delete
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
-                ) : null}
+                ))}
               </div>
-            ))}
+            )}
           </div>
-        )}
-      </div>
 
-      <ConfirmAlertDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
-        }}
-        title="Delete SLA policy?"
-        description={
-          deleteTarget
-            ? `Delete "${deleteTarget.name}"? New tickets will no longer be evaluated against this policy.`
-            : ""
-        }
-        confirmLabel="Delete policy"
-        busy={deletePolicyMutation.isPending}
-        onConfirm={() => {
-          if (deleteTarget) {
-            deletePolicyMutation.mutate(deleteTarget.id);
-          }
-        }}
-      />
-    </SettingsSectionShell>
+          <ConfirmTargetDialog
+            target={deleteTarget}
+            onClose={() => setDeleteTarget(null)}
+            title="Delete SLA policy?"
+            description={({ name }) =>
+              `Delete "${name}"? New tickets will no longer be evaluated against this policy.`
+            }
+            confirmLabel="Delete policy"
+            busy={remove.isPending}
+            onConfirm={remove.mutate}
+          />
+        </>
+      )}
+    </SettingsQuerySection>
   );
 }

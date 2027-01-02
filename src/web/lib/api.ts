@@ -6,7 +6,7 @@ export const UNAUTHENTICATED_EVENT = "app:unauthenticated";
 const SAFE_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const CSRF_COOKIE_NAMES = ["__Host-rezolv_csrf", "rezolv_csrf"] as const;
 
-export interface ApiErrorOptions {
+interface ApiErrorOptions {
   readonly status: number;
   readonly code: string;
   readonly message: string;
@@ -33,8 +33,29 @@ export class ApiError extends Error {
   }
 }
 
+export function getErrorMessage(
+  error: unknown,
+  fallback = "An unexpected error occurred.",
+): string {
+  return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
+}
+
 export function encodePathSegment(segment: string): string {
   return encodeURIComponent(segment);
+}
+
+/** Appends the non-empty `params` to `path`. */
+export function withQuery(
+  path: string,
+  params: Readonly<Record<string, string | null | undefined>>,
+): string {
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(params)) {
+    if (value) {
+      search.set(name, value);
+    }
+  }
+  return search.size > 0 ? `${path}?${search.toString()}` : path;
 }
 
 /**
@@ -80,7 +101,7 @@ export function readCsrfCookie(cookieSource?: string): string | null {
   return null;
 }
 
-export interface ApiRequestInit extends Omit<RequestInit, "body"> {
+interface ApiRequestInit extends Omit<RequestInit, "body"> {
   readonly body?: unknown;
   /** Suppresses dispatching `app:unauthenticated` on `401 unauthenticated` (e.g., initial session probe). */
   readonly skipUnauthEvent?: boolean;
@@ -256,4 +277,27 @@ export async function api<T = void>(path: string, init: ApiRequestInit = {}): Pr
   }
 
   return rawText as unknown as T;
+}
+
+interface ListPage<T> {
+  readonly items: readonly T[];
+  readonly hasMore?: boolean;
+  readonly nextCursor?: string | null;
+}
+
+/**
+ * Loads every page of a cursor-paginated list. For lists the UI needs whole (pickers, name
+ * lookups, management tables); long feeds use `useInfiniteQuery` instead.
+ */
+export async function fetchAllPages<T>(path: string, signal?: AbortSignal): Promise<T[]> {
+  const items: T[] = [];
+  const base = `${path}${path.includes("?") ? "&" : "?"}limit=100`;
+  let cursor: string | null = null;
+  do {
+    const url: string = cursor ? `${base}&cursor=${encodeURIComponent(cursor)}` : base;
+    const page: ListPage<T> = await api<ListPage<T>>(url, { signal });
+    items.push(...page.items);
+    cursor = page.hasMore && page.nextCursor !== cursor ? (page.nextCursor ?? null) : null;
+  } while (cursor);
+  return items;
 }

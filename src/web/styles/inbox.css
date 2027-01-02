@@ -493,6 +493,15 @@
     text-decoration: none;
   }
 
+  .chip-remove {
+    display: inline-flex;
+    align-items: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+  }
+
   /* Rich Composer Card */
   .composer {
     flex: none;

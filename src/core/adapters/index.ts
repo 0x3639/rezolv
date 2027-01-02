@@ -4,9 +4,7 @@
 export {
   AdapterValidationError,
   assertNat,
-  assertU32,
   BEND_NAT_MAX,
-  boundedArraySchema,
   fromBendList,
   fromBendMaybe,
   IdCanonicalizer,
@@ -45,8 +43,6 @@ export {
   isSessionValid,
   principalToAuthzPrincipal,
   scopePermitsOp,
-  SESSION_EVENTS,
-  stepSession,
   type ApiScope,
   type AuthzApiKeyScopes,
   type AuthzDecision,
@@ -58,29 +54,23 @@ export {
   type InboxLattice,
   type LiveMembershipState,
   type Principal,
-  type SessionEvent,
   type SessionState,
   type SingleUseTokenClaimResult,
   type SingleUseTokenState,
 } from "./authz";
 
 export {
-  addBusinessMinutes,
-  addBusinessMinutesFast,
   addBusinessMinutesZoned,
   applySnooze,
   applyWake,
-  businessMinutesBetween,
   evaluateSla,
   filterUnexecutedRules,
   isOpenForCounts,
-  isRuleExecuted,
-  isScheduleOpen,
   matchesQueue,
   MAX_BUSINESS_HOLIDAYS,
   MAX_BUSINESS_MINUTES,
+  maxReachableBusinessMinutes,
   QUEUE_KINDS,
-  queueCountIncrement,
   TICKET_LIFECYCLE_STATUSES,
   TICKET_MSG_KINDS,
   transitionTicket,
@@ -96,7 +86,6 @@ export {
   type TicketMsgKind,
   type TicketSlaEvent,
   type TicketSlaState,
-  type WeekSchedule,
 } from "./ticket-sla";
 
 export {
@@ -132,12 +121,9 @@ export {
 
 export {
   checkDestination,
-  checkHost,
   classifyRedirectPath,
-  ipv4FromHextets,
   isBlockedIpv4,
   isBlockedIpv6,
-  isNonPublicIpv4,
   SSRF_SCHEMES,
   stripTrailingDots,
   type Ipv4Octets,

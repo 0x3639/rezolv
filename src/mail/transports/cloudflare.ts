@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { normalizeMessageId } from "../utils";
 import {
+  buildMailHeaders,
   CLOUDFLARE_MAX_RAW_ATTACHMENT_BYTES,
   OutgoingMailTransportError,
   precheckOutgoingMessage,
@@ -10,7 +11,7 @@ import {
   type OutgoingMailTransport,
 } from "./types";
 
-export const CLOUDFLARE_SEND_TIMEOUT_MS = 15_000;
+const CLOUDFLARE_SEND_TIMEOUT_MS = 15_000;
 
 const RETRYABLE_CF_CODES: readonly string[] = ["E_RATE_LIMIT_EXCEEDED", "E_DAILY_LIMIT_EXCEEDED"];
 
@@ -22,45 +23,26 @@ const PERMANENT_CF_CODES: readonly string[] = [
   "E_HEADER_USE_API_FIELD",
 ];
 
-function extractErrorDetails(err: unknown): {
+interface SendErrorDetails {
   readonly code: string;
   readonly message: string;
   readonly status: number | undefined;
-} {
-  const messageParts: string[] = [];
-  let extractedCode = "";
-  let extractedStatus: number | undefined;
-  let current: unknown = err;
+}
 
-  for (let depth = 0; depth < 4 && current !== null && current !== undefined; depth += 1) {
-    if (typeof current === "string") {
-      messageParts.push(current);
-      break;
-    }
-    if (typeof current === "object") {
-      if ("code" in current && typeof current.code === "string" && extractedCode.length === 0) {
-        extractedCode = current.code;
-      }
-      if (
-        "status" in current &&
-        typeof current.status === "number" &&
-        extractedStatus === undefined
-      ) {
-        extractedStatus = current.status;
-      }
-      if ("message" in current && typeof current.message === "string") {
-        messageParts.push(current.message);
-      }
-      current = "cause" in current ? current.cause : undefined;
-    } else {
-      break;
-    }
+/** Collects the first `code` / `status` and every message along the error's `cause` chain. */
+function extractErrorDetails(err: unknown, depth = 0): SendErrorDetails {
+  if (typeof err === "string") {
+    return { code: "", message: err, status: undefined };
   }
-
+  if (typeof err !== "object" || err === null || depth >= 4) {
+    return { code: "", message: "", status: undefined };
+  }
+  const { code, status, message, cause } = err as Readonly<Record<string, unknown>>;
+  const inner = extractErrorDetails(cause, depth + 1);
   return {
-    code: extractedCode,
-    message: messageParts.join(" | "),
-    status: extractedStatus,
+    code: typeof code === "string" && code.length > 0 ? code : inner.code,
+    message: `${typeof message === "string" ? message : ""} | ${inner.message}`,
+    status: typeof status === "number" ? status : inner.status,
   };
 }
 
@@ -78,36 +60,29 @@ export function classifyCloudflareSendError(err: unknown): OutgoingMailTransport
 
   const { code, message, status } = extractErrorDetails(err);
   const combined = `${code} ${message}`;
+  const isRateLimited =
+    status === 429 || /\b429\b/.test(combined) || /rate[\s_-]?limit/i.test(combined);
 
-  for (const retryCode of RETRYABLE_CF_CODES) {
-    if (code === retryCode || combined.includes(retryCode)) {
-      return new OutgoingMailTransportError(
-        "retryable_throttle",
-        retryCode,
-        `Cloudflare Email Sending throttled request (${retryCode}).`,
-        status ?? 429,
-      );
-    }
-  }
-
-  if (status === 429 || /\b429\b/.test(combined) || /rate[\s_-]?limit/i.test(combined)) {
+  const retryCode =
+    RETRYABLE_CF_CODES.find((known) => combined.includes(known)) ??
+    (isRateLimited ? "E_RATE_LIMIT_EXCEEDED" : undefined);
+  if (retryCode) {
     return new OutgoingMailTransportError(
       "retryable_throttle",
-      "E_RATE_LIMIT_EXCEEDED",
-      "Cloudflare Email Sending rate-limited request (429).",
-      429,
+      retryCode,
+      `Cloudflare Email Sending throttled request (${retryCode}).`,
+      status ?? 429,
     );
   }
 
-  for (const permCode of PERMANENT_CF_CODES) {
-    if (code === permCode || combined.includes(permCode)) {
-      return new OutgoingMailTransportError(
-        "permanent_rejected",
-        permCode,
-        `Cloudflare Email Sending rejected request (${permCode}).`,
-        status ?? 400,
-      );
-    }
+  const permanentCode = PERMANENT_CF_CODES.find((known) => combined.includes(known));
+  if (permanentCode) {
+    return new OutgoingMailTransportError(
+      "permanent_rejected",
+      permanentCode,
+      `Cloudflare Email Sending rejected request (${permanentCode}).`,
+      status ?? 400,
+    );
   }
 
   return new OutgoingMailTransportError(
@@ -118,49 +93,17 @@ export function classifyCloudflareSendError(err: unknown): OutgoingMailTransport
   );
 }
 
-/**
- * Constructs a strictly typed `EmailMessageBuilder` payload with ZERO `as` type casts:
- * - Passes raw `Uint8Array` directly in `attachments[].content` (no base64 round-trips)
- * - Always populates required `disposition: "attachment"`
- * - Normalizes allowlisted `In-Reply-To` and `References` headers
- */
-export function buildCloudflareEmailMessage(msg: OutgoingMailMessage): EmailMessageBuilder {
-  const headers: Record<string, string> = {};
-  if (msg.headers) {
-    for (const [k, v] of Object.entries(msg.headers)) {
-      headers[k] = v;
-    }
-  }
-  if (msg.inReplyTo) {
-    const normalized = normalizeMessageId(msg.inReplyTo);
-    if (normalized) {
-      headers["In-Reply-To"] = normalized;
-    }
-  }
-  if (msg.references && msg.references.length > 0) {
-    const normalizedRefs: string[] = [];
-    for (const ref of msg.references) {
-      const normalized = normalizeMessageId(ref);
-      if (normalized) {
-        normalizedRefs.push(normalized);
-      }
-    }
-    if (normalizedRefs.length > 0) {
-      headers["References"] = normalizedRefs.join(" ");
-    }
-  }
-
-  const attachments: EmailAttachment[] | undefined =
-    msg.attachments && msg.attachments.length > 0
-      ? msg.attachments.map((att): EmailAttachment => ({
-          disposition: "attachment",
-          filename: att.filename,
-          type: att.contentType,
-          content: att.content,
-        }))
-      : undefined;
-
-  const builder: EmailMessageBuilder = {
+/** Builds the typed binding payload; raw `Uint8Array` attachments need no base64 round-trip. */
+function buildCloudflareEmailMessage(msg: OutgoingMailMessage): EmailMessageBuilder {
+  // The platform assigns the Message-ID itself and rejects one supplied by the caller.
+  const headers = buildMailHeaders({ ...msg, messageId: undefined });
+  const attachments = (msg.attachments ?? []).map((att): EmailAttachment => ({
+    disposition: "attachment",
+    filename: att.filename,
+    type: att.contentType,
+    content: att.content,
+  }));
+  return {
     from: msg.from,
     to: msg.to,
     subject: msg.subject,
@@ -168,10 +111,8 @@ export function buildCloudflareEmailMessage(msg: OutgoingMailMessage): EmailMess
     ...(msg.html !== undefined ? { html: msg.html } : {}),
     ...(msg.replyTo !== undefined ? { replyTo: msg.replyTo } : {}),
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
-    ...(attachments !== undefined ? { attachments } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
   };
-
-  return builder;
 }
 
 /**

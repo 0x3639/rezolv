@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import { Hono, type Context } from "hono";
 import * as z from "zod";
-import { isSessionValid } from "../core";
 import {
   generateCsrfToken,
   generateOneTimeToken,
@@ -13,15 +12,16 @@ import {
   hashSessionToken,
   resolveSearchEncryptionMode,
   timingSafeEqualStrings,
+  utf8Decode,
   validatePasswordPolicy,
   verifyPasswordOrDecoy,
 } from "../crypto";
 import {
   assertSingleRowChanged,
-  getChangedRowCount,
+  collectErrorMessages,
   isUniqueConstraintError,
 } from "../db/d1-helpers";
-import type { Env } from "../env";
+import { resolveDeploymentMode, type Env } from "../env";
 import {
   assertSameOrigin,
   buildRateLimitKey,
@@ -31,17 +31,19 @@ import {
   hashRateLimitPart,
   invalidateDeploymentHostsCache,
   isTurnstileEnabled,
-  parseCookies,
   requirePrincipal,
   requireSession,
   requireSessionAuth,
-  resolveCookieConfig,
+  resolveOptionalSession,
   setSessionCookies,
   verifyTurnstile,
   type AppEnv,
+  type RateLimitBindingName,
+  type SessionRecord,
 } from "../middleware";
-import { sanitizeLogPayload, stripTrailingDotsLinear } from "../security";
-import { buildActivityLogStatement, recordActivity } from "../services/primitives";
+import { readBodyWithByteLimit } from "../repos";
+import { stripTrailingDotsLinear } from "../security";
+import { buildActivityLogStatement } from "../services/primitives";
 import {
   ConflictError,
   ERROR_CODES,
@@ -50,32 +52,29 @@ import {
   PayloadTooLargeError,
   UnauthorizedError,
   ValidationError,
+  type AppError,
 } from "../shared/errors";
 import { generateId, ID_PREFIXES } from "../shared/ids";
 import {
-  DEPLOYMENT_MODES,
+  isRole,
   MAIL_PROVIDERS,
-  ROLES,
-  type DeploymentMode,
   type InviteRole,
   type MailProviderId,
   type Role,
   type SystemMailKind,
 } from "../shared/types";
 
-export const SESSION_TTL_SECONDS = 14 * 24 * 60 * 60; // 14 days
-export const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1_000;
+const SESSION_TTL_SECONDS = 14 * 24 * 60 * 60; // 14 days
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1_000;
 export const PASSWORD_RESET_TTL_MS = 30 * 60 * 1_000; // 30 minutes (Spec 02 §2.5)
 export const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1_000; // 7 days
 
-export const MAX_AUTH_JSON_BODY_BYTES = 64 * 1024;
+const MAX_AUTH_JSON_BODY_BYTES = 64 * 1024;
 const FIFTEEN_MINUTES_MS = 15 * 60_000;
-const ONE_DAY_MS = 24 * 60 * 60_000;
+export const ONE_DAY_MS = 24 * 60 * 60_000;
 
 const EMAIL_LOCAL_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const VALID_ROLE_SET = new Set<string>(ROLES);
-const VALID_MAIL_PROVIDER_SET = new Set<string>(MAIL_PROVIDERS);
 
 export interface SystemMailMessage {
   readonly kind: SystemMailKind;
@@ -102,28 +101,31 @@ export interface ParsedInboxAddress {
   readonly domain: string;
 }
 
-/**
- * Resolves `DEPLOYMENT_MODE` fail-closed to `"single_tenant"` (Single Mode default).
- */
-export function resolveDeploymentMode(raw: string | undefined | null): DeploymentMode {
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if ((DEPLOYMENT_MODES as readonly string[]).includes(trimmed)) {
-      return trimmed as DeploymentMode;
-    }
+/** Whether the deployment accepts signups at all; single_tenant still closes after bootstrap. */
+function acceptsSignups(env: Pick<Env, "ALLOW_SIGNUPS" | "DEPLOYMENT_MODE">): boolean {
+  const flag = env.ALLOW_SIGNUPS?.trim().toLowerCase();
+  switch (resolveDeploymentMode(env.DEPLOYMENT_MODE)) {
+    case "single_tenant":
+      return flag !== "false";
+    case "invite_only":
+      return false;
+    case "multi_tenant":
+      // Requires explicit ALLOW_SIGNUPS="true" (Spec 02 §1.2)
+      return flag === "true";
   }
-  return "single_tenant";
 }
 
 function isValidDomainHostname(domain: string): boolean {
-  if (domain.length === 0 || domain.length > 253) {
-    return false;
-  }
   const labels = domain.split(".");
-  if (labels.length < 2) {
-    return false;
-  }
-  return labels.every((label) => DOMAIN_LABEL_RE.test(label));
+  return (
+    domain.length <= 253 &&
+    labels.length >= 2 &&
+    labels.every((label) => DOMAIN_LABEL_RE.test(label))
+  );
+}
+
+function hostnameOf(url: string | undefined): string {
+  return stripTrailingDotsLinear(URL.parse(url ?? "")?.hostname ?? "");
 }
 
 /**
@@ -133,38 +135,15 @@ function isValidDomainHostname(domain: string): boolean {
 export function resolveAllowedInboxDomains(
   env: Pick<Env, "ALLOWED_INBOX_DOMAINS" | "APP_URL">,
 ): string[] {
-  const seen = new Set<string>();
-  const domains: string[] = [];
-
-  if (
-    typeof env.ALLOWED_INBOX_DOMAINS === "string" &&
-    env.ALLOWED_INBOX_DOMAINS.trim().length > 0
-  ) {
-    for (const entry of env.ALLOWED_INBOX_DOMAINS.split(",")) {
-      const normalized = stripTrailingDotsLinear(entry.trim().toLowerCase());
-      if (isValidDomainHostname(normalized) && !seen.has(normalized)) {
-        seen.add(normalized);
-        domains.push(normalized);
-      }
-    }
+  const configured = (env.ALLOWED_INBOX_DOMAINS ?? "")
+    .split(",")
+    .map((entry) => stripTrailingDotsLinear(entry.trim().toLowerCase()))
+    .filter(isValidDomainHostname);
+  if (configured.length > 0) {
+    return [...new Set(configured)];
   }
-
-  if (domains.length === 0 && typeof env.APP_URL === "string" && env.APP_URL.trim().length > 0) {
-    try {
-      const host = stripTrailingDotsLinear(new URL(env.APP_URL).hostname.toLowerCase());
-      if (isValidDomainHostname(host)) {
-        domains.push(host);
-      }
-    } catch {
-      // Fall through to default domain below.
-    }
-  }
-
-  if (domains.length === 0) {
-    domains.push("rezolv.help");
-  }
-
-  return domains;
+  const appHost = hostnameOf(env.APP_URL);
+  return [isValidDomainHostname(appHost) ? appHost : "rezolv.help"];
 }
 
 /**
@@ -172,36 +151,25 @@ export function resolveAllowedInboxDomains(
  */
 export function resolveCanonicalAppUrl(env: Pick<Env, "APP_URL">, requestUrl?: string): string {
   for (const candidate of [env.APP_URL, requestUrl]) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      try {
-        const parsed = new URL(candidate.trim());
-        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-          return parsed.origin;
-        }
-      } catch {
-        // Try next fallback
-      }
+    const parsed = URL.parse(candidate ?? "");
+    if (parsed?.protocol === "https:" || parsed?.protocol === "http:") {
+      return parsed.origin;
     }
   }
   return "https://rezolv.help";
 }
 
-export function normalizeEmail(raw: string): string {
+function normalizeEmail(raw: string): string {
   return raw.trim().normalize("NFKC").toLowerCase();
 }
 
 export function parseEmailParts(raw: string): ParsedInboxAddress {
   const email = normalizeEmail(raw);
-  if (email.length === 0 || email.length > 254) {
-    throw new ValidationError("Email address is invalid.");
-  }
-  const atIndex = email.indexOf("@");
-  if (atIndex <= 0 || atIndex !== email.lastIndexOf("@")) {
-    throw new ValidationError("Email address is invalid.");
-  }
-  const localPart = email.slice(0, atIndex);
-  const domain = stripTrailingDotsLinear(email.slice(atIndex + 1));
+  const [localPart = "", rawDomain = "", ...rest] = email.split("@");
+  const domain = stripTrailingDotsLinear(rawDomain);
   if (
+    email.length > 254 ||
+    rest.length > 0 ||
     !EMAIL_LOCAL_RE.test(localPart) ||
     localPart.startsWith(".") ||
     localPart.endsWith(".") ||
@@ -237,110 +205,193 @@ export function validateInboxEmailAddress(
 /**
  * Masks an email address for public invitation previews so raw PII is never exposed.
  */
-export function maskEmail(email: string): string {
-  const normalized = normalizeEmail(email);
-  const atIndex = normalized.indexOf("@");
-  if (atIndex <= 0) {
-    return "***";
-  }
-  const local = normalized.slice(0, atIndex);
-  const domain = normalized.slice(atIndex + 1);
-
+function maskEmail(email: string): string {
+  const [local = "", domain = ""] = normalizeEmail(email).split("@");
+  const [firstLabel = "", ...parentLabels] = domain.split(".");
   const maskedLocal =
-    local.length <= 1
-      ? "*"
-      : local.length === 2
-        ? `${local[0]}***`
-        : `${local[0]}***${local[local.length - 1]}`;
-
-  const domainParts = domain.split(".");
-  if (domainParts.length < 2) {
-    return `${maskedLocal}@***`;
-  }
-  const firstLabel = domainParts[0] ?? "";
-  const tld = domainParts.slice(1).join(".");
-  const maskedDomainHead = firstLabel.length > 0 ? `${firstLabel[0]}***` : "***";
-  return `${maskedLocal}@${maskedDomainHead}.${tld}`;
+    local.length <= 1 ? "*" : `${local[0]}***${local.length > 2 ? local.slice(-1) : ""}`;
+  return `${maskedLocal}@${firstLabel.slice(0, 1)}***.${parentLabels.join(".")}`;
 }
 
 /**
- * Streams a request body up to `maxBytes`, aborting & cancelling the underlying stream
- * immediately on overflow with `413 payload_too_large` (never buffering unbounded bodies).
+ * Reads and validates a JSON body of at most 64 KiB, streaming so that an oversized or
+ * mis-declared body is aborted with `413 payload_too_large` instead of being buffered.
  */
-export async function readBoundedText(
-  request: Request,
-  maxBytes: number = MAX_AUTH_JSON_BODY_BYTES,
-): Promise<string> {
-  const contentLengthHeader = request.headers.get("content-length");
-  if (contentLengthHeader !== null) {
-    const declaredLength = Number(contentLengthHeader.trim());
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      await request.body?.cancel().catch(() => undefined);
-      throw new PayloadTooLargeError("Request body exceeds the maximum allowed size.");
-    }
-  }
-
-  const body = request.body;
-  if (!body) {
-    return "";
-  }
-
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new PayloadTooLargeError("Request body exceeds the maximum allowed size.");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (totalBytes === 0) {
-    return "";
-  }
-  if (chunks.length === 1) {
-    return new TextDecoder().decode(chunks[0]);
-  }
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
-}
-
 export async function parseJsonBody<T>(c: Context<AppEnv>, schema: z.ZodType<T>): Promise<T> {
-  const rawText = await readBoundedText(c.req.raw, MAX_AUTH_JSON_BODY_BYTES);
+  const bytes = await readBodyWithByteLimit(c.req.raw.body, MAX_AUTH_JSON_BODY_BYTES).catch(
+    (err: unknown) => {
+      throw err instanceof PayloadTooLargeError
+        ? new PayloadTooLargeError("Request body exceeds the maximum allowed size.")
+        : err;
+    },
+  );
   let parsed: unknown;
   try {
-    parsed = rawText.length === 0 ? {} : JSON.parse(rawText);
+    parsed = bytes.length === 0 ? {} : JSON.parse(utf8Decode(bytes));
   } catch {
     throw new ValidationError("Request body must be valid JSON.");
   }
   return schema.parse(parsed);
 }
 
-function applyCookies(c: Context<AppEnv>, writer: (headers: Headers) => void): void {
-  const headers = new Headers();
-  writer(headers);
-  for (const cookie of headers.getSetCookie()) {
-    c.header("Set-Cookie", cookie, { append: true });
-  }
+/** Native rate limit keyed on hashed request attributes. */
+async function limitNative(
+  c: Context<AppEnv>,
+  binding: RateLimitBindingName,
+  prefix: string,
+  ...parts: string[]
+): Promise<void> {
+  await checkNativeRateLimit(c.env, binding, await buildRateLimitKey(prefix, ...parts));
+}
+
+/** D1 fixed-window rate limit keyed on a hashed request attribute. */
+async function limitD1(
+  c: Context<AppEnv>,
+  prefix: string,
+  part: string,
+  limit: number,
+  windowMs: number,
+): Promise<void> {
+  await checkD1RateLimit(c.env.DB, { key: await buildRateLimitKey(prefix, part), limit, windowMs });
+}
+
+/**
+ * D1 batches cannot branch, so a guarded write yields NULL for a NOT NULL column when its
+ * precondition no longer holds. That aborts and rolls back the whole batch, which this detects.
+ */
+export function isGuardAbort(err: unknown): boolean {
+  return /NOT NULL constraint failed/i.test(collectErrorMessages(err));
+}
+
+/** Maps a unique violation on one of the named tables to its API error; other errors pass through. */
+function mapUniqueViolation(err: unknown, byTable: Readonly<Record<string, AppError>>): unknown {
+  const match = Object.entries(byTable).find(([table]) => isUniqueConstraintError(err, table));
+  return match ? match[1] : err;
+}
+
+interface SessionTokens {
+  readonly sessionToken: string;
+  readonly csrfToken: string;
+  readonly tokenHash: string;
+  readonly csrfTokenHash: string;
+}
+
+async function issueSessionTokens(c: Context<AppEnv>): Promise<SessionTokens> {
+  const keyring = c.get("keyring");
+  const sessionToken = generateSessionToken();
+  const csrfToken = generateCsrfToken();
+  const [tokenHash, csrfTokenHash] = await Promise.all([
+    hashSessionToken(keyring, sessionToken),
+    hashCsrfToken(keyring, csrfToken),
+  ]);
+  return { sessionToken, csrfToken, tokenHash, csrfTokenHash };
+}
+
+/** Sends the cookies of a session whose token hashes have been committed. */
+function sendSessionCookies(c: Context<AppEnv>, tokens: SessionTokens): void {
+  setSessionCookies(c.res.headers, {
+    sessionToken: tokens.sessionToken,
+    csrfToken: tokens.csrfToken,
+    maxAgeSeconds: SESSION_TTL_SECONDS,
+    requestUrl: c.req.url,
+    appEnv: c.env.APP_ENV,
+  });
+}
+
+async function insertSession(
+  c: Context<AppEnv>,
+  tokens: SessionTokens,
+  userId: string,
+  organizationId: string,
+  now: number,
+): Promise<D1PreparedStatement> {
+  return c.env.DB.prepare(
+    `INSERT INTO sessions (id, user_id, organization_id, token_hash, csrf_token_hash, user_agent, ip_hash, expires_at, last_seen_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    generateId(ID_PREFIXES.session),
+    userId,
+    organizationId,
+    tokens.tokenHash,
+    tokens.csrfTokenHash,
+    c.req.header("user-agent")?.trim().slice(0, 256) || null,
+    await hashRateLimitPart(c.get("clientIp")),
+    now + SESSION_TTL_MS,
+    now,
+    now,
+  );
+}
+
+/** Replaces the tokens of the caller's session, optionally moving it to another workspace. */
+function rotateSession(
+  c: Context<AppEnv>,
+  tokens: SessionTokens,
+  session: SessionRecord,
+  organizationId: string,
+  now: number,
+): D1PreparedStatement {
+  return c.env.DB.prepare(
+    `UPDATE sessions
+     SET organization_id = ?, token_hash = ?, csrf_token_hash = ?, last_seen_at = ?, expires_at = ?
+     WHERE id = ? AND user_id = ?`,
+  ).bind(
+    organizationId,
+    tokens.tokenHash,
+    tokens.csrfTokenHash,
+    now,
+    now + SESSION_TTL_MS,
+    session.id,
+    session.userId,
+  );
+}
+
+function insertUser(
+  db: D1Database,
+  user: AccountSummary,
+  passwordHash: string,
+  now: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO users (id, email, name, password_hash, avatar_url, disabled_at, last_login_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
+    )
+    .bind(user.id, user.email, user.name, passwordHash, now, now, now);
+}
+
+function touchLastLogin(db: D1Database, userId: string, now: number): D1PreparedStatement {
+  return db
+    .prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?")
+    .bind(now, now, userId);
+}
+
+/** Invalidates every outstanding reset token of a user. */
+function burnResetTokens(db: D1Database, userId: string, now: number): D1PreparedStatement {
+  return db
+    .prepare("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL")
+    .bind(now, userId);
+}
+
+/** Activity log entry of a user acting on their own account or workspace. */
+export function auditStatement(
+  c: Context<AppEnv>,
+  user: { readonly id: string; readonly name: string },
+  organizationId: string,
+  eventType: string,
+  entity: { readonly type: string; readonly id: string },
+  metadata: Record<string, unknown> = {},
+): D1PreparedStatement {
+  return buildActivityLogStatement(c.env.DB, {
+    organizationId,
+    actorUserId: user.id,
+    actorType: "user",
+    actorLabel: user.name,
+    eventType,
+    entityType: entity.type,
+    entityId: entity.id,
+    metadata,
+    requestId: c.get("requestId"),
+  }).statement;
 }
 
 function buildOrgSlug(workspaceName: string, suffix?: string): string {
@@ -351,137 +402,91 @@ function buildOrgSlug(workspaceName: string, suffix?: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
-  const safeBase = base.length > 0 ? base : "workspace";
-  return suffix ? `${safeBase}-${suffix}` : safeBase;
-}
-
-function randomSlugSuffix(): string {
-  const bytes = new Uint8Array(4);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${base || "workspace"}${suffix ? `-${suffix}` : ""}`;
 }
 
 function resolveDefaultInboxProvider(env: Pick<Env, "MAIL_PROVIDER">): MailProviderId {
   const candidate = env.MAIL_PROVIDER?.trim();
-  if (candidate && VALID_MAIL_PROVIDER_SET.has(candidate)) {
-    return candidate as MailProviderId;
-  }
-  return "cloudflare";
-}
-
-function collectDeploymentHosts(env: Pick<Env, "APP_URL">, requestUrl: string): string[] {
-  const hosts = new Set<string>();
-  for (const candidate of [env.APP_URL, requestUrl]) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      try {
-        const host = stripTrailingDotsLinear(new URL(candidate).hostname.toLowerCase());
-        if (host.length > 0) {
-          hosts.add(host);
-        }
-      } catch {
-        // Ignore malformed fallback URL.
-      }
-    }
-  }
-  return [...hosts];
-}
-
-function isValidRole(value: unknown): value is Role {
-  return typeof value === "string" && VALID_ROLE_SET.has(value);
-}
-
-function sanitizeUserAgent(raw: string | undefined): string | null {
-  if (!raw) {
-    return null;
-  }
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed.slice(0, 256) : null;
+  return MAIL_PROVIDERS.find((provider) => provider === candidate) ?? "cloudflare";
 }
 
 // --- Zod Schemas ---
 
+const passwordField = z.string().min(1).max(256);
+const emailField = z.string().trim().min(3).max(254);
+const nameField = z.string().trim().min(1).max(120);
+const tokenField = z.string().trim().min(8).max(256);
+const organizationIdField = z.string().trim().min(1).max(128);
+
+const turnstileFields = {
+  turnstileToken: z.string().max(4_096).optional(),
+  "cf-turnstile-response": z.string().max(4_096).optional(),
+};
+
 const signupSchema = z
   .object({
     name: z.string().trim().min(1, "Name is required.").max(120),
-    email: z.string().trim().min(3).max(254),
-    password: z.string().min(1).max(256),
-    workspaceName: z.string().trim().min(1).max(120).optional(),
-    organizationName: z.string().trim().min(1).max(120).optional(),
-    supportEmail: z.string().trim().min(3).max(254).optional(),
+    email: emailField,
+    password: passwordField,
+    workspaceName: nameField.optional(),
+    organizationName: nameField.optional(),
+    supportEmail: emailField.optional(),
     bootstrapToken: z.string().max(256).optional(),
-    turnstileToken: z.string().max(4_096).optional(),
-    "cf-turnstile-response": z.string().max(4_096).optional(),
+    ...turnstileFields,
   })
   .strict()
-  .refine(
-    (data) =>
-      (typeof data.workspaceName === "string" && data.workspaceName.length > 0) ||
-      (typeof data.organizationName === "string" && data.organizationName.length > 0),
-    {
-      message: "workspaceName is required.",
-      path: ["workspaceName"],
-    },
-  );
+  .refine((data) => Boolean(data.workspaceName ?? data.organizationName), {
+    message: "workspaceName is required.",
+    path: ["workspaceName"],
+  });
 
 const loginSchema = z
   .object({
-    email: z.string().trim().min(3).max(254),
-    password: z.string().min(1).max(256),
-    organizationId: z.string().trim().min(1).max(128).optional(),
-    turnstileToken: z.string().max(4_096).optional(),
-    "cf-turnstile-response": z.string().max(4_096).optional(),
+    email: emailField,
+    password: passwordField,
+    organizationId: organizationIdField.optional(),
+    ...turnstileFields,
   })
   .strict();
 
-const forgotPasswordSchema = z
-  .object({
-    email: z.string().trim().min(3).max(254),
-    turnstileToken: z.string().max(4_096).optional(),
-    "cf-turnstile-response": z.string().max(4_096).optional(),
-  })
-  .strict();
+const forgotPasswordSchema = z.object({ email: emailField, ...turnstileFields }).strict();
 
 const resetPasswordSchema = z
   .object({
-    token: z.string().trim().min(8).max(256),
-    password: z.string().min(1).max(256).optional(),
-    newPassword: z.string().min(1).max(256).optional(),
+    token: tokenField,
+    password: passwordField.optional(),
+    newPassword: passwordField.optional(),
   })
   .strict()
-  .refine(
-    (data) =>
-      (typeof data.password === "string" && data.password.length > 0) ||
-      (typeof data.newPassword === "string" && data.newPassword.length > 0),
-    {
-      message: "password is required.",
-      path: ["password"],
-    },
-  );
+  .refine((data) => Boolean(data.password ?? data.newPassword), {
+    message: "password is required.",
+    path: ["password"],
+  });
 
 const acceptInvitationSchema = z
   .object({
-    token: z.string().trim().min(8).max(256),
-    name: z.string().trim().min(1).max(120).optional(),
-    password: z.string().min(1).max(256).optional(),
+    token: tokenField,
+    name: nameField.optional(),
+    password: passwordField.optional(),
   })
   .strict();
 
-const switchWorkspaceSchema = z
-  .object({
-    organizationId: z.string().trim().min(1).max(128),
-  })
-  .strict();
+const switchWorkspaceSchema = z.object({ organizationId: organizationIdField }).strict();
 
 const changePasswordSchema = z
-  .object({
-    currentPassword: z.string().min(1).max(256),
-    newPassword: z.string().min(1).max(256),
-  })
+  .object({ currentPassword: passwordField, newPassword: passwordField })
   .strict();
 
-// --- DB Row Types ---
+// --- Row types & response mapping ---
 
-interface MembershipWithOrgRow {
+interface AccountSummary {
+  readonly id: string;
+  readonly email: string;
+  readonly name: string;
+  readonly avatarUrl: string | null;
+}
+
+interface WorkspaceRow {
   readonly organization_id: string;
   readonly role: string;
   readonly org_name: string;
@@ -489,103 +494,59 @@ interface MembershipWithOrgRow {
   readonly org_support_email: string;
 }
 
-interface OptionalSignedInUser {
-  readonly sessionId: string;
-  readonly userId: string;
-  readonly email: string;
-  readonly name: string;
-  readonly avatarUrl: string | null;
+const ACTIVE_WORKSPACE_SELECT = `SELECT
+     m.organization_id,
+     m.role,
+     o.name AS org_name,
+     o.slug AS org_slug,
+     o.support_email AS org_support_email
+   FROM organization_memberships m
+   INNER JOIN organizations o ON o.id = m.organization_id
+   WHERE m.user_id = ? AND m.disabled_at IS NULL`;
+
+function listWorkspaces(db: D1Database, userId: string): D1PreparedStatement {
+  return db
+    .prepare(
+      `${ACTIVE_WORKSPACE_SELECT}
+       ORDER BY m.created_at ASC, m.organization_id ASC
+       LIMIT 50`,
+    )
+    .bind(userId);
 }
 
-async function resolveOptionalSignedInSession(
-  c: Context<AppEnv>,
-): Promise<OptionalSignedInUser | null> {
-  const cfg = resolveCookieConfig(c.req.url, c.env.APP_ENV);
-  const cookies = parseCookies(c.req.header("cookie"));
-  const sessionToken = cookies[cfg.sessionCookieName];
-  if (!sessionToken || sessionToken.length === 0) {
-    return null;
-  }
+function findWorkspace(
+  db: D1Database,
+  userId: string,
+  organizationId: string,
+): D1PreparedStatement {
+  return db
+    .prepare(`${ACTIVE_WORKSPACE_SELECT} AND m.organization_id = ? LIMIT 1`)
+    .bind(userId, organizationId);
+}
 
-  const keyring = c.get("keyring");
-  const tokenHash = await hashSessionToken(keyring, sessionToken);
-  const nowMs = Date.now();
-
-  const row = await c.env.DB.prepare(
-    `SELECT
-       s.id,
-       s.user_id,
-       s.csrf_token_hash,
-       s.expires_at,
-       u.email,
-       u.name,
-       u.avatar_url,
-       u.disabled_at AS user_disabled_at,
-       m.disabled_at AS member_disabled_at
-     FROM sessions s
-     INNER JOIN users u ON u.id = s.user_id
-     INNER JOIN organization_memberships m
-       ON m.organization_id = s.organization_id AND m.user_id = s.user_id
-     WHERE s.token_hash = ?
-     LIMIT 1`,
-  )
-    .bind(tokenHash)
-    .first<{
-      id: string;
-      user_id: string;
-      csrf_token_hash: string;
-      expires_at: number;
-      email: string;
-      name: string;
-      avatar_url: string | null;
-      user_disabled_at: number | null;
-      member_disabled_at: number | null;
-    }>();
-
-  // Treat expired, invalid, revoked, or disabled HttpOnly cookies as unauthenticated so stale
-  // cookies never block invitation acceptance or new-account onboarding.
-  if (!row || row.expires_at <= nowMs) {
-    return null;
-  }
-
-  const valid = isSessionValid({
-    state: "active",
-    gen: 1,
-    userDisabled: row.user_disabled_at !== null,
-    memberDisabled: row.member_disabled_at !== null,
-  });
-  if (!valid) {
-    return null;
-  }
-
-  // Active session-aware mutation MUST enforce same-origin + server-bound CSRF.
-  assertSameOrigin(c.req.raw, c.env);
-
-  const csrfCookie = cookies[cfg.csrfCookieName];
-  if (!csrfCookie || csrfCookie.length === 0) {
-    throw new ForbiddenError("Missing CSRF token cookie.", ERROR_CODES.INVALID_CSRF);
-  }
-  const headerCsrf = c.req.header("x-csrf-token");
-  if (!headerCsrf || !timingSafeEqualStrings(headerCsrf, csrfCookie)) {
-    throw new ForbiddenError("Missing or invalid X-CSRF-Token header.", ERROR_CODES.INVALID_CSRF);
-  }
-
-  const computedCsrfHash = await hashCsrfToken(keyring, csrfCookie);
-  if (!timingSafeEqualStrings(computedCsrfHash, row.csrf_token_hash)) {
-    throw new ForbiddenError(
-      "CSRF cookie does not match active session.",
-      ERROR_CODES.INVALID_CSRF,
-    );
-  }
-
+function toOrganization(row: Omit<WorkspaceRow, "role">) {
   return {
-    sessionId: row.id,
-    userId: row.user_id,
-    email: row.email,
-    name: row.name,
-    avatarUrl: row.avatar_url,
+    id: row.organization_id,
+    name: row.org_name,
+    slug: row.org_slug,
+    supportEmail: row.org_support_email,
   };
 }
+
+function toMembership(row: WorkspaceRow) {
+  return {
+    organizationId: row.organization_id,
+    organizationName: row.org_name,
+    organizationSlug: row.org_slug,
+    role: row.role as Role,
+  };
+}
+
+const registrationClosed = (message: string): ForbiddenError =>
+  new ForbiddenError(message, ERROR_CODES.REGISTRATION_CLOSED);
+
+const alreadyBootstrapped = (): ForbiddenError =>
+  registrationClosed("Workspace has already been bootstrapped; public signups are disabled.");
 
 /**
  * Auth routes sub-app (mount at `/api/auth`).
@@ -593,309 +554,191 @@ async function resolveOptionalSignedInSession(
 export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
 
+  const checkTurnstile = async (
+    c: Context<AppEnv>,
+    body: { readonly turnstileToken?: string; readonly "cf-turnstile-response"?: string },
+    expectedAction: string,
+  ): Promise<void> => {
+    await verifyTurnstile(c.env, {
+      token: body.turnstileToken ?? body["cf-turnstile-response"],
+      remoteIp: c.get("clientIp"),
+      expectedAction,
+      fetchFn: deps?.turnstileFetchFn,
+    });
+  };
+
   // ---------------------------------------------------------------------------
   // GET /config (public)
   // ---------------------------------------------------------------------------
   router.get("/config", async (c) => {
-    const clientIp = c.get("clientIp");
-    await checkNativeRateLimit(
-      c.env,
-      "PUBLIC_RATE_LIMIT",
-      await buildRateLimitKey("auth-config:ip", clientIp),
-    );
+    await limitNative(c, "PUBLIC_RATE_LIMIT", "auth-config:ip", c.get("clientIp"));
 
-    const deploymentMode = resolveDeploymentMode(c.env.DEPLOYMENT_MODE);
-    const turnstileEnabled = isTurnstileEnabled(c.env);
-    const turnstileSiteKey = turnstileEnabled ? c.env.TURNSTILE_SITE_KEY!.trim() : null;
-
-    const stateRow = await c.env.DB.prepare(
-      "SELECT id FROM system_state WHERE id = 1 LIMIT 1",
-    ).first<{ id: number }>();
+    const turnstileSiteKey = isTurnstileEnabled(c.env) ? c.env.TURNSTILE_SITE_KEY!.trim() : null;
+    const stateRow = await c.env.DB.prepare("SELECT id FROM system_state WHERE id = 1").first();
     const bootstrapped = stateRow !== null;
+    const deploymentMode = resolveDeploymentMode(c.env.DEPLOYMENT_MODE);
+    const awaitingBootstrap = deploymentMode === "single_tenant" && !bootstrapped;
 
-    const allowSignupsFlag = c.env.ALLOW_SIGNUPS?.trim().toLowerCase();
-    let allowSignups: boolean;
-    if (allowSignupsFlag === "false") {
-      allowSignups = false;
-    } else if (deploymentMode === "single_tenant") {
-      allowSignups = !bootstrapped;
-    } else if (deploymentMode === "invite_only") {
-      allowSignups = false;
-    } else {
-      // multi_tenant requires explicit ALLOW_SIGNUPS="true" (Spec 02 §1.2)
-      allowSignups = allowSignupsFlag === "true";
-    }
-
-    const allowedInboxDomains = resolveAllowedInboxDomains(c.env);
-    const searchEncryptionMode = resolveSearchEncryptionMode(c.env.SEARCH_ENCRYPTION_MODE);
-
-    return c.json(
-      {
-        deploymentMode,
-        bootstrapped,
-        allowSignups,
-        turnstileSiteKey,
-        allowedInboxDomains,
-        searchEncryptionMode,
-        bootstrapTokenRequired:
-          deploymentMode === "single_tenant" &&
-          !bootstrapped &&
-          typeof c.env.BOOTSTRAP_TOKEN === "string" &&
-          c.env.BOOTSTRAP_TOKEN.trim().length > 0,
-      },
-      200,
-    );
+    return c.json({
+      deploymentMode,
+      bootstrapped,
+      allowSignups:
+        acceptsSignups(c.env) && (deploymentMode !== "single_tenant" || awaitingBootstrap),
+      turnstileSiteKey,
+      allowedInboxDomains: resolveAllowedInboxDomains(c.env),
+      searchEncryptionMode: resolveSearchEncryptionMode(c.env.SEARCH_ENCRYPTION_MODE),
+      bootstrapTokenRequired: awaitingBootstrap && Boolean(c.env.BOOTSTRAP_TOKEN?.trim()),
+    });
   });
 
   // ---------------------------------------------------------------------------
   // POST /signup (public — atomic single_tenant bootstrap lock)
   // ---------------------------------------------------------------------------
   router.post("/signup", async (c) => {
+    const db = c.env.DB;
     const clientIp = c.get("clientIp");
-    const requestId = c.get("requestId");
-    const keyring = c.get("keyring");
 
     // 1. Pre-auth rate limiting (native strict + D1 15m & daily windows)
-    await checkNativeRateLimit(
-      c.env,
-      "AUTH_STRICT_RATE_LIMIT",
-      await buildRateLimitKey("signup:ip", clientIp),
-    );
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:signup:ip:15m", clientIp),
-      limit: 15,
-      windowMs: FIFTEEN_MINUTES_MS,
-    });
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:signup:ip:day", clientIp),
-      limit: 30,
-      windowMs: ONE_DAY_MS,
-    });
+    await limitNative(c, "AUTH_STRICT_RATE_LIMIT", "signup:ip", clientIp);
+    await limitD1(c, "d1:signup:ip:15m", clientIp, 15, FIFTEEN_MINUTES_MS);
+    await limitD1(c, "d1:signup:ip:day", clientIp, 30, ONE_DAY_MS);
 
     const body = await parseJsonBody(c, signupSchema);
 
     // 2. Turnstile verification BEFORE DB lookups or PBKDF2
-    await verifyTurnstile(c.env, {
-      token: body.turnstileToken ?? body["cf-turnstile-response"],
-      remoteIp: clientIp,
-      expectedAction: "signup",
-      fetchFn: deps?.turnstileFetchFn,
-    });
+    await checkTurnstile(c, body, "signup");
 
     // 3. Deployment mode & signup policy gate
+    if (!acceptsSignups(c.env)) {
+      throw registrationClosed("Public signups are disabled on this deployment.");
+    }
     const deploymentMode = resolveDeploymentMode(c.env.DEPLOYMENT_MODE);
-    const allowSignupsFlag = c.env.ALLOW_SIGNUPS?.trim().toLowerCase();
-
-    if (allowSignupsFlag === "false" || deploymentMode === "invite_only") {
-      throw new ForbiddenError(
-        "Public signups are disabled on this deployment.",
-        ERROR_CODES.REGISTRATION_CLOSED,
-      );
-    }
-    if (deploymentMode === "multi_tenant" && allowSignupsFlag !== "true") {
-      throw new ForbiddenError(
-        "Public signups require ALLOW_SIGNUPS=true in multi-tenant mode.",
-        ERROR_CODES.REGISTRATION_CLOSED,
-      );
-    }
+    const isSingleTenant = deploymentMode === "single_tenant";
 
     // 4. Optional timing-safe BOOTSTRAP_TOKEN verification
-    const configuredBootstrapToken = c.env.BOOTSTRAP_TOKEN?.trim() ?? "";
-    if (deploymentMode === "single_tenant" && configuredBootstrapToken.length > 0) {
-      const providedToken = (body.bootstrapToken ?? c.req.header("x-bootstrap-token") ?? "").trim();
-      if (
-        providedToken.length === 0 ||
-        !timingSafeEqualStrings(providedToken, configuredBootstrapToken)
-      ) {
-        throw new ForbiddenError(
-          "Valid bootstrap token is required for initial workspace setup.",
-          ERROR_CODES.REGISTRATION_CLOSED,
-        );
+    const bootstrapToken = c.env.BOOTSTRAP_TOKEN?.trim() ?? "";
+    if (isSingleTenant && bootstrapToken.length > 0) {
+      const provided = (body.bootstrapToken ?? c.req.header("x-bootstrap-token") ?? "").trim();
+      if (!timingSafeEqualStrings(provided, bootstrapToken)) {
+        throw registrationClosed("Valid bootstrap token is required for initial workspace setup.");
       }
     }
 
     // 5. Validate email, password policy (12..128 NFKC), and support inbox domain
-    const userEmail = parseEmailParts(body.email).email;
-    const normalizedPassword = validatePasswordPolicy(body.password);
-    const workspaceName = (body.workspaceName ?? body.organizationName ?? "").trim();
+    const user: AccountSummary = {
+      id: generateId(ID_PREFIXES.user),
+      email: parseEmailParts(body.email).email,
+      name: body.name,
+      avatarUrl: null,
+    };
+    const password = validatePasswordPolicy(body.password);
+    const workspaceName = body.workspaceName ?? body.organizationName ?? "";
     const allowedDomains = resolveAllowedInboxDomains(c.env);
-    const rawSupportEmail = body.supportEmail ?? `support@${allowedDomains[0]!}`;
-    const supportInbox = validateInboxEmailAddress(rawSupportEmail, allowedDomains);
+    const supportEmail = validateInboxEmailAddress(
+      body.supportEmail ?? `support@${allowedDomains[0]!}`,
+      allowedDomains,
+    ).email;
 
     // 6. Fast-path check before PBKDF2 in single_tenant (authoritative lock is atomic PK insert below)
-    if (deploymentMode === "single_tenant") {
-      const existingState = await c.env.DB.prepare(
-        "SELECT id FROM system_state WHERE id = 1 LIMIT 1",
-      ).first<{ id: number }>();
-      if (existingState !== null) {
-        throw new ForbiddenError(
-          "Workspace has already been bootstrapped; public signups are disabled.",
-          ERROR_CODES.REGISTRATION_CLOSED,
-        );
-      }
+    if (
+      isSingleTenant &&
+      (await db.prepare("SELECT id FROM system_state WHERE id = 1").first()) !== null
+    ) {
+      throw alreadyBootstrapped();
     }
 
-    const passwordHash = await hashPassword(keyring, normalizedPassword);
+    const passwordHash = await hashPassword(c.get("keyring"), password);
+    const tokens = await issueSessionTokens(c);
     const now = Date.now();
     const orgId = generateId(ID_PREFIXES.organization);
-    const userId = generateId(ID_PREFIXES.user);
-    const inboxId = generateId(ID_PREFIXES.inbox);
-    const sessionId = generateId(ID_PREFIXES.session);
-    const sessionToken = generateSessionToken();
-    const csrfToken = generateCsrfToken();
-    const [sessionTokenHash, csrfTokenHash, ipHash] = await Promise.all([
-      hashSessionToken(keyring, sessionToken),
-      hashCsrfToken(keyring, csrfToken),
-      hashRateLimitPart(clientIp),
-    ]);
-    const expiresAt = now + SESSION_TTL_MS;
-    const inboxProvider = resolveDefaultInboxProvider(c.env);
-    const deploymentHostsJson = JSON.stringify(collectDeploymentHosts(c.env, c.req.url));
-    const userAgent = sanitizeUserAgent(c.req.header("user-agent"));
+    const inbox = {
+      id: generateId(ID_PREFIXES.inbox),
+      name: "Support",
+      emailAddress: supportEmail,
+      provider: resolveDefaultInboxProvider(c.env),
+      isDefault: true,
+    };
+    const deploymentHosts = [hostnameOf(c.env.APP_URL), hostnameOf(c.req.url)].filter(Boolean);
 
-    const attemptSignupBatch = async (orgSlug: string): Promise<void> => {
-      const statements: D1PreparedStatement[] = [
-        c.env.DB.prepare(
-          `INSERT INTO organizations (id, name, slug, support_email, next_ticket_number, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1001, ?, ?)`,
-        ).bind(orgId, workspaceName, orgSlug, supportInbox.email, now, now),
-      ];
-
-      if (deploymentMode === "single_tenant") {
+    const createWorkspace = async (slug: string): Promise<string> => {
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO organizations (id, name, slug, support_email, next_ticket_number, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1001, ?, ?)`,
+          )
+          .bind(orgId, workspaceName, slug, supportEmail, now, now),
         // Atomic singleton bootstrap lock: concurrent signups collide on PRIMARY KEY (id = 1)
         // and roll back the entire D1 batch atomically.
-        statements.push(
-          c.env.DB.prepare(
-            `INSERT INTO system_state (id, bootstrapped_at, primary_org_id, deployment_hosts, updated_at)
-             VALUES (1, ?, ?, ?, ?)`,
-          ).bind(now, orgId, deploymentHostsJson, now),
-        );
-      }
-
-      statements.push(
-        c.env.DB.prepare(
-          `INSERT INTO users (id, email, name, password_hash, avatar_url, disabled_at, last_login_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
-        ).bind(userId, userEmail, body.name, passwordHash, now, now, now),
-        c.env.DB.prepare(
-          `INSERT INTO organization_memberships (organization_id, user_id, role, disabled_at, created_at)
-           VALUES (?, ?, 'owner', NULL, ?)`,
-        ).bind(orgId, userId, now),
-        c.env.DB.prepare(
-          `INSERT INTO inboxes (id, organization_id, name, email_address, provider, is_default, disabled_at, created_at, updated_at)
-           VALUES (?, ?, 'Support', ?, ?, 1, NULL, ?, ?)`,
-        ).bind(inboxId, orgId, supportInbox.email, inboxProvider, now, now),
-        c.env.DB.prepare(
-          `INSERT INTO sessions (id, user_id, organization_id, token_hash, csrf_token_hash, user_agent, ip_hash, expires_at, last_seen_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(
-          sessionId,
-          userId,
+        ...(isSingleTenant
+          ? [
+              db
+                .prepare(
+                  `INSERT INTO system_state (id, bootstrapped_at, primary_org_id, deployment_hosts, updated_at)
+                   VALUES (1, ?, ?, ?, ?)`,
+                )
+                .bind(now, orgId, JSON.stringify([...new Set(deploymentHosts)]), now),
+            ]
+          : []),
+        insertUser(db, user, passwordHash, now),
+        db
+          .prepare(
+            `INSERT INTO organization_memberships (organization_id, user_id, role, disabled_at, created_at)
+             VALUES (?, ?, 'owner', NULL, ?)`,
+          )
+          .bind(orgId, user.id, now),
+        db
+          .prepare(
+            `INSERT INTO inboxes (id, organization_id, name, email_address, provider, is_default, disabled_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+          )
+          .bind(inbox.id, orgId, inbox.name, supportEmail, inbox.provider, now, now),
+        await insertSession(c, tokens, user.id, orgId, now),
+        auditStatement(
+          c,
+          user,
           orgId,
-          sessionTokenHash,
-          csrfTokenHash,
-          userAgent,
-          ipHash,
-          expiresAt,
-          now,
-          now,
+          isSingleTenant ? "organization.bootstrapped" : "auth.signup",
+          { type: "organization", id: orgId },
+          { deploymentMode },
         ),
-        buildActivityLogStatement(c.env.DB, {
-          organizationId: orgId,
-          actorUserId: userId,
-          actorType: "user",
-          actorLabel: body.name,
-          eventType:
-            deploymentMode === "single_tenant" ? "organization.bootstrapped" : "auth.signup",
-          entityType: "organization",
-          entityId: orgId,
-          metadata: { deploymentMode },
-          requestId,
-          createdAt: now,
-        }).statement,
-      );
-
-      await c.env.DB.batch(statements);
+      ]);
+      return slug;
     };
 
-    let orgSlug = buildOrgSlug(workspaceName);
+    let slug: string;
     try {
-      await attemptSignupBatch(orgSlug);
-    } catch (err: unknown) {
-      if (isUniqueConstraintError(err, "system_state")) {
-        throw new ForbiddenError(
-          "Workspace has already been bootstrapped; public signups are disabled.",
-          ERROR_CODES.REGISTRATION_CLOSED,
-        );
-      }
-      if (isUniqueConstraintError(err, "organizations") && deploymentMode === "multi_tenant") {
-        orgSlug = buildOrgSlug(workspaceName, randomSlugSuffix());
-        try {
-          await attemptSignupBatch(orgSlug);
-        } catch (retryErr: unknown) {
-          if (isUniqueConstraintError(retryErr, "users")) {
-            throw new ConflictError(
-              ERROR_CODES.ACCOUNT_EXISTS,
-              "An account with this email address already exists.",
-            );
-          }
-          if (isUniqueConstraintError(retryErr, "inboxes")) {
-            throw new ConflictError(
-              ERROR_CODES.CONFLICT,
-              "An active inbox with this support email address already exists.",
-            );
-          }
-          throw retryErr;
+      slug = await createWorkspace(buildOrgSlug(workspaceName)).catch((err: unknown) => {
+        if (!isUniqueConstraintError(err, "organizations")) {
+          throw err;
         }
-      } else if (isUniqueConstraintError(err, "users")) {
-        throw new ConflictError(
+        // Slug taken, possibly by the winner of a concurrent bootstrap: a unique slug lets the
+        // retry reach the constraint that decides the outcome.
+        return createWorkspace(buildOrgSlug(workspaceName, crypto.randomUUID().slice(0, 8)));
+      });
+    } catch (err: unknown) {
+      throw mapUniqueViolation(err, {
+        system_state: alreadyBootstrapped(),
+        users: new ConflictError(
           ERROR_CODES.ACCOUNT_EXISTS,
           "An account with this email address already exists.",
-        );
-      } else if (isUniqueConstraintError(err, "inboxes")) {
-        throw new ConflictError(
+        ),
+        inboxes: new ConflictError(
           ERROR_CODES.CONFLICT,
           "An active inbox with this support email address already exists.",
-        );
-      } else {
-        throw err;
-      }
+        ),
+      });
     }
 
     invalidateDeploymentHostsCache();
-
-    applyCookies(c, (headers) => {
-      setSessionCookies(headers, {
-        sessionToken,
-        csrfToken,
-        maxAgeSeconds: SESSION_TTL_SECONDS,
-        requestUrl: c.req.url,
-        appEnv: c.env.APP_ENV,
-      });
-    });
+    sendSessionCookies(c, tokens);
 
     return c.json(
       {
-        user: {
-          id: userId,
-          email: userEmail,
-          name: body.name,
-          avatarUrl: null,
-        },
-        organization: {
-          id: orgId,
-          name: workspaceName,
-          slug: orgSlug,
-          supportEmail: supportInbox.email,
-        },
+        user,
+        organization: { id: orgId, name: workspaceName, slug, supportEmail },
         role: "owner" as const,
-        inbox: {
-          id: inboxId,
-          name: "Support",
-          emailAddress: supportInbox.email,
-          provider: inboxProvider,
-          isDefault: true,
-        },
+        inbox,
       },
       201,
     );
@@ -905,53 +748,31 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
   // POST /login (public — same-origin, IP rate-limited before body read, timing-equalized)
   // ---------------------------------------------------------------------------
   router.post("/login", async (c) => {
+    const db = c.env.DB;
     const clientIp = c.get("clientIp");
-    const requestId = c.get("requestId");
-    const keyring = c.get("keyring");
 
     // Pre-body Origin check & IP rate limits (M7: never read untrusted body before IP throttle).
     assertSameOrigin(c.req.raw, c.env);
-
-    await checkNativeRateLimit(
-      c.env,
-      "AUTH_RATE_LIMIT",
-      await buildRateLimitKey("login:ip", clientIp),
-    );
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:login:ip:15m", clientIp),
-      limit: 40,
-      windowMs: FIFTEEN_MINUTES_MS,
-    });
+    await limitNative(c, "AUTH_RATE_LIMIT", "login:ip", clientIp);
+    await limitD1(c, "d1:login:ip:15m", clientIp, 40, FIFTEEN_MINUTES_MS);
 
     const body = await parseJsonBody(c, loginSchema);
-    const normalizedEmail = normalizeEmail(body.email);
+    const email = normalizeEmail(body.email);
 
     // Spec 02 §4.4 email-keyed throttles (IP-email + global 15m per-account counter)
-    await checkNativeRateLimit(
-      c.env,
-      "AUTH_STRICT_RATE_LIMIT",
-      await buildRateLimitKey("login:ip-email", clientIp, normalizedEmail),
-    );
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:login:email:15m", normalizedEmail),
-      limit: 20,
-      windowMs: FIFTEEN_MINUTES_MS,
-    });
+    await limitNative(c, "AUTH_STRICT_RATE_LIMIT", "login:ip-email", clientIp, email);
+    await limitD1(c, "d1:login:email:15m", email, 20, FIFTEEN_MINUTES_MS);
 
-    await verifyTurnstile(c.env, {
-      token: body.turnstileToken ?? body["cf-turnstile-response"],
-      remoteIp: clientIp,
-      expectedAction: "login",
-      fetchFn: deps?.turnstileFetchFn,
-    });
+    await checkTurnstile(c, body, "login");
 
-    const user = await c.env.DB.prepare(
-      `SELECT id, email, name, password_hash, avatar_url, disabled_at
-       FROM users
-       WHERE lower(email) = ?
-       LIMIT 1`,
-    )
-      .bind(normalizedEmail)
+    const user = await db
+      .prepare(
+        `SELECT id, email, name, password_hash, avatar_url, disabled_at
+         FROM users
+         WHERE lower(email) = ?
+         LIMIT 1`,
+      )
+      .bind(email)
       .first<{
         id: string;
         email: string;
@@ -963,340 +784,192 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
 
     // Always execute full PBKDF2-100k derivation for timing equalization even if unknown/disabled.
     const passwordOk = await verifyPasswordOrDecoy(
-      keyring,
+      c.get("keyring"),
       body.password,
       user?.password_hash ?? null,
     );
-
     if (!user || !passwordOk || user.disabled_at !== null) {
       throw new UnauthorizedError("Invalid email or password.", ERROR_CODES.INVALID_CREDENTIALS);
     }
 
-    const membershipResult = await c.env.DB.prepare(
-      `SELECT
-         m.organization_id,
-         m.role,
-         o.name AS org_name,
-         o.slug AS org_slug,
-         o.support_email AS org_support_email
-       FROM organization_memberships m
-       INNER JOIN organizations o ON o.id = m.organization_id
-       WHERE m.user_id = ? AND m.disabled_at IS NULL
-       ORDER BY m.created_at ASC, m.organization_id ASC
-       LIMIT 50`,
-    )
-      .bind(user.id)
-      .all<MembershipWithOrgRow>();
-
-    const activeMemberships = membershipResult.results.filter((m) => isValidRole(m.role));
-    if (activeMemberships.length === 0) {
+    const { results } = await listWorkspaces(db, user.id).all<WorkspaceRow>();
+    const workspaces = results.filter((m) => isRole(m.role));
+    const selected =
+      workspaces.find((m) => m.organization_id === body.organizationId) ?? workspaces[0];
+    if (!selected) {
       throw new UnauthorizedError("Invalid email or password.", ERROR_CODES.INVALID_CREDENTIALS);
     }
 
-    let selected = activeMemberships[0]!;
-    if (body.organizationId) {
-      const matched = activeMemberships.find((m) => m.organization_id === body.organizationId);
-      if (matched) {
-        selected = matched;
-      }
-    }
-
     const now = Date.now();
-    const sessionId = generateId(ID_PREFIXES.session);
-    const sessionToken = generateSessionToken();
-    const csrfToken = generateCsrfToken();
-    const [sessionTokenHash, csrfTokenHash, ipHash] = await Promise.all([
-      hashSessionToken(keyring, sessionToken),
-      hashCsrfToken(keyring, csrfToken),
-      hashRateLimitPart(clientIp),
+    const tokens = await issueSessionTokens(c);
+    await db.batch([
+      await insertSession(c, tokens, user.id, selected.organization_id, now),
+      touchLastLogin(db, user.id, now),
+      auditStatement(c, user, selected.organization_id, "auth.login", {
+        type: "user",
+        id: user.id,
+      }),
     ]);
-    const expiresAt = now + SESSION_TTL_MS;
-    const userAgent = sanitizeUserAgent(c.req.header("user-agent"));
+    sendSessionCookies(c, tokens);
 
-    await c.env.DB.batch([
-      c.env.DB.prepare(
-        `INSERT INTO sessions (id, user_id, organization_id, token_hash, csrf_token_hash, user_agent, ip_hash, expires_at, last_seen_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        sessionId,
-        user.id,
-        selected.organization_id,
-        sessionTokenHash,
-        csrfTokenHash,
-        userAgent,
-        ipHash,
-        expiresAt,
-        now,
-        now,
-      ),
-      c.env.DB.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").bind(
-        now,
-        now,
-        user.id,
-      ),
-      buildActivityLogStatement(c.env.DB, {
-        organizationId: selected.organization_id,
-        actorUserId: user.id,
-        actorType: "user",
-        actorLabel: user.name,
-        eventType: "auth.login",
-        entityType: "user",
-        entityId: user.id,
-        metadata: {},
-        requestId,
-        createdAt: now,
-      }).statement,
-    ]);
-
-    applyCookies(c, (headers) => {
-      setSessionCookies(headers, {
-        sessionToken,
-        csrfToken,
-        maxAgeSeconds: SESSION_TTL_SECONDS,
-        requestUrl: c.req.url,
-        appEnv: c.env.APP_ENV,
-      });
+    return c.json({
+      user: { id: user.id, email: user.email, name: user.name, avatarUrl: user.avatar_url },
+      organization: toOrganization(selected),
+      role: selected.role as Role,
+      memberships: workspaces.map(toMembership),
     });
-
-    return c.json(
-      {
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          avatarUrl: user.avatar_url,
-        },
-        organization: {
-          id: selected.organization_id,
-          name: selected.org_name,
-          slug: selected.org_slug,
-          supportEmail: selected.org_support_email,
-        },
-        role: selected.role as Role,
-        memberships: activeMemberships.map((m) => ({
-          organizationId: m.organization_id,
-          organizationName: m.org_name,
-          organizationSlug: m.org_slug,
-          role: m.role as Role,
-        })),
-      },
-      200,
-    );
   });
 
   // ---------------------------------------------------------------------------
   // POST /forgot-password (public — strictly enumeration-safe, IP rate-limited pre-body)
   // ---------------------------------------------------------------------------
   router.post("/forgot-password", async (c) => {
+    const db = c.env.DB;
     const clientIp = c.get("clientIp");
-    const keyring = c.get("keyring");
-    const waitUntil = c.get("waitUntil");
 
     // Pre-body IP rate limits (M7).
-    await checkNativeRateLimit(
-      c.env,
-      "AUTH_STRICT_RATE_LIMIT",
-      await buildRateLimitKey("forgot:ip", clientIp),
-    );
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:forgot:ip:day", clientIp),
-      limit: 20,
-      windowMs: ONE_DAY_MS,
-    });
+    await limitNative(c, "AUTH_STRICT_RATE_LIMIT", "forgot:ip", clientIp);
+    await limitD1(c, "d1:forgot:ip:day", clientIp, 20, ONE_DAY_MS);
 
     const body = await parseJsonBody(c, forgotPasswordSchema);
-    const normalizedEmail = parseEmailParts(body.email).email;
+    const { email } = parseEmailParts(body.email);
+    await limitD1(c, "d1:forgot:email:15m", email, 3, FIFTEEN_MINUTES_MS);
+    await limitD1(c, "d1:forgot:email:day", email, 10, ONE_DAY_MS);
 
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:forgot:email:15m", normalizedEmail),
-      limit: 3,
-      windowMs: FIFTEEN_MINUTES_MS,
-    });
-    await checkD1RateLimit(c.env.DB, {
-      key: await buildRateLimitKey("d1:forgot:email:day", normalizedEmail),
-      limit: 10,
-      windowMs: ONE_DAY_MS,
-    });
+    await checkTurnstile(c, body, "forgot_password");
 
-    await verifyTurnstile(c.env, {
-      token: body.turnstileToken ?? body["cf-turnstile-response"],
-      remoteIp: clientIp,
-      expectedAction: "forgot_password",
-      fetchFn: deps?.turnstileFetchFn,
-    });
+    const user = await db
+      .prepare("SELECT id, email FROM users WHERE lower(email) = ? AND disabled_at IS NULL LIMIT 1")
+      .bind(email)
+      .first<{ id: string; email: string }>();
 
-    const user = await c.env.DB.prepare(
-      `SELECT id, email, name, disabled_at
-       FROM users
-       WHERE lower(email) = ?
-       LIMIT 1`,
-    )
-      .bind(normalizedEmail)
-      .first<{
-        id: string;
-        email: string;
-        name: string;
-        disabled_at: number | null;
-      }>();
-
-    if (user && user.disabled_at === null) {
+    if (user) {
       const now = Date.now();
       const tokenId = generateId(ID_PREFIXES.passwordResetToken);
       const rawToken = generateOneTimeToken();
-      const tokenHash = await hashInviteOrResetToken(keyring, "reset", rawToken);
-      const expiresAt = now + PASSWORD_RESET_TTL_MS;
-
-      await c.env.DB.prepare(
-        `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
-         VALUES (?, ?, ?, ?, NULL, ?)`,
-      )
-        .bind(tokenId, user.id, tokenHash, expiresAt, now)
+      const tokenHash = await hashInviteOrResetToken(c.get("keyring"), "reset", rawToken);
+      await db
+        .prepare(
+          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
+           VALUES (?, ?, ?, ?, NULL, ?)`,
+        )
+        .bind(tokenId, user.id, tokenHash, now + PASSWORD_RESET_TTL_MS, now)
         .run();
 
-      const sendSystemMail = deps?.sendSystemMail;
-      if (sendSystemMail) {
+      if (deps?.sendSystemMail) {
         const appUrl = resolveCanonicalAppUrl(c.env, c.req.url);
         const resetUrl = `${appUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
-        const mailMessage: SystemMailMessage = {
-          kind: "password_reset",
-          to: user.email,
-          subject: "Reset your Rezolv password",
-          text: `We received a request to reset your password. Use the link below within 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`,
-          idempotencyKey: tokenId,
-        };
-        waitUntil(
-          Promise.resolve()
-            .then(() => sendSystemMail(c.env, c.env.DB, mailMessage))
-            .catch((err: unknown) => {
-              console.error(
-                sanitizeLogPayload({
-                  event: "password_reset_mail_dispatch_failed",
-                  tokenId,
-                  error: err,
-                }),
-              );
-            }),
+        c.get("waitUntil")(
+          deps.sendSystemMail(c.env, db, {
+            kind: "password_reset",
+            to: user.email,
+            subject: "Reset your Rezolv password",
+            text: `We received a request to reset your password. Use the link below within 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`,
+            idempotencyKey: tokenId,
+          }),
         );
       }
     }
 
     // Enumeration-safe: identical response regardless of account existence or mail transport status.
-    return c.json({ ok: true }, 200);
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------------
   // POST /reset-password (public — atomic single-use claim + session purge)
   // ---------------------------------------------------------------------------
   router.post("/reset-password", async (c) => {
-    const clientIp = c.get("clientIp");
-    const requestId = c.get("requestId");
-    const keyring = c.get("keyring");
-
-    await checkNativeRateLimit(
-      c.env,
-      "AUTH_STRICT_RATE_LIMIT",
-      await buildRateLimitKey("token-redeem:ip", clientIp),
-    );
+    const db = c.env.DB;
+    await limitNative(c, "AUTH_STRICT_RATE_LIMIT", "token-redeem:ip", c.get("clientIp"));
 
     const body = await parseJsonBody(c, resetPasswordSchema);
-    const rawNewPassword = body.password ?? body.newPassword ?? "";
-    const validatedPassword = validatePasswordPolicy(rawNewPassword);
-
+    const password = validatePasswordPolicy(body.password ?? body.newPassword ?? "");
+    const tokenHash = await hashInviteOrResetToken(c.get("keyring"), "reset", body.token);
     const now = Date.now();
-    const tokenHash = await hashInviteOrResetToken(keyring, "reset", body.token);
+    const invalidToken = () =>
+      new ValidationError("Password reset token is invalid or has expired.");
 
-    // Atomic single-use claim eliminates TOCTOU replay.
-    const claimed = await c.env.DB.prepare(
-      `UPDATE password_reset_tokens
-       SET used_at = ?
-       WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
-       RETURNING id, user_id`,
-    )
-      .bind(now, tokenHash, now)
-      .all<{ id: string; user_id: string }>();
-
-    if (claimed.results.length !== 1 || getChangedRowCount(claimed) !== 1) {
-      throw new ValidationError("Password reset token is invalid or has expired.");
+    const user = await db
+      .prepare(
+        `SELECT
+           u.id,
+           u.name,
+           u.disabled_at,
+           (SELECT m.organization_id FROM organization_memberships m
+            WHERE m.user_id = u.id ORDER BY m.created_at ASC LIMIT 1) AS organization_id
+         FROM password_reset_tokens t
+         INNER JOIN users u ON u.id = t.user_id
+         WHERE t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > ?
+         LIMIT 1`,
+      )
+      .bind(tokenHash, now)
+      .first<{
+        id: string;
+        name: string;
+        disabled_at: number | null;
+        organization_id: string | null;
+      }>();
+    if (!user) {
+      throw invalidToken();
     }
 
-    const claimedRow = claimed.results[0]!;
-    const user = await c.env.DB.prepare(
-      "SELECT id, name, disabled_at FROM users WHERE id = ? LIMIT 1",
-    )
-      .bind(claimedRow.user_id)
-      .first<{ id: string; name: string; disabled_at: number | null }>();
-
-    if (!user || user.disabled_at !== null) {
-      // Still purge sibling reset tokens & sessions for defense-in-depth.
-      await c.env.DB.batch([
-        c.env.DB.prepare(
-          "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
-        ).bind(now, claimedRow.user_id),
-        c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(claimedRow.user_id),
-      ]);
+    const purgeSessions = db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id);
+    if (user.disabled_at !== null) {
+      // Still purge reset tokens & sessions for defense-in-depth.
+      await db.batch([burnResetTokens(db, user.id, now), purgeSessions]);
       throw new ForbiddenError("Account is disabled.");
     }
 
-    const passwordHash = await hashPassword(keyring, validatedPassword);
-    const anyMembership = await c.env.DB.prepare(
-      "SELECT organization_id FROM organization_memberships WHERE user_id = ? ORDER BY created_at ASC LIMIT 1",
-    )
-      .bind(user.id)
-      .first<{ organization_id: string }>();
-
-    const statements: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
-      ).bind(now, user.id),
-      c.env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").bind(
-        passwordHash,
-        now,
-        user.id,
-      ),
-      c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id),
-    ];
-
-    if (anyMembership) {
-      statements.push(
-        buildActivityLogStatement(c.env.DB, {
-          organizationId: anyMembership.organization_id,
-          actorUserId: user.id,
-          actorType: "user",
-          actorLabel: user.name,
-          eventType: "auth.password_reset",
-          entityType: "user",
-          entityId: user.id,
-          metadata: { reviewApiKeysRecommended: true },
-          requestId,
-          createdAt: now,
-        }).statement,
-      );
+    const passwordHash = await hashPassword(c.get("keyring"), password);
+    try {
+      await db.batch([
+        // Claims the token in the same transaction: a replay finds it used and aborts the batch,
+        // while a transient failure leaves it redeemable.
+        db
+          .prepare(
+            `UPDATE users
+             SET password_hash = CASE WHEN EXISTS (
+                   SELECT 1 FROM password_reset_tokens
+                   WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+                 ) THEN ? END,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .bind(tokenHash, now, passwordHash, now, user.id),
+        burnResetTokens(db, user.id, now),
+        purgeSessions,
+        ...(user.organization_id
+          ? [
+              auditStatement(
+                c,
+                user,
+                user.organization_id,
+                "auth.password_reset",
+                { type: "user", id: user.id },
+                { reviewApiKeysRecommended: true },
+              ),
+            ]
+          : []),
+      ]);
+    } catch (err: unknown) {
+      throw isGuardAbort(err) ? invalidToken() : err;
     }
 
-    await c.env.DB.batch(statements);
-
-    return c.json({ ok: true }, 200);
+    return c.json({ ok: true });
   });
 
   // ---------------------------------------------------------------------------
   // GET /invitations/:token (public — PII-safe invite preview)
   // ---------------------------------------------------------------------------
   router.get("/invitations/:token", async (c) => {
-    const clientIp = c.get("clientIp");
-    const keyring = c.get("keyring");
+    await limitNative(c, "PUBLIC_RATE_LIMIT", "invite-preview:ip", c.get("clientIp"));
 
-    await checkNativeRateLimit(
-      c.env,
-      "PUBLIC_RATE_LIMIT",
-      await buildRateLimitKey("invite-preview:ip", clientIp),
-    );
-
-    const rawToken = c.req.param("token").trim();
-    if (rawToken.length < 8 || rawToken.length > 256) {
+    const token = tokenField.safeParse(c.req.param("token"));
+    if (!token.success) {
       throw new NotFoundError("Invitation not found.");
     }
 
-    const tokenHash = await hashInviteOrResetToken(keyring, "invite", rawToken);
+    const tokenHash = await hashInviteOrResetToken(c.get("keyring"), "invite", token.data);
     const row = await c.env.DB.prepare(
       `SELECT
          i.email,
@@ -1312,331 +985,179 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
       .bind(tokenHash)
       .first<{
         email: string;
-        role: string;
+        role: InviteRole;
         expires_at: number;
         accepted_at: number | null;
         organization_name: string;
       }>();
-
     if (!row) {
       throw new NotFoundError("Invitation not found.");
     }
 
-    const now = Date.now();
-    return c.json(
-      {
-        organizationName: row.organization_name,
-        role: row.role as InviteRole,
-        maskedEmail: maskEmail(row.email),
-        expiresAt: row.expires_at,
-        expired: row.expires_at <= now,
-        accepted: row.accepted_at !== null,
-      },
-      200,
-    );
+    return c.json({
+      organizationName: row.organization_name,
+      role: row.role,
+      maskedEmail: maskEmail(row.email),
+      expiresAt: row.expires_at,
+      expired: row.expires_at <= Date.now(),
+      accepted: row.accepted_at !== null,
+    });
   });
 
   // ---------------------------------------------------------------------------
   // POST /accept-invitation (public/session-aware — atomic single-use claim)
   // ---------------------------------------------------------------------------
   router.post("/accept-invitation", async (c) => {
-    const clientIp = c.get("clientIp");
-    const requestId = c.get("requestId");
-    const keyring = c.get("keyring");
-
-    await checkNativeRateLimit(
-      c.env,
-      "AUTH_STRICT_RATE_LIMIT",
-      await buildRateLimitKey("token-redeem:ip", clientIp),
-    );
+    const db = c.env.DB;
+    await limitNative(c, "AUTH_STRICT_RATE_LIMIT", "token-redeem:ip", c.get("clientIp"));
 
     const body = await parseJsonBody(c, acceptInvitationSchema);
-    const signedInUser = await resolveOptionalSignedInSession(c);
-
+    const session = await resolveOptionalSession(c);
     const now = Date.now();
-    const tokenHash = await hashInviteOrResetToken(keyring, "invite", body.token);
+    const notRedeemable = () =>
+      new ConflictError(
+        ERROR_CODES.CONFLICT,
+        "Invitation has already been accepted or has expired.",
+      );
+    // Spec 02 §2.5 & B1: Existing accounts MUST sign in first — never verify passwords on
+    // /accept-invitation (prevents unthrottled password oracle).
+    const accountExists = () =>
+      new ConflictError(
+        ERROR_CODES.ACCOUNT_EXISTS,
+        "An account with this email already exists. Please sign in first to accept this invitation.",
+      );
+    const alreadyMember = () =>
+      new ConflictError(ERROR_CODES.CONFLICT, "You are already a member of this workspace.");
 
-    // Pre-read invitation so account/password/wrong-account errors never prematurely burn `accepted_at`.
-    const invite = await c.env.DB.prepare(
-      `SELECT
-         i.id,
-         i.organization_id,
-         i.email,
-         i.role,
-         i.expires_at,
-         i.accepted_at,
-         o.name AS org_name,
-         o.slug AS org_slug,
-         o.support_email AS org_support_email
-       FROM organization_invitations i
-       INNER JOIN organizations o ON o.id = i.organization_id
-       WHERE i.token_hash = ?
-       LIMIT 1`,
-    )
-      .bind(tokenHash)
-      .first<{
-        id: string;
-        organization_id: string;
-        email: string;
-        role: string;
-        expires_at: number;
-        accepted_at: number | null;
-        org_name: string;
-        org_slug: string;
-        org_support_email: string;
-      }>();
+    const invite = await db
+      .prepare(
+        `SELECT
+           i.id,
+           i.organization_id,
+           i.email,
+           i.role,
+           i.expires_at,
+           i.accepted_at,
+           o.name AS org_name,
+           o.slug AS org_slug,
+           o.support_email AS org_support_email,
+           u.id AS user_id,
+           m.user_id AS member_user_id,
+           m.disabled_at AS member_disabled_at
+         FROM organization_invitations i
+         INNER JOIN organizations o ON o.id = i.organization_id
+         LEFT JOIN users u ON lower(u.email) = lower(i.email)
+         LEFT JOIN organization_memberships m
+           ON m.organization_id = i.organization_id AND m.user_id = u.id
+         WHERE i.token_hash = ?
+         LIMIT 1`,
+      )
+      .bind(await hashInviteOrResetToken(c.get("keyring"), "invite", body.token))
+      .first<
+        WorkspaceRow & {
+          id: string;
+          email: string;
+          expires_at: number;
+          accepted_at: number | null;
+          user_id: string | null;
+          member_user_id: string | null;
+          member_disabled_at: number | null;
+        }
+      >();
 
     if (!invite) {
       throw new NotFoundError("Invitation not found.");
     }
     if (invite.accepted_at !== null || invite.expires_at <= now) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        "Invitation has already been accepted or has expired.",
-      );
+      throw notRedeemable();
     }
     if (invite.role !== "admin" && invite.role !== "agent") {
       throw new ForbiddenError("Invitation carries an invalid role.");
     }
 
-    const inviteEmail = normalizeEmail(invite.email);
-
-    // If signed in, enforce exact email match before claiming token.
-    if (signedInUser !== null && normalizeEmail(signedInUser.email) !== inviteEmail) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        "You are signed in as a different account than this invitation.",
-        { reason: "wrong_account" },
-      );
-    }
-
-    const existingUser = await c.env.DB.prepare(
-      `SELECT id, email, name, avatar_url, disabled_at
-       FROM users
-       WHERE lower(email) = ?
-       LIMIT 1`,
-    )
-      .bind(inviteEmail)
-      .first<{
-        id: string;
-        email: string;
-        name: string;
-        avatar_url: string | null;
-        disabled_at: number | null;
-      }>();
-
-    let resolvedUser: {
-      readonly id: string;
-      readonly email: string;
-      readonly name: string;
-      readonly avatarUrl: string | null;
-      readonly isNew: boolean;
-      readonly passwordHash?: string;
-    };
-
-    if (signedInUser !== null) {
-      resolvedUser = {
-        id: signedInUser.userId,
-        email: signedInUser.email,
-        name: signedInUser.name,
-        avatarUrl: signedInUser.avatarUrl,
-        isNew: false,
+    const email = normalizeEmail(invite.email);
+    let user: AccountSummary;
+    let saveUser: D1PreparedStatement;
+    if (session) {
+      if (normalizeEmail(session.userEmail) !== email) {
+        throw new ConflictError(
+          ERROR_CODES.CONFLICT,
+          "You are signed in as a different account than this invitation.",
+          { reason: "wrong_account" },
+        );
+      }
+      // B1: NEVER mutate or clear `disabled_at` on an existing `organization_memberships` row!
+      // Re-enabling a disabled member is ONLY allowed via PATCH /api/organization/members/:userId.
+      if (invite.member_disabled_at !== null) {
+        throw new ForbiddenError(
+          "Your membership in this workspace is disabled. Contact a workspace administrator.",
+        );
+      }
+      if (invite.member_user_id !== null) {
+        throw alreadyMember();
+      }
+      user = {
+        id: session.userId,
+        email: session.userEmail,
+        name: session.userName,
+        avatarUrl: session.userAvatarUrl,
       };
-    } else if (existingUser !== null) {
-      // Spec 02 §2.5 & B1: Existing accounts MUST sign in first — never verify passwords on
-      // /accept-invitation (prevents unthrottled password oracle).
-      throw new ConflictError(
-        ERROR_CODES.ACCOUNT_EXISTS,
-        "An account with this email already exists. Please sign in first to accept this invitation.",
-      );
+      saveUser = touchLastLogin(db, user.id, now);
+    } else if (invite.user_id !== null) {
+      throw accountExists();
     } else {
-      const displayName = body.name?.trim() ?? "";
-      if (displayName.length === 0) {
+      if (!body.name) {
         throw new ValidationError("Name is required to create your account.");
       }
       if (!body.password) {
         throw new ValidationError("Password is required to create your account.");
       }
-      const validatedPassword = validatePasswordPolicy(body.password);
-      const passwordHash = await hashPassword(keyring, validatedPassword);
-      resolvedUser = {
-        id: generateId(ID_PREFIXES.user),
-        email: inviteEmail,
-        name: displayName,
-        avatarUrl: null,
-        isNew: true,
-        passwordHash,
-      };
+      const password = validatePasswordPolicy(body.password);
+      const passwordHash = await hashPassword(c.get("keyring"), password);
+      user = { id: generateId(ID_PREFIXES.user), email, name: body.name, avatarUrl: null };
+      saveUser = insertUser(db, user, passwordHash, now);
     }
 
-    // B1: NEVER mutate or clear `disabled_at` on an existing `organization_memberships` row!
-    // Re-enabling a disabled member is ONLY allowed via PATCH /api/organization/members/:userId.
-    if (!resolvedUser.isNew) {
-      const existingMembership = await c.env.DB.prepare(
-        `SELECT role, disabled_at
-         FROM organization_memberships
-         WHERE organization_id = ? AND user_id = ?
-         LIMIT 1`,
-      )
-        .bind(invite.organization_id, resolvedUser.id)
-        .first<{ role: string; disabled_at: number | null }>();
-
-      if (existingMembership !== null) {
-        if (existingMembership.disabled_at !== null) {
-          throw new ForbiddenError(
-            "Your membership in this workspace is disabled. Contact a workspace administrator.",
-          );
-        }
-        throw new ConflictError(
-          ERROR_CODES.CONFLICT,
-          "You are already a member of this workspace.",
-        );
-      }
-    }
-
-    // Atomic single-use claim: strictly enforces `meta.changes === 1`.
-    const claimed = await c.env.DB.prepare(
-      `UPDATE organization_invitations
-       SET accepted_at = ?
-       WHERE token_hash = ? AND accepted_at IS NULL AND expires_at > ?
-       RETURNING id, organization_id, email, role`,
-    )
-      .bind(now, tokenHash, now)
-      .all<{ id: string; organization_id: string; email: string; role: string }>();
-
-    if (claimed.results.length !== 1 || getChangedRowCount(claimed) !== 1) {
-      throw new ConflictError(
-        ERROR_CODES.CONFLICT,
-        "Invitation has already been accepted or has expired.",
-      );
-    }
-
-    const effectiveRole: Role = invite.role;
-    const sessionId = generateId(ID_PREFIXES.session);
-    const sessionToken = generateSessionToken();
-    const csrfToken = generateCsrfToken();
-    const [sessionTokenHash, csrfTokenHash, ipHash] = await Promise.all([
-      hashSessionToken(keyring, sessionToken),
-      hashCsrfToken(keyring, csrfToken),
-      hashRateLimitPart(clientIp),
-    ]);
-    const expiresAt = now + SESSION_TTL_MS;
-    const userAgent = sanitizeUserAgent(c.req.header("user-agent"));
-
-    const batchStatements: D1PreparedStatement[] = [];
-    if (resolvedUser.isNew) {
-      batchStatements.push(
-        c.env.DB.prepare(
-          `INSERT INTO users (id, email, name, password_hash, avatar_url, disabled_at, last_login_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
-        ).bind(
-          resolvedUser.id,
-          resolvedUser.email,
-          resolvedUser.name,
-          resolvedUser.passwordHash!,
-          now,
-          now,
-          now,
-        ),
-      );
-    } else {
-      batchStatements.push(
-        c.env.DB.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").bind(
-          now,
-          now,
-          resolvedUser.id,
-        ),
-      );
-    }
-
-    // Plain INSERT (never ON CONFLICT DO UPDATE) so invitations can NEVER modify an existing
-    // or disabled membership row even under concurrent races.
-    batchStatements.push(
-      c.env.DB.prepare(
-        `INSERT INTO organization_memberships (organization_id, user_id, role, disabled_at, created_at)
-         VALUES (?, ?, ?, NULL, ?)`,
-      ).bind(invite.organization_id, resolvedUser.id, effectiveRole, now),
-      c.env.DB.prepare(
-        `INSERT INTO sessions (id, user_id, organization_id, token_hash, csrf_token_hash, user_agent, ip_hash, expires_at, last_seen_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        sessionId,
-        resolvedUser.id,
-        invite.organization_id,
-        sessionTokenHash,
-        csrfTokenHash,
-        userAgent,
-        ipHash,
-        expiresAt,
-        now,
-        now,
-      ),
-      buildActivityLogStatement(c.env.DB, {
-        organizationId: invite.organization_id,
-        actorUserId: resolvedUser.id,
-        actorType: "user",
-        actorLabel: resolvedUser.name,
-        eventType: "invitation.accepted",
-        entityType: "invitation",
-        entityId: invite.id,
-        metadata: { role: effectiveRole },
-        requestId,
-        createdAt: now,
-      }).statement,
-    );
-
+    const tokens = await issueSessionTokens(c);
     try {
-      await c.env.DB.batch(batchStatements);
+      await db.batch([
+        saveUser,
+        // Plain INSERT (never ON CONFLICT DO UPDATE) so invitations can NEVER modify an existing
+        // or disabled membership row even under concurrent races. Reading the role from the still
+        // unaccepted invitation claims it in this transaction; a lost claim aborts the batch.
+        db
+          .prepare(
+            `INSERT INTO organization_memberships (organization_id, user_id, role, disabled_at, created_at)
+             VALUES (?, ?, (
+               SELECT role FROM organization_invitations
+               WHERE id = ? AND accepted_at IS NULL AND expires_at > ?
+             ), NULL, ?)`,
+          )
+          .bind(invite.organization_id, user.id, invite.id, now, now),
+        db
+          .prepare("UPDATE organization_invitations SET accepted_at = ? WHERE id = ?")
+          .bind(now, invite.id),
+        await insertSession(c, tokens, user.id, invite.organization_id, now),
+        auditStatement(
+          c,
+          user,
+          invite.organization_id,
+          "invitation.accepted",
+          { type: "invitation", id: invite.id },
+          { role: invite.role },
+        ),
+      ]);
     } catch (err: unknown) {
-      if (resolvedUser.isNew && isUniqueConstraintError(err, "users")) {
-        // Restore invitation if user creation raced with concurrent signup of the same email.
-        await c.env.DB.prepare(
-          "UPDATE organization_invitations SET accepted_at = NULL WHERE id = ? AND accepted_at = ?",
-        )
-          .bind(invite.id, now)
-          .run();
-        throw new ConflictError(
-          ERROR_CODES.ACCOUNT_EXISTS,
-          "An account with this email already exists. Please sign in to accept this invitation.",
-        );
-      }
-      if (isUniqueConstraintError(err, "organization_memberships")) {
-        throw new ConflictError(
-          ERROR_CODES.CONFLICT,
-          "This account already has a membership in this workspace.",
-        );
-      }
-      throw err;
+      throw isGuardAbort(err)
+        ? notRedeemable()
+        : mapUniqueViolation(err, {
+            users: accountExists(),
+            organization_memberships: alreadyMember(),
+          });
     }
+    sendSessionCookies(c, tokens);
 
-    applyCookies(c, (headers) => {
-      setSessionCookies(headers, {
-        sessionToken,
-        csrfToken,
-        maxAgeSeconds: SESSION_TTL_SECONDS,
-        requestUrl: c.req.url,
-        appEnv: c.env.APP_ENV,
-      });
-    });
-
-    return c.json(
-      {
-        user: {
-          id: resolvedUser.id,
-          email: resolvedUser.email,
-          name: resolvedUser.name,
-          avatarUrl: resolvedUser.avatarUrl,
-        },
-        organization: {
-          id: invite.organization_id,
-          name: invite.org_name,
-          slug: invite.org_slug,
-          supportEmail: invite.org_support_email,
-        },
-        role: effectiveRole,
-      },
-      200,
-    );
+    return c.json({ user, organization: toOrganization(invite), role: invite.role });
   });
 
   // ---------------------------------------------------------------------------
@@ -1644,215 +1165,103 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
   // ---------------------------------------------------------------------------
 
   router.get("/me", requireSessionAuth, async (c) => {
-    const principal = requirePrincipal(c);
     const session = requireSession(c);
-
-    const [orgRow, membershipsResult] = await Promise.all([
-      c.env.DB.prepare(
-        "SELECT id, name, slug, support_email FROM organizations WHERE id = ? LIMIT 1",
-      )
-        .bind(principal.organizationId)
-        .first<{ id: string; name: string; slug: string; support_email: string }>(),
-      c.env.DB.prepare(
-        `SELECT
-           m.organization_id,
-           m.role,
-           o.name AS org_name,
-           o.slug AS org_slug,
-           o.support_email AS org_support_email
-         FROM organization_memberships m
-         INNER JOIN organizations o ON o.id = m.organization_id
-         WHERE m.user_id = ? AND m.disabled_at IS NULL
-         ORDER BY m.created_at ASC, m.organization_id ASC
-         LIMIT 50`,
-      )
-        .bind(session.userId)
-        .all<MembershipWithOrgRow>(),
+    const db = c.env.DB;
+    const [current, memberships] = await db.batch<WorkspaceRow>([
+      findWorkspace(db, session.userId, session.organizationId),
+      listWorkspaces(db, session.userId),
     ]);
-
-    if (!orgRow) {
+    const workspace = current?.results[0];
+    if (!workspace) {
       throw new UnauthorizedError("Workspace not found for active session.");
     }
 
-    return c.json(
-      {
-        user: {
-          id: session.userId,
-          email: session.userEmail,
-          name: session.userName,
-          avatarUrl: session.userAvatarUrl,
-        },
-        organization: {
-          id: orgRow.id,
-          name: orgRow.name,
-          slug: orgRow.slug,
-          supportEmail: orgRow.support_email,
-        },
-        role: principal.role,
-        memberships: membershipsResult.results
-          .filter((m) => isValidRole(m.role))
-          .map((m) => ({
-            organizationId: m.organization_id,
-            organizationName: m.org_name,
-            organizationSlug: m.org_slug,
-            role: m.role as Role,
-          })),
-        deploymentMode: resolveDeploymentMode(c.env.DEPLOYMENT_MODE),
-        searchEncryptionMode: resolveSearchEncryptionMode(c.env.SEARCH_ENCRYPTION_MODE),
+    return c.json({
+      user: {
+        id: session.userId,
+        email: session.userEmail,
+        name: session.userName,
+        avatarUrl: session.userAvatarUrl,
       },
-      200,
-    );
+      organization: toOrganization(workspace),
+      role: requirePrincipal(c).role,
+      memberships: (memberships?.results ?? []).filter((m) => isRole(m.role)).map(toMembership),
+      deploymentMode: resolveDeploymentMode(c.env.DEPLOYMENT_MODE),
+      searchEncryptionMode: resolveSearchEncryptionMode(c.env.SEARCH_ENCRYPTION_MODE),
+    });
   });
 
   router.post("/logout", requireSessionAuth, async (c) => {
-    const principal = requirePrincipal(c);
     const session = requireSession(c);
-    const requestId = c.get("requestId");
-
-    await c.env.DB.prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?")
-      .bind(session.id, session.userId)
-      .run();
-
-    await recordActivity(c.env.DB, {
-      organizationId: principal.organizationId,
-      actorUserId: session.userId,
-      actorType: "user",
-      actorLabel: session.userName,
-      eventType: "auth.logout",
-      entityType: "session",
-      entityId: session.id,
-      metadata: {},
-      requestId,
-    });
-
-    applyCookies(c, (headers) => {
-      clearSessionCookies(headers, {
-        requestUrl: c.req.url,
-        appEnv: c.env.APP_ENV,
-      });
-    });
-
-    return c.json({ ok: true }, 200);
+    const db = c.env.DB;
+    await db.batch([
+      db
+        .prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+        .bind(session.id, session.userId),
+      auditStatement(
+        c,
+        { id: session.userId, name: session.userName },
+        session.organizationId,
+        "auth.logout",
+        { type: "session", id: session.id },
+      ),
+    ]);
+    clearSessionCookies(c.res.headers, { requestUrl: c.req.url, appEnv: c.env.APP_ENV });
+    return c.json({ ok: true });
   });
 
   router.post("/switch-workspace", requireSessionAuth, async (c) => {
     const session = requireSession(c);
-    const keyring = c.get("keyring");
-    const requestId = c.get("requestId");
-
+    const db = c.env.DB;
     await checkNativeRateLimit(c.env, "WRITE_RATE_LIMIT", `switch-ws:${session.userId}`);
 
     const body = await parseJsonBody(c, switchWorkspaceSchema);
-
-    const target = await c.env.DB.prepare(
-      `SELECT
-         m.organization_id,
-         m.role,
-         o.name AS org_name,
-         o.slug AS org_slug,
-         o.support_email AS org_support_email
-       FROM organization_memberships m
-       INNER JOIN organizations o ON o.id = m.organization_id
-       WHERE m.user_id = ? AND m.organization_id = ? AND m.disabled_at IS NULL
-       LIMIT 1`,
-    )
-      .bind(session.userId, body.organizationId)
-      .first<MembershipWithOrgRow>();
-
-    if (!target || !isValidRole(target.role)) {
+    const target = await findWorkspace(
+      db,
+      session.userId,
+      body.organizationId,
+    ).first<WorkspaceRow>();
+    if (!target || !isRole(target.role)) {
       throw new ForbiddenError("You do not have an active membership in that workspace.");
     }
 
-    const now = Date.now();
-    const newSessionToken = generateSessionToken();
-    const newCsrfToken = generateCsrfToken();
-    const [newSessionTokenHash, newCsrfTokenHash] = await Promise.all([
-      hashSessionToken(keyring, newSessionToken),
-      hashCsrfToken(keyring, newCsrfToken),
-    ]);
-    const expiresAt = now + SESSION_TTL_MS;
-
-    const batchResults = await c.env.DB.batch([
-      c.env.DB.prepare(
-        `UPDATE sessions
-         SET organization_id = ?, token_hash = ?, csrf_token_hash = ?, last_seen_at = ?, expires_at = ?
-         WHERE id = ? AND user_id = ?`,
-      ).bind(
+    const tokens = await issueSessionTokens(c);
+    const [rotated] = await db.batch([
+      rotateSession(c, tokens, session, target.organization_id, Date.now()),
+      auditStatement(
+        c,
+        { id: session.userId, name: session.userName },
         target.organization_id,
-        newSessionTokenHash,
-        newCsrfTokenHash,
-        now,
-        expiresAt,
-        session.id,
-        session.userId,
+        "auth.workspace_switched",
+        { type: "organization", id: target.organization_id },
+        { fromOrganizationId: session.organizationId },
       ),
-      buildActivityLogStatement(c.env.DB, {
-        organizationId: target.organization_id,
-        actorUserId: session.userId,
-        actorType: "user",
-        actorLabel: session.userName,
-        eventType: "auth.workspace_switched",
-        entityType: "organization",
-        entityId: target.organization_id,
-        metadata: { fromOrganizationId: session.organizationId },
-        requestId,
-        createdAt: now,
-      }).statement,
     ]);
+    assertSingleRowChanged(rotated, () => new UnauthorizedError("Session is no longer active."));
+    sendSessionCookies(c, tokens);
 
-    assertSingleRowChanged(
-      batchResults[0],
-      () => new UnauthorizedError("Session is no longer active."),
-    );
-
-    applyCookies(c, (headers) => {
-      setSessionCookies(headers, {
-        sessionToken: newSessionToken,
-        csrfToken: newCsrfToken,
-        maxAgeSeconds: SESSION_TTL_SECONDS,
-        requestUrl: c.req.url,
-        appEnv: c.env.APP_ENV,
-      });
-    });
-
-    return c.json(
-      {
-        organization: {
-          id: target.organization_id,
-          name: target.org_name,
-          slug: target.org_slug,
-          supportEmail: target.org_support_email,
-        },
-        role: target.role,
-      },
-      200,
-    );
+    return c.json({ organization: toOrganization(target), role: target.role });
   });
 
   router.post("/change-password", requireSessionAuth, async (c) => {
-    const principal = requirePrincipal(c);
     const session = requireSession(c);
     const keyring = c.get("keyring");
-    const requestId = c.get("requestId");
-
+    const db = c.env.DB;
     await checkNativeRateLimit(c.env, "AUTH_STRICT_RATE_LIMIT", `change-pw:${session.userId}`);
 
     const body = await parseJsonBody(c, changePasswordSchema);
-    const validatedNewPassword = validatePasswordPolicy(body.newPassword);
+    const newPassword = validatePasswordPolicy(body.newPassword);
 
-    const userRow = await c.env.DB.prepare(
-      "SELECT password_hash, disabled_at FROM users WHERE id = ? LIMIT 1",
-    )
+    const user = await db
+      .prepare("SELECT password_hash FROM users WHERE id = ? AND disabled_at IS NULL LIMIT 1")
       .bind(session.userId)
-      .first<{ password_hash: string; disabled_at: number | null }>();
-
+      .first<{ password_hash: string }>();
     const currentPasswordOk = await verifyPasswordOrDecoy(
       keyring,
       body.currentPassword,
-      userRow?.password_hash ?? null,
+      user?.password_hash ?? null,
     );
-
-    if (!userRow || userRow.disabled_at !== null || !currentPasswordOk) {
+    if (!user || !currentPasswordOk) {
       // Uses `invalid_credentials` (never `unauthenticated`) so SPA does not force logout on typo.
       throw new UnauthorizedError(
         "Current password is incorrect.",
@@ -1860,64 +1269,30 @@ export function createAuthRoutes(deps?: AuthRoutesDeps): Hono<AppEnv> {
       );
     }
 
+    const passwordHash = await hashPassword(keyring, newPassword);
+    const tokens = await issueSessionTokens(c);
     const now = Date.now();
-    const newPasswordHash = await hashPassword(keyring, validatedNewPassword);
-    const newSessionToken = generateSessionToken();
-    const newCsrfToken = generateCsrfToken();
-    const [newSessionTokenHash, newCsrfTokenHash] = await Promise.all([
-      hashSessionToken(keyring, newSessionToken),
-      hashCsrfToken(keyring, newCsrfToken),
-    ]);
-    const expiresAt = now + SESSION_TTL_MS;
-
-    const batchResults = await c.env.DB.batch([
-      c.env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").bind(
-        newPasswordHash,
-        now,
-        session.userId,
+    const [rotated] = await db.batch([
+      rotateSession(c, tokens, session, session.organizationId, now),
+      db
+        .prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .bind(passwordHash, now, session.userId),
+      db
+        .prepare("DELETE FROM sessions WHERE user_id = ? AND id <> ?")
+        .bind(session.userId, session.id),
+      burnResetTokens(db, session.userId, now),
+      auditStatement(
+        c,
+        { id: session.userId, name: session.userName },
+        session.organizationId,
+        "auth.password_changed",
+        { type: "user", id: session.userId },
       ),
-      c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND id <> ?").bind(
-        session.userId,
-        session.id,
-      ),
-      c.env.DB.prepare(
-        `UPDATE sessions
-         SET token_hash = ?, csrf_token_hash = ?, last_seen_at = ?, expires_at = ?
-         WHERE id = ? AND user_id = ?`,
-      ).bind(newSessionTokenHash, newCsrfTokenHash, now, expiresAt, session.id, session.userId),
-      c.env.DB.prepare(
-        "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
-      ).bind(now, session.userId),
-      buildActivityLogStatement(c.env.DB, {
-        organizationId: principal.organizationId,
-        actorUserId: session.userId,
-        actorType: "user",
-        actorLabel: session.userName,
-        eventType: "auth.password_changed",
-        entityType: "user",
-        entityId: session.userId,
-        metadata: {},
-        requestId,
-        createdAt: now,
-      }).statement,
     ]);
+    assertSingleRowChanged(rotated, () => new UnauthorizedError("Session is no longer active."));
+    sendSessionCookies(c, tokens);
 
-    assertSingleRowChanged(
-      batchResults[2],
-      () => new UnauthorizedError("Session is no longer active."),
-    );
-
-    applyCookies(c, (headers) => {
-      setSessionCookies(headers, {
-        sessionToken: newSessionToken,
-        csrfToken: newCsrfToken,
-        maxAgeSeconds: SESSION_TTL_SECONDS,
-        requestUrl: c.req.url,
-        appEnv: c.env.APP_ENV,
-      });
-    });
-
-    return c.json({ ok: true }, 200);
+    return c.json({ ok: true });
   });
 
   return router;

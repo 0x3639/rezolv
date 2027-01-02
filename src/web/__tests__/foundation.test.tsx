@@ -24,11 +24,11 @@ import {
   EmptyState,
   ErrorState,
   Modal,
-  RootErrorBoundary,
   Sheet,
   Skeleton,
   StatusDot,
 } from "../components/ui";
+import { RootErrorBoundary } from "../components/ui/RootErrorBoundary";
 import { isEditableTarget, isKeyboardEventConsumed, useChords } from "../hooks/useChords";
 import {
   api,
@@ -53,12 +53,19 @@ import {
   safeSessionStorage,
   THEME_STORAGE_KEY,
 } from "../lib/safeStorage";
-import { prepareBodyForRender, sanitizeHtml } from "../lib/sanitizeHtml";
+import { splitParagraphs } from "../lib/plainText";
+import { sanitizeHtml } from "../lib/sanitizeHtml";
 import { AuthProvider, useAuth } from "../providers/AuthProvider";
 import { THEME_COLORS, ThemeProvider, useTheme } from "../providers/ThemeProvider";
 import { ToastProvider, useToast } from "../providers/ToastProvider";
-import { createAppRouter } from "../router";
+import { AppRoutes } from "../router";
 import type { AuthSession, BusinessHoursSchedule } from "../types/api";
+
+vi.mock("../pages/ReportsPage", () => ({
+  ReportsPage: () => {
+    throw new Error("Chart exploded");
+  },
+}));
 
 const MOCK_SESSION_A: AuthSession = {
   user: {
@@ -153,7 +160,7 @@ describe("safeRedirectPath", () => {
 // 2. sanitizeHtml & explicit bodyFormat rendering boundary
 // ---------------------------------------------------------------------------
 
-describe("sanitizeHtml and prepareBodyForRender", () => {
+describe("sanitizeHtml and splitParagraphs", () => {
   it("preserves exact allowlisted HTML tags and enforces safe link attributes", () => {
     const dirty =
       "<p>Hello <strong>team</strong> <em>italic</em> <u>under</u> <code>x=1</code></p>" +
@@ -193,14 +200,10 @@ describe("sanitizeHtml and prepareBodyForRender", () => {
 
   it("renders bodyFormat: 'plain' verbatim with zero HTML sniffing or entity corruption", () => {
     const raw = "Response time is < 30s on <your-domain>.\n\n<script>alert(1)</script>";
-    const prepared = prepareBodyForRender(raw, "plain");
-    expect(prepared.mode).toBe("plain");
-    if (prepared.mode === "plain") {
-      expect(prepared.paragraphs).toEqual([
-        "Response time is < 30s on <your-domain>.",
-        "<script>alert(1)</script>",
-      ]);
-    }
+    expect(splitParagraphs(raw)).toEqual([
+      "Response time is < 30s on <your-domain>.",
+      "<script>alert(1)</script>",
+    ]);
   });
 });
 
@@ -377,6 +380,20 @@ describe("format utilities", () => {
     expect(tuesdayPresets).toHaveLength(3);
   });
 
+  it("computes presets in the workspace time zone across a DST change and skips holidays", () => {
+    // Friday 11:00 in New York; clocks there go back an hour on Sunday 2026-11-01.
+    const friday = Date.UTC(2026, 9, 30, 15, 0);
+    const newYork = { ...monFriSchedule, timeZone: "America/New_York" };
+    expect(computeSnoozePresets(friday, newYork).at(-1)).toMatchObject({
+      label: "Next business day (Mon)",
+      description: "Mon 09:00",
+      untilMs: Date.UTC(2026, 10, 2, 14, 0),
+    });
+    expect(
+      computeSnoozePresets(friday, { ...newYork, holidays: ["2026-11-02"] }).at(-1),
+    ).toMatchObject({ description: "Tue 09:00", untilMs: Date.UTC(2026, 10, 3, 14, 0) });
+  });
+
   it("validates attachment preflight (size === 0, > 15 MiB, dangerous MIME/ext)", () => {
     expect(validateAttachmentFile({ name: "empty.txt", size: 0, type: "text/plain" })).toEqual({
       ok: false,
@@ -491,7 +508,7 @@ describe("useChords", () => {
       </div>,
     );
 
-    renderHook(() => useChords({ onNavigate }));
+    renderHook(() => useChords({ onNavigate, onOpenCommandPalette: vi.fn() }));
 
     const input = screen.getByLabelText("Search");
     expect(isEditableTarget(input)).toBe(true);
@@ -729,9 +746,29 @@ describe("AuthProvider", () => {
     });
   });
 
-  it("builds a lazy memory router cleanly", () => {
-    const router = createAppRouter(undefined, { memory: true, initialEntries: ["/login"] });
-    expect(router.state.location.pathname).toBe("/login");
+  it("keeps a crashed page inside the workspace until the visitor goes elsewhere", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => new Response(JSON.stringify({ items: [] })));
+    render(
+      <ThemeProvider>
+        <QueryClientProvider client={createAppQueryClient()}>
+          <AuthProvider initialSession={MOCK_SESSION_A}>
+            <ToastProvider>
+              <MemoryRouter initialEntries={["/reports"]}>
+                <AppRoutes />
+              </MemoryRouter>
+            </ToastProvider>
+          </AuthProvider>
+        </QueryClientProvider>
+      </ThemeProvider>,
+    );
+    expect(await screen.findByText("Chart exploded")).toBeInTheDocument();
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("link", { name: "Team" }));
+    expect(await screen.findByRole("heading", { level: 1, name: /Team/ })).toBeInTheDocument();
+    expect(screen.queryByText("Chart exploded")).not.toBeInTheDocument();
   });
 });
 

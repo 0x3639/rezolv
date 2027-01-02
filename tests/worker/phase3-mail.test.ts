@@ -18,6 +18,7 @@ import {
   signReplyToTag,
   signWebhookPayload,
   utf8Encode,
+  type Keyring,
 } from "../../src/crypto";
 import { enableForeignKeys } from "../../src/db/client";
 import type { Env } from "../../src/env";
@@ -29,7 +30,6 @@ import {
   computeMailSuppressionBlindIndex,
   CustomHttpTransport,
   encodeBase64Standard,
-  encryptOutboundEnvelope,
   formatSignedReplyToAddress,
   handleInboundEmail,
   HTTP_MAX_RAW_ATTACHMENT_BYTES,
@@ -45,6 +45,7 @@ import {
   resolveMailTransport,
   sendSystemMail,
   sha256Hex,
+  type OutboundMailEnvelope,
 } from "../../src/mail";
 import { SESSION_COOKIE_HOST, CSRF_COOKIE_HOST } from "../../src/middleware";
 import {
@@ -61,6 +62,20 @@ const migrationSqlFiles = import.meta.glob("../../drizzle/migrations/*.sql", {
   import: "default",
   eager: true,
 }) as Record<string, string>;
+
+/** Encrypts an outbound envelope the way the ticket repo stores it. */
+async function encryptEnvelope(
+  keyring: Keyring,
+  organizationId: string,
+  jobId: string,
+  envelope: OutboundMailEnvelope,
+): Promise<string> {
+  return encryptField(
+    keyring,
+    { organizationId, tableName: "outbound_mail_jobs", rowId: jobId, columnName: "envelope" },
+    JSON.stringify(envelope),
+  );
+}
 
 async function applyAllMigrations(db: D1Database): Promise<void> {
   await enableForeignKeys(db);
@@ -438,7 +453,7 @@ async function seedTicketAndOutboundJob(options: {
       },
       text,
     ),
-    encryptOutboundEnvelope(keyring, options.orgId, jobId, {
+    encryptEnvelope(keyring, options.orgId, jobId, {
       from: options.inboxEmail,
       to: options.customerEmail,
       subject: `Re: ${subject} [#${ticketNumber}]`,
@@ -1706,7 +1721,7 @@ describe("Phase 3b — Cloudflare Email Service, Pluggable Transports, Inbound/O
         status: "staged",
         generation: 2,
       });
-      expect(retryQueue.sent).toContainEqual({ eventId: recoverableId, generation: 2 });
+      expect(retryQueue.sent).toContainEqual({ eventId: recoverableId });
 
       const inRetryStagingFail = await recoveryApp.fetch(
         new Request(`https://rezolv.help/api/mail-recovery/inbound/${unstagedId}/retry`, {
@@ -2902,7 +2917,7 @@ describe("Phase 3b — Cloudflare Email Service, Pluggable Transports, Inbound/O
         customerEmail: tenant.customerEmail,
       });
       // Re-encrypt envelope with a plus-addressed replyTo to prove OUTBOUND_REPLY_TOKEN=disabled strips it!
-      const plusEnvelope = await encryptOutboundEnvelope(keyring, tenant.orgId, httpSeed.jobId, {
+      const plusEnvelope = await encryptEnvelope(keyring, tenant.orgId, httpSeed.jobId, {
         from: tenant.inboxEmail,
         to: tenant.customerEmail,
         subject: `Re: M12 test [#${httpSeed.ticketNumber}]`,
@@ -3116,7 +3131,7 @@ describe("Phase 3b — Cloudflare Email Service, Pluggable Transports, Inbound/O
         customerId: tenant.customerId,
         customerEmail: tenant.customerEmail,
       });
-      const failEnv = await encryptOutboundEnvelope(keyring, tenant.orgId, failSeed.jobId, {
+      const failEnv = await encryptEnvelope(keyring, tenant.orgId, failSeed.jobId, {
         from: tenant.inboxEmail,
         to: tenant.customerEmail,
         subject: "Resolved ticket (failing send)",
@@ -3164,7 +3179,7 @@ describe("Phase 3b — Cloudflare Email Service, Pluggable Transports, Inbound/O
         customerId: tenant.customerId,
         customerEmail: tenant.customerEmail,
       });
-      const okEnv = await encryptOutboundEnvelope(keyring, tenant.orgId, okSeed.jobId, {
+      const okEnv = await encryptEnvelope(keyring, tenant.orgId, okSeed.jobId, {
         from: tenant.inboxEmail,
         to: tenant.customerEmail,
         subject: "Resolved ticket (success)",
@@ -3522,22 +3537,17 @@ describe("Phase 3b — Cloudflare Email Service, Pluggable Transports, Inbound/O
         customerId: tenant.customerId,
         customerEmail: tenant.customerEmail,
       });
-      const retryEnvJson = await encryptOutboundEnvelope(
-        keyring,
-        tenant.orgId,
-        retryRollbackSeed.jobId,
-        {
-          from: tenant.inboxEmail,
-          to: tenant.customerEmail,
-          subject: "Multi-attempt CSAT rollback",
-          text: "Resolved",
-          inboxEmail: tenant.inboxEmail,
-          ticketId: retryRollbackSeed.ticketId,
-          ticketNumber: retryRollbackSeed.ticketNumber,
-          customerId: tenant.customerId,
-          includeCsatPrompt: true,
-        },
-      );
+      const retryEnvJson = await encryptEnvelope(keyring, tenant.orgId, retryRollbackSeed.jobId, {
+        from: tenant.inboxEmail,
+        to: tenant.customerEmail,
+        subject: "Multi-attempt CSAT rollback",
+        text: "Resolved",
+        inboxEmail: tenant.inboxEmail,
+        ticketId: retryRollbackSeed.ticketId,
+        ticketNumber: retryRollbackSeed.ticketNumber,
+        customerId: tenant.customerId,
+        includeCsatPrompt: true,
+      });
       await env.DB.prepare("UPDATE outbound_mail_jobs SET envelope = ? WHERE id = ?")
         .bind(retryEnvJson, retryRollbackSeed.jobId)
         .run();
@@ -3595,22 +3605,17 @@ describe("Phase 3b — Cloudflare Email Service, Pluggable Transports, Inbound/O
         customerId: tenant.customerId,
         customerEmail: tenant.customerEmail,
       });
-      const postSendEnvJson = await encryptOutboundEnvelope(
-        keyring,
-        tenant.orgId,
-        postSendSeed.jobId,
-        {
-          from: tenant.inboxEmail,
-          to: tenant.customerEmail,
-          subject: "Post-send CSAT isolation",
-          text: "Resolved",
-          inboxEmail: tenant.inboxEmail,
-          ticketId: postSendSeed.ticketId,
-          ticketNumber: postSendSeed.ticketNumber,
-          customerId: tenant.customerId,
-          includeCsatPrompt: true,
-        },
-      );
+      const postSendEnvJson = await encryptEnvelope(keyring, tenant.orgId, postSendSeed.jobId, {
+        from: tenant.inboxEmail,
+        to: tenant.customerEmail,
+        subject: "Post-send CSAT isolation",
+        text: "Resolved",
+        inboxEmail: tenant.inboxEmail,
+        ticketId: postSendSeed.ticketId,
+        ticketNumber: postSendSeed.ticketNumber,
+        customerId: tenant.customerId,
+        includeCsatPrompt: true,
+      });
       await env.DB.prepare("UPDATE outbound_mail_jobs SET envelope = ? WHERE id = ?")
         .bind(postSendEnvJson, postSendSeed.jobId)
         .run();

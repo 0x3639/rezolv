@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 import * as z from "zod";
-import { assertSingleRowChanged, getChangedRowCount } from "../db/d1-helpers";
-import {
-  buildTicketInboxClause,
-  clampPaginationLimit,
-  decodeKeysetCursor,
-  encodeKeysetCursor,
-  resolveActorType,
-} from "../repos";
+import { camelRow, type DbRow } from "../db/rows";
+import { buildTicketInboxClause, clampPaginationLimit, decodeKeysetCursor } from "../repos";
 import { AppError, ERROR_CODES, NotFoundError, ValidationError } from "../shared/errors";
 import { generateId, ID_PREFIXES } from "../shared/ids";
 import type { PaginatedResponse, Principal } from "../shared/types";
 import {
+  assignColumns,
+  auditedWrite,
+  insertColumns,
+  parseStoredJson,
+  toKeysetPage,
+  type ServiceActor,
+} from "./config-helpers";
+import {
   automationActionsListSchema,
   automationConditionsListSchema,
   MAX_AUTOMATION_RULES,
-  recordActivity,
   type AutomationAction,
   type AutomationCondition,
 } from "./primitives";
@@ -24,12 +25,6 @@ import {
 export const MAX_AUTOMATION_RUNS_LIMIT = 50;
 export const DEFAULT_AUTOMATION_RUNS_LIMIT = 30;
 export const MAX_AUTOMATION_POSITION = 10_000;
-
-export interface AutomationActorContext {
-  readonly principal: Principal;
-  readonly actorLabel: string;
-  readonly requestId?: string | null;
-}
 
 export interface AutomationRuleRecord {
   readonly id: string;
@@ -63,109 +58,51 @@ export interface ListAutomationRunsOptions {
   readonly cursor?: string;
 }
 
-export const createAutomationRuleSchema = z
-  .object({
-    name: z.string().trim().min(1).max(120),
-    enabled: z.boolean().optional(),
-    position: z.number().int().min(0).max(MAX_AUTOMATION_POSITION).optional(),
-    conditions: automationConditionsListSchema,
-    actions: automationActionsListSchema,
-  })
-  .strict();
+const ruleFields = {
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean().optional(),
+  position: z.number().int().min(0).max(MAX_AUTOMATION_POSITION).optional(),
+  conditions: automationConditionsListSchema,
+  actions: automationActionsListSchema,
+};
 
-export type CreateAutomationRuleInput = z.infer<typeof createAutomationRuleSchema>;
+const createAutomationRuleSchema = z.object(ruleFields).strict();
 
-export const updateAutomationRuleSchema = z
-  .object({
-    name: z.string().trim().min(1).max(120).optional(),
-    enabled: z.boolean().optional(),
-    position: z.number().int().min(0).max(MAX_AUTOMATION_POSITION).optional(),
-    conditions: automationConditionsListSchema.optional(),
-    actions: automationActionsListSchema.optional(),
-  })
+const updateAutomationRuleSchema = z
+  .object(ruleFields)
+  .partial()
   .strict()
-  .refine(
-    (data) =>
-      data.name !== undefined ||
-      data.enabled !== undefined ||
-      data.position !== undefined ||
-      data.conditions !== undefined ||
-      data.actions !== undefined,
-    { message: "At least one automation rule field must be provided." },
-  );
+  .refine((data) => Object.values(data).some((value) => value !== undefined), {
+    message: "At least one automation rule field must be provided.",
+  });
 
-export type UpdateAutomationRuleInput = z.infer<typeof updateAutomationRuleSchema>;
-
-interface AutomationRuleDbRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly name: string;
-  readonly enabled: number;
-  readonly position: number;
+type AutomationRuleDbRow = Omit<DbRow<AutomationRuleRecord>, "conditions" | "actions"> & {
   readonly conditions: string;
   readonly actions: string;
-  readonly created_by_user_id: string | null;
-  readonly created_at: number;
-  readonly updated_at: number;
-}
+};
 
-interface AutomationRunJoinRow {
-  readonly id: string;
-  readonly organization_id: string;
-  readonly rule_id: string;
-  readonly rule_name: string;
-  readonly ticket_id: string;
-  readonly ticket_number: number;
-  readonly event_key: string;
+type AutomationRunDbRow = Omit<DbRow<AutomationRunRecord>, "applied"> & {
   readonly applied: string;
-  readonly created_at: number;
-}
+};
 
-function parseStoredConditions(raw: string): AutomationCondition[] {
-  try {
-    const parsed = automationConditionsListSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : [];
-  } catch {
-    return [];
-  }
-}
+const RULE_COLUMNS = `id, organization_id, name, enabled, position, conditions, actions,
+              created_by_user_id, created_at, updated_at`;
 
-function parseStoredActions(raw: string): AutomationAction[] {
-  try {
-    const parsed = automationActionsListSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : [];
-  } catch {
-    return [];
-  }
-}
-
-function parseStoredApplied(raw: string): Record<string, unknown>[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed.filter(
+const appliedListSchema = z
+  .array(z.unknown())
+  .transform((entries) =>
+    entries.filter(
       (entry): entry is Record<string, unknown> =>
         entry !== null && typeof entry === "object" && !Array.isArray(entry),
-    );
-  } catch {
-    return [];
-  }
-}
+    ),
+  );
 
 function mapRuleRow(row: AutomationRuleDbRow): AutomationRuleRecord {
   return {
-    id: row.id,
-    organizationId: row.organization_id,
-    name: row.name,
+    ...camelRow(row),
     enabled: row.enabled === 1,
-    position: row.position,
-    conditions: parseStoredConditions(row.conditions),
-    actions: parseStoredActions(row.actions),
-    createdByUserId: row.created_by_user_id,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    conditions: parseStoredJson(row.conditions, automationConditionsListSchema) ?? [],
+    actions: parseStoredJson(row.actions, automationActionsListSchema) ?? [],
   };
 }
 
@@ -173,154 +110,74 @@ function mapRuleRow(row: AutomationRuleDbRow): AutomationRuleRecord {
  * Validates that every referenced `inbox_id`, `user_id` (active member), `team_id`, and `tag_id`
  * in automation conditions and actions belongs to `organizationId`.
  */
-export async function validateAutomationReferences(
+async function validateAutomationReferences(
   d1: D1Database,
   organizationId: string,
   conditions: readonly AutomationCondition[],
   actions: readonly AutomationAction[],
 ): Promise<void> {
-  const inboxIds = new Set<string>();
-  const userIds = new Set<string>();
-  const teamIds = new Set<string>();
-  const tagIds = new Set<string>();
+  const valuesOf = (...types: readonly string[]): string[] =>
+    [...conditions, ...actions]
+      .filter((entry) => types.includes(entry.type))
+      .map((entry) => String(entry.value));
 
-  for (const cond of conditions) {
-    if (cond.type === "inbox_id") {
-      inboxIds.add(cond.value);
-    } else if (
-      (cond.type === "customer_tag" || cond.type === "ticket_tag") &&
-      cond.value.startsWith(ID_PREFIXES.tag)
-    ) {
-      tagIds.add(cond.value);
+  const checks = [
+    {
+      ids: valuesOf("inbox_id"),
+      sql: `SELECT id FROM inboxes WHERE organization_id = ? AND disabled_at IS NULL`,
+      error: (id: string) =>
+        new AppError(
+          ERROR_CODES.INVALID_INBOX_ID,
+          `Inbox "${id}" does not exist or is disabled in this organization.`,
+          400,
+          { inboxId: id },
+        ),
+    },
+    {
+      ids: valuesOf("assign_user"),
+      sql: `SELECT m.user_id AS id
+            FROM organization_memberships m
+            INNER JOIN users u ON u.id = m.user_id
+            WHERE m.organization_id = ? AND m.disabled_at IS NULL AND u.disabled_at IS NULL`,
+      error: (id: string) =>
+        new ValidationError(`Assigned user "${id}" is not an active member of this organization.`, {
+          userId: id,
+        }),
+    },
+    {
+      ids: valuesOf("assign_team"),
+      sql: `SELECT id FROM teams WHERE organization_id = ?`,
+      error: (id: string) =>
+        new ValidationError(`Team "${id}" does not exist in this organization.`, { teamId: id }),
+    },
+    {
+      // Tags may also be referenced by name, which needs no matching row.
+      ids: valuesOf("customer_tag", "ticket_tag", "add_tag", "remove_tag").filter((value) =>
+        value.startsWith(ID_PREFIXES.tag),
+      ),
+      sql: `SELECT id FROM tags WHERE organization_id = ?`,
+      error: (id: string) =>
+        new ValidationError(`Tag "${id}" does not exist in this organization.`, { tagId: id }),
+    },
+  ].filter(({ ids }) => ids.length > 0);
+  if (checks.length === 0) {
+    return;
+  }
+
+  const results = await d1.batch<{ id: string }>(
+    checks.map(({ sql, ids }) =>
+      d1
+        .prepare(`SELECT id FROM (${sql}) WHERE id IN (SELECT value FROM json_each(?))`)
+        .bind(organizationId, JSON.stringify(ids)),
+    ),
+  );
+  checks.forEach(({ ids, error }, i) => {
+    const found = new Set(results[i]?.results.map((row) => row.id));
+    const missing = ids.find((id) => !found.has(id));
+    if (missing !== undefined) {
+      throw error(missing);
     }
-  }
-
-  for (const action of actions) {
-    if (action.type === "assign_user") {
-      userIds.add(action.value);
-    } else if (action.type === "assign_team") {
-      teamIds.add(action.value);
-    } else if (
-      (action.type === "add_tag" || action.type === "remove_tag") &&
-      action.value.startsWith(ID_PREFIXES.tag)
-    ) {
-      tagIds.add(action.value);
-    }
-  }
-
-  const checks: Promise<void>[] = [];
-
-  if (inboxIds.size > 0) {
-    const ids = [...inboxIds];
-    checks.push(
-      d1
-        .prepare(
-          `SELECT id
-           FROM inboxes
-           WHERE organization_id = ?
-             AND disabled_at IS NULL
-             AND id IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(organizationId, JSON.stringify(ids))
-        .all<{ id: string }>()
-        .then((res) => {
-          const found = new Set(res.results.map((r) => r.id));
-          for (const id of ids) {
-            if (!found.has(id)) {
-              throw new AppError(
-                ERROR_CODES.INVALID_INBOX_ID,
-                `Inbox "${id}" does not exist or is disabled in this organization.`,
-                400,
-                { inboxId: id },
-              );
-            }
-          }
-        }),
-    );
-  }
-
-  if (userIds.size > 0) {
-    const ids = [...userIds];
-    checks.push(
-      d1
-        .prepare(
-          `SELECT m.user_id AS id
-           FROM organization_memberships m
-           INNER JOIN users u ON u.id = m.user_id
-           WHERE m.organization_id = ?
-             AND m.disabled_at IS NULL
-             AND u.disabled_at IS NULL
-             AND m.user_id IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(organizationId, JSON.stringify(ids))
-        .all<{ id: string }>()
-        .then((res) => {
-          const found = new Set(res.results.map((r) => r.id));
-          for (const id of ids) {
-            if (!found.has(id)) {
-              throw new ValidationError(
-                `Assigned user "${id}" is not an active member of this organization.`,
-                { userId: id },
-              );
-            }
-          }
-        }),
-    );
-  }
-
-  if (teamIds.size > 0) {
-    const ids = [...teamIds];
-    checks.push(
-      d1
-        .prepare(
-          `SELECT id
-           FROM teams
-           WHERE organization_id = ?
-             AND id IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(organizationId, JSON.stringify(ids))
-        .all<{ id: string }>()
-        .then((res) => {
-          const found = new Set(res.results.map((r) => r.id));
-          for (const id of ids) {
-            if (!found.has(id)) {
-              throw new ValidationError(`Team "${id}" does not exist in this organization.`, {
-                teamId: id,
-              });
-            }
-          }
-        }),
-    );
-  }
-
-  if (tagIds.size > 0) {
-    const ids = [...tagIds];
-    checks.push(
-      d1
-        .prepare(
-          `SELECT id
-           FROM tags
-           WHERE organization_id = ?
-             AND id IN (SELECT value FROM json_each(?))`,
-        )
-        .bind(organizationId, JSON.stringify(ids))
-        .all<{ id: string }>()
-        .then((res) => {
-          const found = new Set(res.results.map((r) => r.id));
-          for (const id of ids) {
-            if (!found.has(id)) {
-              throw new ValidationError(`Tag "${id}" does not exist in this organization.`, {
-                tagId: id,
-              });
-            }
-          }
-        }),
-    );
-  }
-
-  if (checks.length > 0) {
-    await Promise.all(checks);
-  }
+  });
 }
 
 /**
@@ -332,8 +189,7 @@ export async function listAutomationRules(
 ): Promise<readonly AutomationRuleRecord[]> {
   const res = await d1
     .prepare(
-      `SELECT id, organization_id, name, enabled, position, conditions, actions,
-              created_by_user_id, created_at, updated_at
+      `SELECT ${RULE_COLUMNS}
        FROM automation_rules
        WHERE organization_id = ?
        ORDER BY position ASC, created_at ASC, id ASC
@@ -401,28 +257,23 @@ export async function listAutomationRuns(
        LIMIT ?`,
     )
     .bind(...params, limit + 1)
-    .all<AutomationRunJoinRow>();
+    .all<AutomationRunDbRow>();
 
-  const hasMore = res.results.length > limit;
-  const slice = hasMore ? res.results.slice(0, limit) : res.results;
-  const last = slice[slice.length - 1];
+  return toKeysetPage(
+    res.results,
+    limit,
+    (row) => ({ sortKey: row.created_at, id: row.id }),
+    (row) => ({ ...camelRow(row), applied: parseStoredJson(row.applied, appliedListSchema) ?? [] }),
+  );
+}
 
-  return {
-    items: slice.map((row) => ({
-      id: row.id,
-      organizationId: row.organization_id,
-      ruleId: row.rule_id,
-      ruleName: row.rule_name,
-      ticketId: row.ticket_id,
-      ticketNumber: row.ticket_number,
-      eventKey: row.event_key,
-      applied: parseStoredApplied(row.applied),
-      createdAt: row.created_at,
-    })),
-    nextCursor:
-      hasMore && last ? encodeKeysetCursor({ sortKey: last.created_at, id: last.id }) : null,
-    hasMore,
-  };
+function ruleLimitReached(): AppError {
+  return new AppError(
+    ERROR_CODES.RULE_LIMIT_REACHED,
+    `Organizations may have at most ${MAX_AUTOMATION_RULES} automation rules.`,
+    400,
+    { limit: MAX_AUTOMATION_RULES },
+  );
 }
 
 /**
@@ -431,82 +282,57 @@ export async function listAutomationRuns(
  */
 export async function createAutomationRule(
   d1: D1Database,
-  actor: AutomationActorContext,
+  actor: ServiceActor,
   rawInput: unknown,
   nowMs: number = Date.now(),
 ): Promise<AutomationRuleRecord> {
-  const input = createAutomationRuleSchema.parse(rawInput);
+  const {
+    name,
+    enabled = true,
+    conditions,
+    actions,
+    ...input
+  } = createAutomationRuleSchema.parse(rawInput);
+  const { organizationId, userId } = actor.principal;
 
-  const countRow = await d1
-    .prepare(
-      `SELECT COUNT(*) AS cnt, COALESCE(MAX(position), -1) AS max_pos
-       FROM automation_rules
-       WHERE organization_id = ?`,
-    )
-    .bind(actor.principal.organizationId)
-    .first<{ cnt: number; max_pos: number }>();
-
-  const currentCount = countRow?.cnt ?? 0;
-  if (currentCount >= MAX_AUTOMATION_RULES) {
-    throw new AppError(
-      ERROR_CODES.RULE_LIMIT_REACHED,
-      `Organizations may have at most ${MAX_AUTOMATION_RULES} automation rules.`,
-      400,
-      { limit: MAX_AUTOMATION_RULES },
-    );
+  const [existing] = await Promise.all([
+    d1
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(MAX(position), -1) AS max_pos
+         FROM automation_rules
+         WHERE organization_id = ?`,
+      )
+      .bind(organizationId)
+      .first<{ cnt: number; max_pos: number }>(),
+    validateAutomationReferences(d1, organizationId, conditions, actions),
+  ]);
+  if (existing !== null && existing.cnt >= MAX_AUTOMATION_RULES) {
+    throw ruleLimitReached();
   }
-
-  await validateAutomationReferences(
-    d1,
-    actor.principal.organizationId,
-    input.conditions,
-    input.actions,
-  );
+  const position =
+    input.position ?? Math.min(MAX_AUTOMATION_POSITION, (existing?.max_pos ?? -1) + 1);
 
   const id = generateId(ID_PREFIXES.automationRule);
-  const enabled = input.enabled ?? true;
-  const position =
-    input.position ?? Math.min(MAX_AUTOMATION_POSITION, (countRow?.max_pos ?? -1) + 1);
-
-  const insertRes = await d1
+  const row = insertColumns({
+    id,
+    organization_id: organizationId,
+    name,
+    enabled: Number(enabled),
+    position,
+    conditions: JSON.stringify(conditions),
+    actions: JSON.stringify(actions),
+    created_by_user_id: userId,
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  const insert = d1
     .prepare(
-      `INSERT INTO automation_rules (
-         id, organization_id, name, enabled, position, conditions, actions,
-         created_by_user_id, created_at, updated_at
-       )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM automation_rules WHERE organization_id = ?) < ?`,
+      `INSERT INTO automation_rules ${row.sql}
+       WHERE (SELECT COUNT(*) FROM automation_rules WHERE organization_id = ?) < ?
+       RETURNING ${RULE_COLUMNS}`,
     )
-    .bind(
-      id,
-      actor.principal.organizationId,
-      input.name,
-      enabled ? 1 : 0,
-      position,
-      JSON.stringify(input.conditions),
-      JSON.stringify(input.actions),
-      actor.principal.userId,
-      nowMs,
-      nowMs,
-      actor.principal.organizationId,
-      MAX_AUTOMATION_RULES,
-    )
-    .run();
-
-  if (getChangedRowCount(insertRes) !== 1) {
-    throw new AppError(
-      ERROR_CODES.RULE_LIMIT_REACHED,
-      `Organizations may have at most ${MAX_AUTOMATION_RULES} automation rules.`,
-      400,
-      { limit: MAX_AUTOMATION_RULES },
-    );
-  }
-
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
+    .bind(...row.params, organizationId, MAX_AUTOMATION_RULES);
+  const [created] = await auditedWrite<AutomationRuleDbRow>(d1, actor, insert, {
     eventType: "automation.rule_created",
     entityType: "automation_rule",
     entityId: id,
@@ -514,128 +340,116 @@ export async function createAutomationRule(
       ruleId: id,
       enabled,
       position,
-      conditionCount: input.conditions.length,
-      actionCount: input.actions.length,
+      conditionCount: conditions.length,
+      actionCount: actions.length,
     },
-    requestId: actor.requestId,
     createdAt: nowMs,
   });
-
-  return {
-    id,
-    organizationId: actor.principal.organizationId,
-    name: input.name,
-    enabled,
-    position,
-    conditions: input.conditions,
-    actions: input.actions,
-    createdByUserId: actor.principal.userId,
-    createdAt: nowMs,
-    updatedAt: nowMs,
-  };
+  if (!created) {
+    throw ruleLimitReached();
+  }
+  return mapRuleRow(created);
 }
 
 /**
- * Partially updates an automation rule, preserving `enabled` when omitted, supporting `position`
- * reordering, and validating any updated condition/action schemas and org-scoped references.
+ * New position of every rule once `ruleId` takes the place of the rule now at position `target`:
+ * below it when moving down the list, above it when moving up. The others close the gap, and the
+ * moved rule keeps the requested number, so positions end up distinct even where older data had
+ * ties or gaps.
+ */
+function renumberRules(
+  rules: readonly AutomationRuleRecord[],
+  ruleId: string,
+  target: number,
+): Record<string, number> {
+  const currentIndex = rules.findIndex((rule) => rule.id === ruleId);
+  const current = rules[currentIndex]!.position;
+  const others = rules.filter((rule) => rule.id !== ruleId);
+  const index =
+    target === current
+      ? currentIndex
+      : others.filter((rule) =>
+          target > current ? rule.position <= target : rule.position < target,
+        ).length;
+
+  const moved = Math.max(target, index);
+  const positions: Record<string, number> = { [ruleId]: moved };
+  others.forEach((rule, i) => {
+    positions[rule.id] = i < index ? i : moved + 1 + i - index;
+  });
+  return positions;
+}
+
+/**
+ * Partially updates an automation rule (omitted fields are not written), validating any updated
+ * condition/action schemas and org-scoped references. `position` moves the rule there and
+ * renumbers the organization's other rules in the same batch.
  */
 export async function updateAutomationRule(
   d1: D1Database,
-  actor: AutomationActorContext,
+  actor: ServiceActor,
   ruleId: string,
   rawInput: unknown,
   nowMs: number = Date.now(),
 ): Promise<AutomationRuleRecord> {
   const input = updateAutomationRuleSchema.parse(rawInput);
+  const { organizationId } = actor.principal;
 
-  const existing = await d1
-    .prepare(
-      `SELECT id, organization_id, name, enabled, position, conditions, actions,
-              created_by_user_id, created_at, updated_at
-       FROM automation_rules
-       WHERE organization_id = ? AND id = ?
-       LIMIT 1`,
-    )
-    .bind(actor.principal.organizationId, ruleId)
-    .first<AutomationRuleDbRow>();
-
+  const [rules] = await Promise.all([
+    listAutomationRules(d1, organizationId),
+    validateAutomationReferences(d1, organizationId, input.conditions ?? [], input.actions ?? []),
+  ]);
+  const existing = rules.find((rule) => rule.id === ruleId);
   if (!existing) {
     throw new NotFoundError("Automation rule not found.");
   }
 
-  const nextName = input.name ?? existing.name;
-  const nextEnabled = input.enabled !== undefined ? input.enabled : existing.enabled === 1;
-  const nextPosition = input.position !== undefined ? input.position : existing.position;
-  const nextConditions =
-    input.conditions !== undefined ? input.conditions : parseStoredConditions(existing.conditions);
-  const nextActions =
-    input.actions !== undefined ? input.actions : parseStoredActions(existing.actions);
-
-  if (input.conditions !== undefined || input.actions !== undefined) {
-    await validateAutomationReferences(
-      d1,
-      actor.principal.organizationId,
-      input.conditions ?? [],
-      input.actions ?? [],
-    );
-  }
-
-  const updateRes = await d1
-    .prepare(
-      `UPDATE automation_rules
-       SET name = ?,
-           enabled = ?,
-           position = ?,
-           conditions = ?,
-           actions = ?,
-           updated_at = ?
-       WHERE organization_id = ? AND id = ?`,
-    )
-    .bind(
-      nextName,
-      nextEnabled ? 1 : 0,
-      nextPosition,
-      JSON.stringify(nextConditions),
-      JSON.stringify(nextActions),
-      nowMs,
-      actor.principal.organizationId,
-      ruleId,
-    )
-    .run();
-
-  assertSingleRowChanged(updateRes, () => new NotFoundError("Automation rule not found."));
-
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "automation.rule_updated",
-    entityType: "automation_rule",
-    entityId: ruleId,
-    metadata: {
-      ruleId,
-      enabled: nextEnabled,
-      position: nextPosition,
-      conditionCount: nextConditions.length,
-      actionCount: nextActions.length,
-    },
-    requestId: actor.requestId,
-    createdAt: nowMs,
+  const positions =
+    input.position === undefined ? {} : renumberRules(rules, ruleId, input.position);
+  const set = assignColumns({
+    name: input.name,
+    enabled: input.enabled === undefined ? undefined : Number(input.enabled),
+    conditions: input.conditions && JSON.stringify(input.conditions),
+    actions: input.actions && JSON.stringify(input.actions),
+    updated_at: nowMs,
   });
-
-  return {
-    id: existing.id,
-    organizationId: existing.organization_id,
-    name: nextName,
-    enabled: nextEnabled,
-    position: nextPosition,
-    conditions: nextConditions,
-    actions: nextActions,
-    createdByUserId: existing.created_by_user_id,
-    createdAt: existing.created_at,
-    updatedAt: nowMs,
-  };
+  const [updated] = await auditedWrite<AutomationRuleDbRow>(
+    d1,
+    actor,
+    [
+      d1
+        .prepare(
+          `UPDATE automation_rules
+           SET position = (SELECT value FROM json_each(?1) WHERE key = automation_rules.id)
+           WHERE organization_id = ?2 AND id IN (SELECT key FROM json_each(?1))`,
+        )
+        .bind(JSON.stringify(positions), organizationId),
+      d1
+        .prepare(
+          `UPDATE automation_rules SET ${set.sql}
+           WHERE organization_id = ? AND id = ?
+           RETURNING ${RULE_COLUMNS}`,
+        )
+        .bind(...set.params, organizationId, ruleId),
+    ],
+    {
+      eventType: "automation.rule_updated",
+      entityType: "automation_rule",
+      entityId: ruleId,
+      metadata: {
+        ruleId,
+        enabled: input.enabled ?? existing.enabled,
+        position: positions[ruleId] ?? existing.position,
+        conditionCount: (input.conditions ?? existing.conditions).length,
+        actionCount: (input.actions ?? existing.actions).length,
+      },
+      createdAt: nowMs,
+    },
+  );
+  if (!updated) {
+    throw new NotFoundError("Automation rule not found.");
+  }
+  return mapRuleRow(updated);
 }
 
 /**
@@ -643,32 +457,26 @@ export async function updateAutomationRule(
  */
 export async function deleteAutomationRule(
   d1: D1Database,
-  actor: AutomationActorContext,
+  actor: ServiceActor,
   ruleId: string,
   nowMs: number = Date.now(),
 ): Promise<{ readonly ok: true; readonly deletedId: string }> {
-  // Use `RETURNING id` because D1 `meta.changes` includes cascaded `automation_runs` rows.
-  const deleted = await d1
-    .prepare("DELETE FROM automation_rules WHERE organization_id = ? AND id = ? RETURNING id")
-    .bind(actor.principal.organizationId, ruleId)
-    .first<{ id: string }>();
-
+  const [deleted] = await auditedWrite(
+    d1,
+    actor,
+    d1
+      .prepare("DELETE FROM automation_rules WHERE organization_id = ? AND id = ? RETURNING id")
+      .bind(actor.principal.organizationId, ruleId),
+    {
+      eventType: "automation.rule_deleted",
+      entityType: "automation_rule",
+      entityId: ruleId,
+      metadata: { ruleId },
+      createdAt: nowMs,
+    },
+  );
   if (!deleted) {
     throw new NotFoundError("Automation rule not found.");
   }
-
-  await recordActivity(d1, {
-    organizationId: actor.principal.organizationId,
-    actorUserId: actor.principal.userId,
-    actorType: resolveActorType(actor.principal),
-    actorLabel: actor.actorLabel,
-    eventType: "automation.rule_deleted",
-    entityType: "automation_rule",
-    entityId: ruleId,
-    metadata: { ruleId },
-    requestId: actor.requestId,
-    createdAt: nowMs,
-  });
-
   return { ok: true, deletedId: ruleId };
 }

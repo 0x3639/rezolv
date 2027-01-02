@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
-import { decryptField, decryptNullableField, type Keyring } from "../crypto";
+import { decryptRow, type Keyring } from "../crypto";
 import { buildTicketInboxClause } from "../repos";
 import { createCsvReadableStream } from "../security";
 import { ValidationError } from "../shared/errors";
@@ -12,13 +12,14 @@ import {
   type TicketStatus,
 } from "../shared/types";
 
-export const ALLOWED_REPORT_DAYS = [7, 14, 30, 90] as const;
-export type ReportWindowDays = (typeof ALLOWED_REPORT_DAYS)[number];
+const ALLOWED_REPORT_DAYS = [7, 14, 30, 90] as const;
+type ReportWindowDays = (typeof ALLOWED_REPORT_DAYS)[number];
 
-export const DEFAULT_REPORT_DAYS: ReportWindowDays = 30;
-export const REPORT_SAMPLE_LIMIT = 10_000;
+const DEFAULT_REPORT_DAYS: ReportWindowDays = 30;
+const REPORT_SAMPLE_LIMIT = 10_000;
 const CSV_EXPORT_CHUNK_SIZE = 500;
 const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
 
 export interface ReportSummaryKpis {
   readonly created: number;
@@ -56,35 +57,30 @@ export interface ReportSummaryResult {
   };
 }
 
-interface DailyCountRow {
-  readonly day: string;
+/** Tickets of one group, with the count and sum of their known durations. */
+interface DurationRow {
   readonly cnt: number;
+  readonly timed: number;
+  readonly total_ms: number | null;
 }
 
-interface CreatedAggRow {
-  readonly total_created: number;
-  readonly response_count: number;
-  readonly avg_first_response_min: number | null;
+interface CreatedRow extends DurationRow {
+  readonly day: string;
+  readonly status: string;
+  readonly priority: string;
 }
 
-interface ResolvedAggRow {
-  readonly total_resolved: number;
-  readonly resolution_count: number;
-  readonly avg_resolution_min: number | null;
+interface ResolvedRow extends DurationRow {
+  readonly day: string;
 }
 
-interface BacklogAggRow {
+interface BacklogRow {
   readonly open_cnt: number;
   readonly overdue_cnt: number;
   readonly due_soon_cnt: number;
 }
 
-interface GroupCountRow {
-  readonly bucket: string;
-  readonly cnt: number;
-}
-
-interface CsatAggRow {
+interface CsatRow {
   readonly surveys_sent: number;
   readonly rated_count: number;
   readonly avg_rating: number | null;
@@ -111,48 +107,53 @@ interface ExportTicketRow {
 /**
  * Parses and validates the `?days=7|14|30|90` query parameter (defaults to `30`).
  */
-export function parseReportWindowDays(raw: string | number | null | undefined): ReportWindowDays {
-  if (raw === null || raw === undefined || raw === "") {
+export function parseReportWindowDays(raw: string | undefined): ReportWindowDays {
+  if (!raw) {
     return DEFAULT_REPORT_DAYS;
   }
-  const parsed = typeof raw === "number" ? raw : Number(raw);
-  if (parsed === 7 || parsed === 14 || parsed === 30 || parsed === 90) {
-    return parsed;
+  const days = ALLOWED_REPORT_DAYS.find((allowed) => allowed === Number(raw));
+  if (days === undefined) {
+    throw new ValidationError("days must be one of 7, 14, 30, or 90.");
   }
-  throw new ValidationError("days must be one of 7, 14, 30, or 90.");
+  return days;
 }
 
-function startOfUtcDayMs(epochMs: number): number {
-  const d = new Date(epochMs);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+function roundMetric(value: number | null): number | null {
+  return value === null ? null : Math.round(value * 100) / 100;
 }
 
-function formatUtcDate(epochMs: number): string {
-  return new Date(epochMs).toISOString().slice(0, 10);
+/** Minutes between two events, or `null` when the second is missing or precedes the first. */
+function elapsedMinutes(startMs: number, endMs: number | null): number | null {
+  return endMs !== null && endMs >= startMs ? roundMetric((endMs - startMs) / MINUTE_MS) : null;
 }
 
-function roundMetric(val: number | null | undefined): number | null {
-  if (typeof val !== "number" || !Number.isFinite(val)) {
-    return null;
+/** The last `days` UTC calendar days, including today. */
+function computeWindowBounds(days: ReportWindowDays) {
+  const endAt = Date.now();
+  const startAt = endAt - (endAt % DAY_MS) - (days - 1) * DAY_MS;
+  return { startAt, endAt };
+}
+
+function countBy<Column extends string, Key extends string>(
+  rows: readonly ({ readonly cnt: number } & Readonly<Record<Column, string>>)[],
+  column: Column,
+  keys: readonly Key[],
+): Record<Key, number> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    counts.set(row[column], (counts.get(row[column]) ?? 0) + row.cnt);
   }
-  return Math.round(val * 100) / 100;
+  return Object.fromEntries(keys.map((key) => [key, counts.get(key) ?? 0])) as Record<Key, number>;
 }
 
-function computeWindowBounds(
-  days: ReportWindowDays,
-  nowMs: number,
-): {
-  readonly startAt: number;
-  readonly endAt: number;
-  readonly dateKeys: readonly string[];
-} {
-  const todayStart = startOfUtcDayMs(nowMs);
-  const startAt = todayStart - (days - 1) * DAY_MS;
-  const dateKeys: string[] = [];
-  for (let i = 0; i < days; i++) {
-    dateKeys.push(formatUtcDate(startAt + i * DAY_MS));
-  }
-  return { startAt, endAt: nowMs, dateKeys };
+function totals(rows: readonly DurationRow[]) {
+  const sum = (pick: (row: DurationRow) => number) => rows.reduce((acc, row) => acc + pick(row), 0);
+  const timed = sum((row) => row.timed);
+  return {
+    count: sum((row) => row.cnt),
+    avgMinutes:
+      timed === 0 ? null : roundMetric(sum((row) => row.total_ms ?? 0) / timed / MINUTE_MS),
+  };
 }
 
 /**
@@ -164,79 +165,72 @@ function computeWindowBounds(
 export async function getReportSummary(
   d1: D1Database,
   principal: Principal,
-  days: ReportWindowDays = DEFAULT_REPORT_DAYS,
-  nowMs: number = Date.now(),
+  days: ReportWindowDays,
 ): Promise<ReportSummaryResult> {
-  const { startAt, endAt, dateKeys } = computeWindowBounds(days, nowMs);
+  const { startAt, endAt } = computeWindowBounds(days);
   const inboxClause = buildTicketInboxClause(principal, "t");
-  const orgId = principal.organizationId;
+  const windowParams = [principal.organizationId, startAt, endAt, ...inboxClause.params];
 
-  const [
-    createdAggRes,
-    resolvedAggRes,
-    backlogAggRes,
-    csatAggRes,
-    dailyCreatedRes,
-    dailyResolvedRes,
-    byStatusRes,
-    byPriorityRes,
-  ] = await d1.batch([
-    // 1. Created count + first response avg (strictly using `tickets.first_response_at`, never internal notes)
+  const results = await d1.batch([
+    // 1. Tickets created in the window: daily series, status / priority breakdowns and first
+    //    response time (strictly using `tickets.first_response_at`, never internal notes)
     d1
       .prepare(
-        `SELECT
-           COUNT(*) AS total_created,
-           COUNT(CASE WHEN t.first_response_at IS NOT NULL AND t.first_response_at >= t.created_at THEN 1 END) AS response_count,
-           AVG(CASE WHEN t.first_response_at IS NOT NULL AND t.first_response_at >= t.created_at
-                    THEN (t.first_response_at - t.created_at) / 60000.0 END) AS avg_first_response_min
+        `SELECT strftime('%Y-%m-%d', t.created_at / 1000, 'unixepoch') AS day,
+                t.status,
+                t.priority,
+                COUNT(*) AS cnt,
+                COUNT(CASE WHEN t.first_response_at >= t.created_at THEN 1 END) AS timed,
+                SUM(CASE WHEN t.first_response_at >= t.created_at
+                         THEN t.first_response_at - t.created_at END) AS total_ms
          FROM tickets t
          WHERE t.organization_id = ?
            AND t.created_at >= ?
            AND t.created_at <= ?
-           AND ${inboxClause.sql}`,
+           AND ${inboxClause.sql}
+         GROUP BY day, t.status, t.priority`,
       )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
+      .bind(...windowParams),
 
-    // 2. Resolved count + resolution avg (backed by `tickets_org_resolved_idx`)
+    // 2. Tickets resolved in the window (backed by `tickets_org_resolved_idx`)
     d1
       .prepare(
-        `SELECT
-           COUNT(*) AS total_resolved,
-           COUNT(CASE WHEN t.resolved_at >= t.created_at THEN 1 END) AS resolution_count,
-           AVG(CASE WHEN t.resolved_at >= t.created_at
-                    THEN (t.resolved_at - t.created_at) / 60000.0 END) AS avg_resolution_min
+        `SELECT strftime('%Y-%m-%d', t.resolved_at / 1000, 'unixepoch') AS day,
+                COUNT(*) AS cnt,
+                COUNT(CASE WHEN t.resolved_at >= t.created_at THEN 1 END) AS timed,
+                SUM(CASE WHEN t.resolved_at >= t.created_at
+                         THEN t.resolved_at - t.created_at END) AS total_ms
          FROM tickets t
          WHERE t.organization_id = ?
            AND t.resolved_at IS NOT NULL
            AND t.resolved_at >= ?
            AND t.resolved_at <= ?
-           AND ${inboxClause.sql}`,
+           AND ${inboxClause.sql}
+         GROUP BY day`,
       )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
+      .bind(...windowParams),
 
     // 3. Active backlog KPIs (index-backed via `tickets_org_status_updated_idx` — zero full-org scan!)
     d1
       .prepare(
-        `SELECT
-           COUNT(*) AS open_cnt,
-           COALESCE(SUM(CASE WHEN (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
-                              AND t.sla_state = 'breached' THEN 1 ELSE 0 END), 0) AS overdue_cnt,
-           COALESCE(SUM(CASE WHEN (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
-                              AND t.sla_state = 'due_soon' THEN 1 ELSE 0 END), 0) AS due_soon_cnt
+        `SELECT COUNT(*) AS open_cnt,
+                COUNT(CASE WHEN (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
+                            AND t.sla_state = 'breached' THEN 1 END) AS overdue_cnt,
+                COUNT(CASE WHEN (t.snoozed_until IS NULL OR t.snoozed_until <= ?)
+                            AND t.sla_state = 'due_soon' THEN 1 END) AS due_soon_cnt
          FROM tickets t
          WHERE t.organization_id = ?
            AND t.status IN ('open', 'pending', 'waiting_customer')
            AND ${inboxClause.sql}`,
       )
-      .bind(nowMs, nowMs, orgId, ...inboxClause.params),
+      .bind(endAt, endAt, principal.organizationId, ...inboxClause.params),
 
     // 4. CSAT metrics (backed by `csat_org_sent_idx` joined with `tickets` for `InboxLattice`)
     d1
       .prepare(
-        `SELECT
-           COUNT(*) AS surveys_sent,
-           COUNT(cs.rating) AS rated_count,
-           AVG(cs.rating) AS avg_rating
+        `SELECT COUNT(*) AS surveys_sent,
+                COUNT(cs.rating) AS rated_count,
+                AVG(cs.rating) AS avg_rating
          FROM csat_surveys cs
          INNER JOIN tickets t
            ON t.id = cs.ticket_id
@@ -246,157 +240,46 @@ export async function getReportSummary(
            AND cs.sent_at <= ?
            AND ${inboxClause.sql}`,
       )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
-
-    // 5. Daily created time-series
-    d1
-      .prepare(
-        `SELECT
-           strftime('%Y-%m-%d', t.created_at / 1000, 'unixepoch') AS day,
-           COUNT(*) AS cnt
-         FROM tickets t
-         WHERE t.organization_id = ?
-           AND t.created_at >= ?
-           AND t.created_at <= ?
-           AND ${inboxClause.sql}
-         GROUP BY day
-         ORDER BY day ASC`,
-      )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
-
-    // 6. Daily resolved time-series
-    d1
-      .prepare(
-        `SELECT
-           strftime('%Y-%m-%d', t.resolved_at / 1000, 'unixepoch') AS day,
-           COUNT(*) AS cnt
-         FROM tickets t
-         WHERE t.organization_id = ?
-           AND t.resolved_at IS NOT NULL
-           AND t.resolved_at >= ?
-           AND t.resolved_at <= ?
-           AND ${inboxClause.sql}
-         GROUP BY day
-         ORDER BY day ASC`,
-      )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
-
-    // 7. Breakdown by status (tickets created in window)
-    d1
-      .prepare(
-        `SELECT t.status AS bucket, COUNT(*) AS cnt
-         FROM tickets t
-         WHERE t.organization_id = ?
-           AND t.created_at >= ?
-           AND t.created_at <= ?
-           AND ${inboxClause.sql}
-         GROUP BY t.status`,
-      )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
-
-    // 8. Breakdown by priority (tickets created in window)
-    d1
-      .prepare(
-        `SELECT t.priority AS bucket, COUNT(*) AS cnt
-         FROM tickets t
-         WHERE t.organization_id = ?
-           AND t.created_at >= ?
-           AND t.created_at <= ?
-           AND ${inboxClause.sql}
-         GROUP BY t.priority`,
-      )
-      .bind(orgId, startAt, endAt, ...inboxClause.params),
+      .bind(...windowParams),
   ]);
+  const [createdRows, resolvedRows, [backlog], [csat]] = results.map((res) => res.results) as [
+    CreatedRow[],
+    ResolvedRow[],
+    [BacklogRow],
+    [CsatRow],
+  ];
 
-  const createdAgg = (createdAggRes?.results?.[0] as CreatedAggRow | undefined) ?? {
-    total_created: 0,
-    response_count: 0,
-    avg_first_response_min: null,
-  };
-  const resolvedAgg = (resolvedAggRes?.results?.[0] as ResolvedAggRow | undefined) ?? {
-    total_resolved: 0,
-    resolution_count: 0,
-    avg_resolution_min: null,
-  };
-  const backlogAgg = (backlogAggRes?.results?.[0] as BacklogAggRow | undefined) ?? {
-    open_cnt: 0,
-    overdue_cnt: 0,
-    due_soon_cnt: 0,
-  };
-  const csatAgg = (csatAggRes?.results?.[0] as CsatAggRow | undefined) ?? {
-    surveys_sent: 0,
-    rated_count: 0,
-    avg_rating: null,
-  };
-
-  const createdByDay = new Map<string, number>();
-  for (const row of (dailyCreatedRes?.results ?? []) as DailyCountRow[]) {
-    if (typeof row.day === "string") {
-      createdByDay.set(row.day, row.cnt);
-    }
-  }
-
-  const resolvedByDay = new Map<string, number>();
-  for (const row of (dailyResolvedRes?.results ?? []) as DailyCountRow[]) {
-    if (typeof row.day === "string") {
-      resolvedByDay.set(row.day, row.cnt);
-    }
-  }
-
-  const daily: ReportDailyPoint[] = dateKeys.map((date) => ({
-    date,
-    created: createdByDay.get(date) ?? 0,
-    resolved: resolvedByDay.get(date) ?? 0,
-  }));
-
-  const byStatus: Record<TicketStatus, number> = {
-    open: 0,
-    pending: 0,
-    waiting_customer: 0,
-    resolved: 0,
-    closed: 0,
-  };
-  for (const row of (byStatusRes?.results ?? []) as GroupCountRow[]) {
-    if ((TICKET_STATUSES as readonly string[]).includes(row.bucket)) {
-      byStatus[row.bucket as TicketStatus] = row.cnt;
-    }
-  }
-
-  const byPriority: Record<TicketPriority, number> = {
-    low: 0,
-    normal: 0,
-    high: 0,
-    urgent: 0,
-  };
-  for (const row of (byPriorityRes?.results ?? []) as GroupCountRow[]) {
-    if ((TICKET_PRIORITIES as readonly string[]).includes(row.bucket)) {
-      byPriority[row.bucket as TicketPriority] = row.cnt;
-    }
-  }
+  const dates = Array.from({ length: days }, (_, i) =>
+    new Date(startAt + i * DAY_MS).toISOString().slice(0, 10),
+  );
+  const createdByDay = countBy(createdRows, "day", dates);
+  const resolvedByDay = countBy(resolvedRows, "day", dates);
+  const created = totals(createdRows);
+  const resolved = totals(resolvedRows);
 
   return {
-    window: {
-      days,
-      startAt,
-      endAt,
-    },
+    window: { days, startAt, endAt },
     kpis: {
-      created: createdAgg.total_created,
-      resolved: resolvedAgg.total_resolved,
-      open: backlogAgg.open_cnt,
-      overdue: backlogAgg.overdue_cnt,
-      dueSoon: backlogAgg.due_soon_cnt,
-      avgFirstResponseMinutes: roundMetric(createdAgg.avg_first_response_min),
-      avgResolutionMinutes: roundMetric(resolvedAgg.avg_resolution_min),
-      csatAverage: roundMetric(csatAgg.avg_rating),
-      csatCount: csatAgg.rated_count,
-      surveysSent: csatAgg.surveys_sent,
+      created: created.count,
+      resolved: resolved.count,
+      open: backlog.open_cnt,
+      overdue: backlog.overdue_cnt,
+      dueSoon: backlog.due_soon_cnt,
+      avgFirstResponseMinutes: created.avgMinutes,
+      avgResolutionMinutes: resolved.avgMinutes,
+      csatAverage: roundMetric(csat.avg_rating),
+      csatCount: csat.rated_count,
+      surveysSent: csat.surveys_sent,
     },
-    daily,
-    byStatus,
-    byPriority,
+    daily: dates.map((date) => ({
+      date,
+      created: createdByDay[date]!,
+      resolved: resolvedByDay[date]!,
+    })),
+    byStatus: countBy(createdRows, "status", TICKET_STATUSES),
+    byPriority: countBy(createdRows, "priority", TICKET_PRIORITIES),
     sampled: {
-      // SQLite AVG/COUNT computes exact aggregates across the entire window without row truncation.
+      // SQLite aggregates are exact across the entire window without row truncation.
       responseTruncated: false,
       resolutionTruncated: false,
       limit: REPORT_SAMPLE_LIMIT,
@@ -404,7 +287,7 @@ export async function getReportSummary(
   };
 }
 
-export const REPORT_CSV_HEADERS = [
+const REPORT_CSV_HEADERS = [
   "ticket_number",
   "ticket_id",
   "subject",
@@ -432,32 +315,51 @@ export function createReportCsvStream(
   d1: D1Database,
   keyring: Keyring,
   principal: Principal,
-  days: ReportWindowDays = DEFAULT_REPORT_DAYS,
-  nowMs: number = Date.now(),
+  days: ReportWindowDays,
 ): ReadableStream<Uint8Array> {
-  const { startAt, endAt } = computeWindowBounds(days, nowMs);
+  const { startAt, endAt } = computeWindowBounds(days);
   const inboxClause = buildTicketInboxClause(principal, "t");
-  const orgId = principal.organizationId;
+  const organizationId = principal.organizationId;
+
+  async function decryptExportRow(row: ExportTicketRow): Promise<readonly unknown[]> {
+    const [ticket, customer, survey] = await Promise.all([
+      decryptRow(keyring, "tickets", row, ["subject"], { organizationId }),
+      decryptRow(
+        keyring,
+        "customers",
+        { name: row.customer_name, email: row.customer_email },
+        ["name", "email"],
+        { organizationId, rowId: row.customer_id },
+      ),
+      decryptRow(keyring, "csat_surveys", { comment: row.csat_comment }, ["comment"], {
+        organizationId,
+        rowId: row.csat_id ?? "",
+      }),
+    ]);
+    const isoOrBlank = (ms: number | null) => (ms === null ? "" : new Date(ms).toISOString());
+    return [
+      row.number,
+      row.id,
+      ticket.subject,
+      row.status,
+      row.priority,
+      customer.name,
+      customer.email,
+      isoOrBlank(row.created_at),
+      isoOrBlank(row.first_response_at),
+      elapsedMinutes(row.created_at, row.first_response_at),
+      isoOrBlank(row.resolved_at),
+      elapsedMinutes(row.created_at, row.resolved_at),
+      row.sla_state,
+      row.csat_rating,
+      survey.comment ?? "",
+    ];
+  }
 
   async function* generateRows(): AsyncGenerator<readonly unknown[]> {
-    let cursorCreatedAt: number | null = null;
-    let cursorId: string | null = null;
-
-    while (true) {
-      const whereParts = [
-        "t.organization_id = ?",
-        "t.created_at >= ?",
-        "t.created_at <= ?",
-        inboxClause.sql,
-      ];
-      const params: (string | number)[] = [orgId, startAt, endAt, ...inboxClause.params];
-
-      if (cursorCreatedAt !== null && cursorId !== null) {
-        whereParts.push("(t.created_at < ? OR (t.created_at = ? AND t.id < ?))");
-        params.push(cursorCreatedAt, cursorCreatedAt, cursorId);
-      }
-
-      const res = await d1
+    let last: ExportTicketRow | undefined;
+    for (;;) {
+      const { results } = await d1
         .prepare(
           `SELECT
              t.id,
@@ -482,104 +384,29 @@ export function createReportCsvStream(
            LEFT JOIN csat_surveys cs
              ON cs.ticket_id = t.id
             AND cs.organization_id = t.organization_id
-           WHERE ${whereParts.join(" AND ")}
+           WHERE t.organization_id = ?
+             AND t.created_at >= ?
+             AND t.created_at <= ?
+             AND ${inboxClause.sql}
+             ${last ? "AND (t.created_at < ? OR (t.created_at = ? AND t.id < ?))" : ""}
            ORDER BY t.created_at DESC, t.id DESC
            LIMIT ?`,
         )
-        .bind(...params, CSV_EXPORT_CHUNK_SIZE)
+        .bind(
+          organizationId,
+          startAt,
+          endAt,
+          ...inboxClause.params,
+          ...(last ? [last.created_at, last.created_at, last.id] : []),
+          CSV_EXPORT_CHUNK_SIZE,
+        )
         .all<ExportTicketRow>();
 
-      const rows = res.results;
-      if (rows.length === 0) {
-        break;
+      yield* await Promise.all(results.map(decryptExportRow));
+      if (results.length < CSV_EXPORT_CHUNK_SIZE) {
+        return;
       }
-
-      const decryptedRows = await Promise.all(
-        rows.map(async (row) => {
-          const [subject, customerName, customerEmail, csatComment] = await Promise.all([
-            decryptField(
-              keyring,
-              {
-                organizationId: orgId,
-                tableName: "tickets",
-                rowId: row.id,
-                columnName: "subject",
-              },
-              row.subject,
-            ),
-            decryptField(
-              keyring,
-              {
-                organizationId: orgId,
-                tableName: "customers",
-                rowId: row.customer_id,
-                columnName: "name",
-              },
-              row.customer_name,
-            ),
-            decryptField(
-              keyring,
-              {
-                organizationId: orgId,
-                tableName: "customers",
-                rowId: row.customer_id,
-                columnName: "email",
-              },
-              row.customer_email,
-            ),
-            row.csat_id !== null && row.csat_comment !== null
-              ? decryptNullableField(
-                  keyring,
-                  {
-                    organizationId: orgId,
-                    tableName: "csat_surveys",
-                    rowId: row.csat_id,
-                    columnName: "comment",
-                  },
-                  row.csat_comment,
-                )
-              : Promise.resolve(null),
-          ]);
-
-          const firstResponseMinutes =
-            row.first_response_at !== null && row.first_response_at >= row.created_at
-              ? roundMetric((row.first_response_at - row.created_at) / 60_000)
-              : null;
-          const resolutionMinutes =
-            row.resolved_at !== null && row.resolved_at >= row.created_at
-              ? roundMetric((row.resolved_at - row.created_at) / 60_000)
-              : null;
-
-          return [
-            row.number,
-            row.id,
-            subject,
-            row.status,
-            row.priority,
-            customerName,
-            customerEmail,
-            new Date(row.created_at).toISOString(),
-            row.first_response_at !== null ? new Date(row.first_response_at).toISOString() : "",
-            firstResponseMinutes,
-            row.resolved_at !== null ? new Date(row.resolved_at).toISOString() : "",
-            resolutionMinutes,
-            row.sla_state,
-            row.csat_rating,
-            csatComment ?? "",
-          ] as const;
-        }),
-      );
-
-      for (const csvRow of decryptedRows) {
-        yield csvRow;
-      }
-
-      if (rows.length < CSV_EXPORT_CHUNK_SIZE) {
-        break;
-      }
-      const last = rows[rows.length - 1]!;
-      cursorCreatedAt = last.created_at;
-      cursorId = last.id;
+      last = results.at(-1);
     }
   }
 

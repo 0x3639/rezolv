@@ -2,15 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Moon, Sun } from "lucide-react";
 import { useState, type FormEvent, type ReactElement } from "react";
 import { useParams } from "react-router";
 import { Badge } from "../../components/ui/Badge";
+import { Banner } from "../../components/ui/Banner";
 import { Button } from "../../components/ui/Button";
-import { ErrorState } from "../../components/ui/ErrorState";
+import { ErrorState, QueryError } from "../../components/ui/ErrorState";
+import { TextAreaField } from "../../components/ui/Field";
 import { SkeletonLines } from "../../components/ui/Skeleton";
-import { api, ApiError, encodePathSegment } from "../../lib/api";
-import { useTheme } from "../../providers/ThemeProvider";
+import { ThemeToggle } from "../../components/ui/ThemeToggle";
+import { api, ApiError, encodePathSegment, getErrorMessage } from "../../lib/api";
 import type { CsatPublicStateResponse, CsatRating, SubmitCsatResponse } from "../../types/api";
 
 interface RatingMeta {
@@ -25,170 +26,125 @@ const RATING_OPTIONS: readonly RatingMeta[] = [
   { value: 1, emoji: "😞", label: "Not great" },
 ];
 
-function resolveValidRating(raw: unknown): RatingMeta | null {
-  if (raw === 1 || raw === 3 || raw === 5) {
-    return RATING_OPTIONS.find((opt) => opt.value === raw) ?? null;
-  }
-  return null;
-}
+const findRating = (value: unknown): RatingMeta | undefined =>
+  RATING_OPTIONS.find((option) => option.value === value);
 
-function ThemeToggle(): ReactElement {
-  const { theme, toggleTheme } = useTheme();
+const titleStyle = { fontSize: "var(--text-panel-title)", fontWeight: 700 } as const;
+const textStyle = { color: "var(--fg-secondary)", fontSize: "var(--text-ui)" } as const;
+
+function SurveyNotice({
+  title,
+  message,
+}: {
+  readonly title: string;
+  readonly message: string;
+}): ReactElement {
   return (
-    <Button
-      variant="ghost"
-      size="sm"
-      aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-      onClick={toggleTheme}
-    >
-      {theme === "dark" ? (
-        <Sun size={15} aria-hidden="true" />
-      ) : (
-        <Moon size={15} aria-hidden="true" />
-      )}
-      <span>{theme === "dark" ? "Light" : "Dark"}</span>
-    </Button>
+    <div className="stack" style={{ textAlign: "center", gap: "8px" }}>
+      <h1 style={titleStyle}>{title}</h1>
+      <p style={textStyle}>{message}</p>
+    </div>
   );
 }
 
 interface RateFormCardProps {
   readonly token: string;
-  readonly initialState: CsatPublicStateResponse;
+  readonly survey: CsatPublicStateResponse;
   readonly onRefresh: () => void;
 }
 
-function RateFormCard({ token, initialState, onRefresh }: RateFormCardProps): ReactElement {
-  const initialSelected = resolveValidRating(initialState.selectedRating)?.value ?? null;
-  const [selectedRating, setSelectedRating] = useState<CsatRating | null>(initialSelected);
+function RateFormCard({ token, survey, onRefresh }: RateFormCardProps): ReactElement {
+  const [selectedRating, setSelectedRating] = useState(findRating(survey.selectedRating)?.value);
   const [comment, setComment] = useState("");
-  const [submittedState, setSubmittedState] = useState<SubmitCsatResponse | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [answer, setAnswer] = useState<SubmitCsatResponse | null>(null);
 
-  const alreadyRated = submittedState !== null ? true : initialState.alreadyRated;
-  const hasComment = submittedState !== null ? submittedState.hasComment : initialState.hasComment;
-  const canAddComment =
-    submittedState !== null ? submittedState.canAddComment : initialState.canAddComment;
-  const effectiveSubmittedRating = resolveValidRating(
-    submittedState !== null ? submittedState.rating : initialState.submittedRating,
-  );
-  const orgName =
-    submittedState?.organizationName ?? initialState.organizationName ?? "Support Team";
-  const ticketNumber = submittedState?.ticketNumber ?? initialState.ticketNumber;
-
-  const submitMutation = useMutation({
+  const submit = useMutation({
     mutationFn: (payload: { readonly rating?: CsatRating; readonly comment?: string }) =>
       api<SubmitCsatResponse>(`/api/csat/${encodePathSegment(token)}`, {
         method: "POST",
         body: payload,
         skipUnauthEvent: true,
       }),
-    onSuccess: (res) => {
-      setSubmittedState(res);
-      setSubmitError(null);
+    onSuccess: (result) => {
+      setAnswer(result);
       setComment("");
     },
-    onError: (err: unknown) => {
-      if (err instanceof ApiError && err.status === 409) {
-        setSubmitError(err.message);
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
         onRefresh();
-        return;
       }
-      setSubmitError(err instanceof Error ? err.message : "Could not submit your feedback.");
     },
   });
 
-  const handleInitialSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (selectedRating === null || submitMutation.isPending) {
-      return;
-    }
-    setSubmitError(null);
-    const trimmed = comment.trim();
-    submitMutation.mutate({
-      rating: selectedRating,
-      ...(trimmed.length > 0 ? { comment: trimmed } : {}),
-    });
-  };
+  const { hasComment, canAddComment, ticketNumber, organizationName } = answer ?? survey;
+  const orgName = organizationName ?? "Support Team";
+  const errorMessage = submit.isError
+    ? getErrorMessage(submit.error, "Could not submit your feedback.")
+    : null;
 
-  const handleFollowUpCommentSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (event: FormEvent<HTMLFormElement>, rating?: CsatRating) => {
     event.preventDefault();
     const trimmed = comment.trim();
-    if (trimmed.length === 0 || submitMutation.isPending) {
-      return;
+    if ((rating !== undefined || trimmed) && !submit.isPending) {
+      submit.mutate({
+        ...(rating !== undefined ? { rating } : {}),
+        ...(trimmed ? { comment: trimmed } : {}),
+      });
     }
-    setSubmitError(null);
-    submitMutation.mutate({ comment: trimmed });
   };
 
-  if (alreadyRated) {
+  if (answer || survey.alreadyRated) {
+    const submitted = findRating(answer ? answer.rating : survey.submittedRating);
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-        <div style={{ textAlign: "center", display: "flex", flexDirection: "column", gap: "6px" }}>
-          {effectiveSubmittedRating ? (
+      <div className="stack" style={{ gap: "16px" }}>
+        <div className="stack" style={{ textAlign: "center", gap: "6px" }}>
+          {submitted ? (
             <div style={{ fontSize: "44px", lineHeight: 1 }} aria-hidden="true">
-              {effectiveSubmittedRating.emoji}
+              {submitted.emoji}
             </div>
           ) : null}
-          <h1 style={{ fontSize: "var(--text-panel-title)", fontWeight: 700 }}>
-            Thank you for rating {orgName}
-          </h1>
-          <div style={{ display: "flex", justifyContent: "center", gap: "6px", flexWrap: "wrap" }}>
-            {ticketNumber !== null ? <Badge tone="neutral">Ticket #{ticketNumber}</Badge> : null}
-            {effectiveSubmittedRating ? (
-              <Badge tone="green">Rated: {effectiveSubmittedRating.label}</Badge>
-            ) : (
-              <Badge tone="green">Rating recorded</Badge>
-            )}
+          <h1 style={titleStyle}>Thank you for rating {orgName}</h1>
+          <div className="row" style={{ justifyContent: "center", gap: "6px" }}>
+            {ticketNumber !== null ? <Badge>Ticket #{ticketNumber}</Badge> : null}
+            <Badge tone="green">
+              {submitted ? `Rated: ${submitted.label}` : "Rating recorded"}
+            </Badge>
           </div>
         </div>
 
-        {submitError ? (
-          <div className="banner banner--amber" role="alert">
-            {submitError}
-          </div>
+        {errorMessage ? (
+          <Banner tone="amber" role="alert">
+            {errorMessage}
+          </Banner>
         ) : null}
 
         {hasComment ? (
-          <div className="banner banner--green" role="status">
+          <Banner tone="green" role="status">
             Thanks — your note has been recorded.
-          </div>
+          </Banner>
         ) : canAddComment ? (
-          <form
-            onSubmit={handleFollowUpCommentSubmit}
-            style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-          >
-            <div className="field">
-              <label className="field-label" htmlFor="csat-followup-comment">
-                Add an optional note (write-once within 15 minutes)
-              </label>
-              <textarea
-                id="csat-followup-comment"
-                className="textarea"
-                maxLength={2000}
-                placeholder="Tell us what went well or how we can improve…"
-                value={comment}
-                onChange={(e) => setComment(e.target.value)}
-                required
-              />
-            </div>
+          <form onSubmit={(event) => handleSubmit(event)} className="stack">
+            <TextAreaField
+              id="csat-followup-comment"
+              label="Add an optional note (write-once within 15 minutes)"
+              maxLength={2000}
+              placeholder="Tell us what went well or how we can improve…"
+              value={comment}
+              onChange={setComment}
+              required
+            />
             <Button
               type="submit"
               variant="primary"
               fullWidth
-              loading={submitMutation.isPending}
-              disabled={comment.trim().length === 0}
+              loading={submit.isPending}
+              disabled={!comment.trim()}
             >
               Save comment
             </Button>
           </form>
         ) : (
-          <p
-            style={{
-              textAlign: "center",
-              color: "var(--fg-secondary)",
-              fontSize: "var(--text-ui)",
-            }}
-          >
+          <p style={{ ...textStyle, textAlign: "center" }}>
             Your response has been recorded. You may close this tab.
           </p>
         )}
@@ -198,23 +154,22 @@ function RateFormCard({ token, initialState, onRefresh }: RateFormCardProps): Re
 
   return (
     <form
-      onSubmit={handleInitialSubmit}
-      style={{ display: "flex", flexDirection: "column", gap: "16px" }}
+      onSubmit={(event) => handleSubmit(event, selectedRating)}
+      className="stack"
+      style={{ gap: "16px" }}
     >
-      <div style={{ textAlign: "center", display: "flex", flexDirection: "column", gap: "6px" }}>
-        <h1 style={{ fontSize: "var(--text-panel-title)", fontWeight: 700 }}>
-          How was your support experience?
-        </h1>
-        <p style={{ color: "var(--fg-secondary)", fontSize: "var(--text-ui)" }}>
+      <div className="stack" style={{ textAlign: "center", gap: "6px" }}>
+        <h1 style={titleStyle}>How was your support experience?</h1>
+        <p style={textStyle}>
           {orgName}
           {ticketNumber !== null ? ` · Ticket #${ticketNumber}` : ""}
         </p>
       </div>
 
-      {submitError ? (
-        <div className="banner banner--red" role="alert">
-          {submitError}
-        </div>
+      {errorMessage ? (
+        <Banner tone="red" role="alert">
+          {errorMessage}
+        </Banner>
       ) : null}
 
       <div
@@ -235,9 +190,8 @@ function RateFormCard({ token, initialState, onRefresh }: RateFormCardProps): Re
               role="radio"
               aria-checked={isSelected}
               onClick={() => setSelectedRating(option.value)}
+              className="stack strong"
               style={{
-                display: "flex",
-                flexDirection: "column",
                 alignItems: "center",
                 justifyContent: "center",
                 gap: "6px",
@@ -248,7 +202,6 @@ function RateFormCard({ token, initialState, onRefresh }: RateFormCardProps): Re
                   : "1px solid var(--border-control)",
                 backgroundColor: isSelected ? "var(--badge-green-bg)" : "var(--bg-canvas)",
                 color: isSelected ? "var(--badge-green-ink)" : "var(--fg-primary)",
-                fontWeight: 700,
                 fontSize: "var(--text-ui)",
               }}
             >
@@ -261,26 +214,21 @@ function RateFormCard({ token, initialState, onRefresh }: RateFormCardProps): Re
         })}
       </div>
 
-      <div className="field">
-        <label className="field-label" htmlFor="csat-initial-comment">
-          Optional comment
-        </label>
-        <textarea
-          id="csat-initial-comment"
-          className="textarea"
-          maxLength={2000}
-          placeholder="Anything else you'd like to share?"
-          value={comment}
-          onChange={(e) => setComment(e.target.value)}
-        />
-      </div>
+      <TextAreaField
+        id="csat-initial-comment"
+        label="Optional comment"
+        maxLength={2000}
+        placeholder="Anything else you'd like to share?"
+        value={comment}
+        onChange={setComment}
+      />
 
       <Button
         type="submit"
         variant="primary"
         fullWidth
-        loading={submitMutation.isPending}
-        disabled={selectedRating === null}
+        loading={submit.isPending}
+        disabled={selectedRating === undefined}
       >
         Submit rating
       </Button>
@@ -288,18 +236,55 @@ function RateFormCard({ token, initialState, onRefresh }: RateFormCardProps): Re
   );
 }
 
-export function RatePage(): ReactElement {
-  const { token = "" } = useParams<{ token: string }>();
-
-  const surveyQuery = useQuery({
+/** Nothing is recorded until the visitor submits: mail scanners open every link they find. */
+function Survey({ token }: { readonly token: string }): ReactElement {
+  const query = useQuery({
     queryKey: ["csat-state", token],
     queryFn: ({ signal }) =>
       api<CsatPublicStateResponse>(`/api/csat/${encodePathSegment(token)}`, {
         signal,
         skipUnauthEvent: true,
       }),
-    enabled: token.length > 0,
   });
+  if (query.isPending) {
+    return (
+      <div aria-busy="true" aria-label="Loading satisfaction survey">
+        <h1 style={{ ...titleStyle, marginBottom: "12px" }}>Rate your support experience</h1>
+        <SkeletonLines lines={4} />
+      </div>
+    );
+  }
+  if (query.isError) {
+    return <QueryError title="Could not load survey" query={query} />;
+  }
+  if (query.data.expired) {
+    return (
+      <SurveyNotice
+        title="Survey link expired"
+        message="This feedback link has expired and can no longer be submitted."
+      />
+    );
+  }
+  if (!query.data.valid) {
+    return (
+      <SurveyNotice
+        title="Invalid survey link"
+        message="We could not verify this satisfaction survey link."
+      />
+    );
+  }
+  return (
+    <RateFormCard
+      key={`${token}:${query.data.alreadyRated}:${query.data.hasComment}`}
+      token={token}
+      survey={query.data}
+      onRefresh={() => void query.refetch()}
+    />
+  );
+}
+
+export function RatePage(): ReactElement {
+  const { token = "" } = useParams<{ token: string }>();
 
   return (
     <main className="csat-layout">
@@ -312,67 +297,19 @@ export function RatePage(): ReactElement {
           marginBottom: "12px",
         }}
       >
-        <ThemeToggle />
+        <ThemeToggle withText className="btn btn--ghost btn--sm" />
       </div>
 
       <div className="csat-card">
-        {token.length === 0 ? (
+        {token ? (
+          <Survey token={token} />
+        ) : (
           <ErrorState
             title="Invalid survey link"
             description="This satisfaction survey link is incomplete."
-          />
-        ) : surveyQuery.isPending ? (
-          <div aria-busy="true" aria-label="Loading satisfaction survey">
-            <h1
-              style={{ fontSize: "var(--text-panel-title)", fontWeight: 700, marginBottom: "12px" }}
-            >
-              Rate your support experience
-            </h1>
-            <SkeletonLines lines={4} />
-          </div>
-        ) : surveyQuery.isError ? (
-          <ErrorState
-            title="Could not load survey"
-            error={surveyQuery.error}
-            onRetry={() => {
-              void surveyQuery.refetch();
-            }}
-          />
-        ) : surveyQuery.data.expired ? (
-          <div
-            style={{ textAlign: "center", display: "flex", flexDirection: "column", gap: "8px" }}
-          >
-            <h1 style={{ fontSize: "var(--text-panel-title)", fontWeight: 700 }}>
-              Survey link expired
-            </h1>
-            <p style={{ color: "var(--fg-secondary)", fontSize: "var(--text-ui)" }}>
-              This feedback link has expired and can no longer be submitted.
-            </p>
-          </div>
-        ) : !surveyQuery.data.valid ? (
-          <div
-            style={{ textAlign: "center", display: "flex", flexDirection: "column", gap: "8px" }}
-          >
-            <h1 style={{ fontSize: "var(--text-panel-title)", fontWeight: 700 }}>
-              Invalid survey link
-            </h1>
-            <p style={{ color: "var(--fg-secondary)", fontSize: "var(--text-ui)" }}>
-              We could not verify this satisfaction survey link.
-            </p>
-          </div>
-        ) : (
-          <RateFormCard
-            key={`${token}:${surveyQuery.data.alreadyRated}:${surveyQuery.data.hasComment}`}
-            token={token}
-            initialState={surveyQuery.data}
-            onRefresh={() => {
-              void surveyQuery.refetch();
-            }}
           />
         )}
       </div>
     </main>
   );
 }
-
-export default RatePage;

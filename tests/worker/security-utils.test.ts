@@ -7,15 +7,12 @@ import {
   assertValidTelegramConfig,
   BINARY_REDACTED_VALUE,
   buildSelfHosts,
-  buildTelegramSendMessageUrl,
   classifyDestinationUrl,
   createCsvReadableStream,
   escapeCsvCell,
   formatCsvRow,
-  ipv4OctetsToU32,
   isDeniedPiiKey,
   isObfuscatedIpv4Literal,
-  isSafeRedirectPath,
   MAX_URL_LENGTH,
   parseIpv4Strict,
   parseIpv6Strict,
@@ -24,14 +21,10 @@ import {
   REDACTED_EMAIL_VALUE,
   REDACTED_VALUE,
   redactSensitiveText,
-  safeRedirectPath,
   sanitizeAuditMetadata,
   sanitizeLogPayload,
   SsrfBlockedError,
   stripTrailingDotsLinear,
-  u32ToIpv4Octets,
-  validateSlackWebhookUrl,
-  validateTelegramConfig,
 } from "../../src/security";
 import { ValidationError } from "../../src/shared/errors";
 
@@ -80,9 +73,6 @@ describe("Security Utilities on workerd — SSRF Classifier & DoH Webhook Guard"
     expect(parseIpv4Strict("0177.0.0.1")).toBeNull();
     expect(parseIpv4Strict("127.1")).toBeNull();
     expect(parseIpv4Strict("256.0.0.1")).toBeNull();
-
-    const u32 = ipv4OctetsToU32({ a: 169, b: 254, c: 169, d: 254 });
-    expect(u32ToIpv4Octets(u32)).toEqual({ a: 169, b: 254, c: 169, d: 254 });
 
     for (const obf of [
       "0x7f000001",
@@ -465,16 +455,10 @@ describe("Security Utilities on workerd — SSRF Classifier & DoH Webhook Guard"
   });
 });
 
-describe("Security Utilities on workerd — Slack, Telegram & Safe Redirects", () => {
+describe("Security Utilities on workerd — Slack & Telegram", () => {
   it("pins Slack webhook hostnames and path structure", () => {
-    expect(
-      validateSlackWebhookUrl(
-        "https://hooks.slack.com/services/T01234567/B89ABCDEF/secretToken123",
-      ),
-    ).toEqual({
-      valid: true,
-      normalizedUrl: "https://hooks.slack.com/services/T01234567/B89ABCDEF/secretToken123",
-    });
+    const slackUrl = "https://hooks.slack.com/services/T01234567/B89ABCDEF/secretToken123";
+    expect(assertValidSlackWebhookUrl(slackUrl)).toBe(slackUrl);
     expect(
       assertValidSlackWebhookUrl("https://hooks.slack-gov.com./services/T1A/B2B/abcXYZ987"),
     ).toBe("https://hooks.slack-gov.com/services/T1A/B2B/abcXYZ987");
@@ -490,33 +474,23 @@ describe("Security Utilities on workerd — Slack, Telegram & Safe Redirects", (
       "https://hooks.slack.com/services/X1/B2/abc",
     ];
     for (const url of invalidSlackUrls) {
-      expect(validateSlackWebhookUrl(url).valid, `expected invalid: ${url}`).toBe(false);
-      expect(() => assertValidSlackWebhookUrl(url)).toThrow(ValidationError);
+      expect(() => assertValidSlackWebhookUrl(url), `expected invalid: ${url}`).toThrow(
+        ValidationError,
+      );
     }
   });
 
   it("validates Telegram botToken & chatId and builds URL with encodeURIComponent", () => {
     const validToken = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234";
-    const built = buildTelegramSendMessageUrl(validToken);
-    expect(built).toBe(`https://api.telegram.org/bot${encodeURIComponent(validToken)}/sendMessage`);
-    expect(built).toContain("123456789%3A");
-
-    expect(validateTelegramConfig({ botToken: validToken, chatId: -1001234567890 })).toEqual({
-      valid: true,
+    expect(assertValidTelegramConfig({ botToken: validToken, chatId: -1001234567890 })).toEqual({
       botToken: validToken,
       chatId: "-1001234567890",
-      apiUrl: built,
+      apiUrl:
+        "https://api.telegram.org/bot123456789%3AABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234/sendMessage",
     });
     expect(
       assertValidTelegramConfig({ botToken: validToken, chatId: "@rezolv_alerts" }).chatId,
     ).toBe("@rezolv_alerts");
-    expect(
-      validateTelegramConfig({
-        botToken: validToken,
-        chatId: "@rezolv_alerts",
-        numericChatIdOnly: true,
-      }).valid,
-    ).toBe(false);
 
     for (const badToken of [
       "123456789:short",
@@ -525,48 +499,16 @@ describe("Security Utilities on workerd — Slack, Telegram & Safe Redirects", (
       "../admin:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234",
       "abc:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234",
     ]) {
-      expect(() => buildTelegramSendMessageUrl(badToken)).toThrow(ValidationError);
-      expect(validateTelegramConfig({ botToken: badToken, chatId: "12345" }).valid).toBe(false);
+      expect(() => assertValidTelegramConfig({ botToken: badToken, chatId: "12345" })).toThrow(
+        ValidationError,
+      );
     }
 
-    expect(
-      validateTelegramConfig({ botToken: validToken, chatId: Number.MAX_SAFE_INTEGER + 1 }).valid,
-    ).toBe(false);
-    expect(validateTelegramConfig({ botToken: validToken, chatId: "@ab" }).valid).toBe(false);
-    expect(() =>
-      assertValidTelegramConfig({ botToken: validToken, chatId: "123;DROP TABLE" }),
-    ).toThrow(ValidationError);
-  });
-
-  it("validates safeRedirectPath against open-redirect, protocol-relative, backslash, CRLF & encoded tricks", () => {
-    expect(isSafeRedirectPath("/")).toBe(true);
-    expect(isSafeRedirectPath("/tickets/tkt_123?tab=messages#latest")).toBe(true);
-    expect(safeRedirectPath("/settings/security")).toBe("/settings/security");
-
-    const unsafeRedirects: readonly unknown[] = [
-      "",
-      null,
-      undefined,
-      123,
-      "https://evil.example/phish",
-      "//evil.example/phish",
-      "/\\evil.example",
-      "/%2fevil.example",
-      "/%5cevil.example",
-      "/inbox%0d%0aSet-Cookie:a=1",
-      "/inbox%00admin",
-      "/inbox\r\nLocation: https://evil.example",
-      "/inbox\u2028evil",
-      "javascript:alert(1)",
-      `/${"a".repeat(2_049)}`,
-    ];
-    for (const bad of unsafeRedirects) {
-      expect(isSafeRedirectPath(bad), `expected unsafe: ${String(bad)}`).toBe(false);
-      expect(safeRedirectPath(bad)).toBe("/inbox");
-      expect(safeRedirectPath(bad, "/dashboard")).toBe("/dashboard");
+    for (const chatId of [Number.MAX_SAFE_INTEGER + 1, "@ab", "123;DROP TABLE"]) {
+      expect(() => assertValidTelegramConfig({ botToken: validToken, chatId })).toThrow(
+        ValidationError,
+      );
     }
-
-    expect(safeRedirectPath("//evil.example", "//also-evil.example")).toBe("/inbox");
   });
 });
 

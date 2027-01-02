@@ -1,21 +1,37 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, GitMerge, MailPlus, Star, Trash2 } from "lucide-react";
-import { useEffect, useState, type FormEvent, type ReactElement } from "react";
+import { useState, type FormEvent, type ReactElement } from "react";
 import { Link } from "react-router";
 import {
   Badge,
   Button,
+  CheckboxField,
   ConfirmAlertDialog,
-  ErrorState,
+  ConfirmTargetDialog,
+  KpiCard,
+  QueryView,
   Sheet,
-  SkeletonLines,
-  type BadgeTone,
+  TextAreaField,
+  TextField,
 } from "../components/ui";
-import { api, ApiError, encodePathSegment, formatRelativeTime } from "../lib";
-import { useAuth, useToast } from "../providers";
+import { useAppMutation } from "../hooks/useAppMutation";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { useCustomer } from "../hooks/useWorkspaceData";
+import { useWorkspace } from "../hooks/useWorkspace";
+import {
+  api,
+  ApiError,
+  encodePathSegment,
+  formatRelativeTime,
+  getErrorMessage,
+  withQuery,
+  type LabelMeta,
+} from "../lib";
+import { saveBlob } from "../lib/browser";
+import { useToast } from "../providers/ToastProvider";
 import type {
   CustomerDetailResponse,
   CustomerIdentityRecord,
@@ -23,820 +39,592 @@ import type {
   EraseCustomerResponse,
   MergeCustomersResponse,
   PaginatedResponse,
-  Role,
   TicketStatus,
 } from "../types/api";
 
-const STATUS_TONE: Readonly<Record<TicketStatus, BadgeTone>> = {
-  open: "green",
-  pending: "amber",
-  waiting_customer: "blue",
-  resolved: "neutral",
-  closed: "neutral",
+const STATUS_BADGE: Readonly<Record<TicketStatus, LabelMeta>> = {
+  open: { label: "Open", tone: "green" },
+  pending: { label: "Pending", tone: "amber" },
+  waiting_customer: { label: "Waiting", tone: "blue" },
+  resolved: { label: "Resolved", tone: "neutral" },
+  closed: { label: "Closed", tone: "neutral" },
 };
 
-const STATUS_LABELS: Readonly<Record<TicketStatus, string>> = {
-  open: "Open",
-  pending: "Pending",
-  waiting_customer: "Waiting",
-  resolved: "Resolved",
-  closed: "Closed",
-};
+/** Everything that shows a customer, including the ticket list with its customer names. */
+const CUSTOMER_KEYS = [["customer"], ["customers-list"], ["customers"], ["tickets"]] as const;
 
-interface IdentityConflictState {
-  readonly email: string;
-  readonly ownerCustomerId: string;
+const customerPath = (id: string): string => `/api/customers/${encodePathSegment(id)}`;
+
+/** Id of the customer that already owns the address, when that is why a request was refused. */
+export function getIdentityOwnerId(error: unknown): string | null {
+  const ownerId =
+    error instanceof ApiError && error.code === "identity_in_use"
+      ? error.details?.ownerCustomerId
+      : null;
+  return typeof ownerId === "string" ? ownerId : null;
 }
 
-interface CustomerDetailContentProps {
-  readonly detail: CustomerDetailResponse;
-  readonly orgId: string;
-  readonly role: Role;
-  readonly onSelectCustomer: (customerId: string) => void;
-  readonly onCustomerErased: () => void;
-}
+type EditableField = "name" | "email" | "company" | "phone" | "notes";
+type Edits = Partial<Record<EditableField, string>>;
 
-function CustomerDetailContent({
-  detail,
-  orgId,
-  role,
-  onSelectCustomer,
-  onCustomerErased,
-}: CustomerDetailContentProps): ReactElement {
-  const { customer, identities, tickets } = detail;
+/**
+ * Edits laid over the live record. Only what the user changed is sent, so a form opened earlier
+ * never puts back a primary email, phone or note that has been changed in the meantime.
+ */
+function useCustomerEdits(customer: CustomerRecord, success: string, errorFallback: string) {
   const queryClient = useQueryClient();
-  const toast = useToast();
+  const { orgId } = useWorkspace();
+  const [edits, setEdits] = useState<Edits>({});
 
-  const isAdminOrOwner = role === "admin" || role === "owner";
-  const isOwner = role === "owner";
-
-  // Profile form state (cleanly reset whenever CustomerDetailContent remounts on key={customer.id})
-  const [name, setName] = useState(customer.name);
-  const [email, setEmail] = useState(customer.email);
-  const [company, setCompany] = useState(customer.company ?? "");
-  const [phone, setPhone] = useState(customer.phone ?? "");
-
-  // Team notes state
-  const [notes, setNotes] = useState(customer.notes ?? "");
-
-  // Identity creation + 409 conflict merge prompt state
-  const [newIdentityEmail, setNewIdentityEmail] = useState("");
-  const [identityConflict, setIdentityConflict] = useState<IdentityConflictState | null>(null);
-
-  // Admin merge search (250ms debounce + AbortController)
-  const [mergeQuery, setMergeQuery] = useState("");
-  const [mergeCandidates, setMergeCandidates] = useState<readonly CustomerRecord[]>([]);
-  const [mergeSearching, setMergeSearching] = useState(false);
-  const [mergeSearchError, setMergeSearchError] = useState<string | null>(null);
-  const [pendingMergeTarget, setPendingMergeTarget] = useState<{
-    readonly id: string;
-    readonly label: string;
-  } | null>(null);
-
-  // Admin GDPR Export & Erasure state
-  const [includeInternalExport, setIncludeInternalExport] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [eraseDialogOpen, setEraseDialogOpen] = useState(false);
-
-  const invalidateCustomerCaches = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["customer", orgId, customer.id] }),
-      queryClient.invalidateQueries({ queryKey: ["customers-list"] }),
-      queryClient.invalidateQueries({ queryKey: ["customers"] }),
-    ]);
-  };
-
-  const updateProfileMutation = useMutation({
-    mutationFn: () =>
-      api<{ customer: CustomerRecord }>(`/api/customers/${encodePathSegment(customer.id)}`, {
-        method: "PATCH",
-        body: {
-          name: name.trim(),
-          email: email.trim(),
-          company: company.trim() || null,
-          phone: phone.trim() || null,
-        },
-      }),
-    onSuccess: async () => {
-      toast.success("Customer profile saved.");
-      await invalidateCustomerCaches();
+  const save = useAppMutation({
+    mutationFn: async (submitted: Edits) => {
+      const changes = Object.entries(submitted)
+        .map(([field, value]) => [field, value.trim() || null] as const)
+        .filter(([field, value]) => value !== customer[field as EditableField]);
+      return changes.length > 0
+        ? api<{ customer: CustomerRecord }>(customerPath(customer.id), {
+            method: "PATCH",
+            body: Object.fromEntries(changes),
+          })
+        : { customer };
     },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save customer profile.");
-    },
-  });
-
-  const saveNotesMutation = useMutation({
-    mutationFn: () =>
-      api<{ customer: CustomerRecord }>(`/api/customers/${encodePathSegment(customer.id)}`, {
-        method: "PATCH",
-        body: {
-          notes: notes.trim() || null,
-        },
-      }),
-    onSuccess: async () => {
-      toast.success("Team notes saved.");
-      await invalidateCustomerCaches();
-    },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save team notes.");
-    },
-  });
-
-  const addIdentityMutation = useMutation({
-    mutationFn: (address: string) =>
-      api<{ identity: CustomerIdentityRecord }>(
-        `/api/customers/${encodePathSegment(customer.id)}/identities`,
-        {
-          method: "POST",
-          body: { address, kind: "email" },
-        },
-      ),
-    onSuccess: async () => {
-      setNewIdentityEmail("");
-      setIdentityConflict(null);
-      toast.success("Email identity added.");
-      await invalidateCustomerCaches();
-    },
-    onError: (err: unknown, address: string) => {
-      if (err instanceof ApiError && err.status === 409 && err.code === "identity_in_use") {
-        const ownerCustomerId =
-          typeof err.details?.ownerCustomerId === "string" ? err.details.ownerCustomerId : null;
-        if (ownerCustomerId && ownerCustomerId !== customer.id) {
-          setIdentityConflict({ email: address, ownerCustomerId });
-          return;
-        }
-      }
-      toast.error(err instanceof Error ? err.message : "Failed to add email identity.");
-    },
-  });
-
-  const setPrimaryIdentityMutation = useMutation({
-    mutationFn: (identityId: string) =>
-      api(
-        `/api/customers/${encodePathSegment(customer.id)}/identities/${encodePathSegment(identityId)}/primary`,
-        { method: "PATCH" },
-      ),
-    onSuccess: async () => {
-      toast.success("Primary email updated.");
-      await invalidateCustomerCaches();
-    },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to update primary email.");
-    },
-  });
-
-  const deleteIdentityMutation = useMutation({
-    mutationFn: (identityId: string) =>
-      api(
-        `/api/customers/${encodePathSegment(customer.id)}/identities/${encodePathSegment(identityId)}`,
-        { method: "DELETE" },
-      ),
-    onSuccess: async () => {
-      toast.success("Email identity removed.");
-      await invalidateCustomerCaches();
-    },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to remove email identity.");
-    },
-  });
-
-  const mergeMutation = useMutation({
-    mutationFn: (sourceCustomerId: string) =>
-      api<MergeCustomersResponse>(`/api/customers/${encodePathSegment(customer.id)}/merge`, {
-        method: "POST",
-        body: { sourceCustomerId },
-      }),
-    onSuccess: async (result) => {
-      setPendingMergeTarget(null);
-      setIdentityConflict(null);
-      setMergeQuery("");
-      setMergeCandidates([]);
-      toast.success(
-        `Merged customers (${result.movedTickets} tickets, ${result.movedIdentities} identities moved).`,
+    onSuccess: (saved, submitted) => {
+      queryClient.setQueryData<CustomerDetailResponse>(
+        ["customer", orgId, customer.id],
+        (detail) => detail && { ...detail, ...saved },
       );
-      await Promise.all([
-        invalidateCustomerCaches(),
-        queryClient.invalidateQueries({ queryKey: ["tickets"] }),
-      ]);
+      // Keeps what was typed while the request was running.
+      setEdits((prev) =>
+        Object.fromEntries(
+          Object.entries(prev).filter(
+            ([field, value]) => value !== submitted[field as EditableField],
+          ),
+        ),
+      );
     },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to merge customers.");
-    },
+    invalidate: CUSTOMER_KEYS,
+    success,
+    errorFallback,
   });
 
-  const eraseMutation = useMutation({
-    mutationFn: () =>
-      api<EraseCustomerResponse>(`/api/privacy/customers/${encodePathSegment(customer.id)}`, {
-        method: "DELETE",
-      }),
-    onSuccess: async (result) => {
-      setEraseDialogOpen(false);
-      if (result.status === "scheduled") {
-        toast.info("Customer erasure scheduled and continuing in background.");
-      } else {
-        toast.success(`Customer data erased (${result.erasedTickets} tickets removed).`);
+  const field = (name: EditableField) => ({
+    id: `cust-${name}-${customer.id}`,
+    value: edits[name] ?? customer[name] ?? "",
+    onChange: (value: string) => setEdits((prev) => ({ ...prev, [name]: value })),
+  });
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!save.isPending && edits.name?.trim() !== "" && edits.email?.trim() !== "") {
+      save.mutate(edits);
+    }
+  };
+  return { field, handleSubmit, saving: save.isPending };
+}
+
+function ProfileForm({ customer }: { readonly customer: CustomerRecord }): ReactElement {
+  const { field, handleSubmit, saving } = useCustomerEdits(
+    customer,
+    "Customer profile saved.",
+    "Failed to save customer profile.",
+  );
+  return (
+    <form onSubmit={handleSubmit} className="stack">
+      <h3 className="card-title">Profile</h3>
+      <TextField label="Full name" required {...field("name")} />
+      <TextField label="Primary email" type="email" required {...field("email")} />
+      <div className="form-grid">
+        <TextField label="Company" {...field("company")} />
+        <TextField label="Phone" {...field("phone")} />
+      </div>
+      <div className="form-actions">
+        <Button type="submit" variant="primary" size="sm" loading={saving}>
+          Save profile
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function NotesForm({ customer }: { readonly customer: CustomerRecord }): ReactElement {
+  const { field, handleSubmit, saving } = useCustomerEdits(
+    customer,
+    "Team notes saved.",
+    "Failed to save team notes.",
+  );
+  return (
+    <form onSubmit={handleSubmit} className="stack" style={{ gap: "8px" }}>
+      <TextAreaField
+        label="Team notes"
+        placeholder="Private notes visible only to your support team…"
+        {...field("notes")}
+      />
+      <div className="form-actions">
+        <Button type="submit" variant="secondary" size="sm" loading={saving}>
+          Save notes
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+interface MergeSource {
+  readonly id: string;
+  readonly label: string;
+}
+
+interface IdentitiesProps {
+  readonly customer: CustomerRecord;
+  readonly identities: readonly CustomerIdentityRecord[];
+  readonly canMerge: boolean;
+  readonly onMerge: (source: MergeSource) => void;
+  readonly onSelectCustomer: (customerId: string) => void;
+}
+
+function IdentitiesSection({
+  customer,
+  identities,
+  canMerge,
+  onMerge,
+  onSelectCustomer,
+}: IdentitiesProps): ReactElement {
+  const [address, setAddress] = useState("");
+  const [conflict, setConflict] = useState<{ email: string; ownerId: string } | null>(null);
+  const identitiesPath = `${customerPath(customer.id)}/identities`;
+
+  const add = useAppMutation({
+    mutationFn: (email: string) =>
+      api(identitiesPath, { method: "POST", body: { address: email, kind: "email" } }),
+    onSuccess: () => {
+      setAddress("");
+      setConflict(null);
+    },
+    onError: (error, email) => {
+      const ownerId = getIdentityOwnerId(error);
+      if (!ownerId || ownerId === customer.id) {
+        return false;
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["customers-list"] }),
-        queryClient.invalidateQueries({ queryKey: ["customers"] }),
-        queryClient.invalidateQueries({ queryKey: ["tickets"] }),
-        queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
-      ]);
-      onCustomerErased();
+      setConflict({ email, ownerId });
+      return true;
     },
-    onError: (err: unknown) => {
-      toast.error(err instanceof Error ? err.message : "Failed to erase customer data.");
-    },
+    invalidate: CUSTOMER_KEYS,
+    success: "Email identity added.",
+    errorFallback: "Failed to add email identity.",
   });
 
-  // Debounced (250ms) + AbortController merge candidate search
-  useEffect(() => {
-    if (!isAdminOrOwner) {
-      return;
-    }
-    const trimmed = mergeQuery.trim();
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      if (trimmed.length === 0) {
-        setMergeCandidates([]);
-        setMergeSearchError(null);
-        setMergeSearching(false);
-        return;
-      }
-      setMergeSearching(true);
-      setMergeSearchError(null);
-      void api<PaginatedResponse<CustomerRecord>>(
-        `/api/customers?search=${encodeURIComponent(trimmed)}&limit=10`,
-        { signal: controller.signal },
-      )
-        .then((res) => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          setMergeCandidates(res.items.filter((item) => item.id !== customer.id));
-          setMergeSearching(false);
-        })
-        .catch((err: unknown) => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          setMergeSearching(false);
-          setMergeSearchError(
-            err instanceof Error ? err.message : "Failed to search customers to merge.",
-          );
-        });
-    }, 250);
+  const makePrimary = useAppMutation({
+    mutationFn: (id: string) =>
+      api(`${identitiesPath}/${encodePathSegment(id)}/primary`, { method: "PATCH" }),
+    invalidate: CUSTOMER_KEYS,
+    success: "Primary email updated.",
+    errorFallback: "Failed to update primary email.",
+  });
 
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [customer.id, isAdminOrOwner, mergeQuery]);
+  const remove = useAppMutation({
+    mutationFn: (id: string) =>
+      api(`${identitiesPath}/${encodePathSegment(id)}`, { method: "DELETE" }),
+    invalidate: CUSTOMER_KEYS,
+    success: "Email identity removed.",
+    errorFallback: "Failed to remove email identity.",
+  });
 
-  const handleProfileSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!name.trim() || !email.trim() || updateProfileMutation.isPending) {
-      return;
-    }
-    updateProfileMutation.mutate();
-  };
-
-  const handleNotesSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (saveNotesMutation.isPending) {
-      return;
-    }
-    saveNotesMutation.mutate();
-  };
-
-  const handleAddIdentitySubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = newIdentityEmail.trim();
-    if (!trimmed || addIdentityMutation.isPending) {
-      return;
-    }
-    addIdentityMutation.mutate(trimmed);
-  };
-
-  const handleExportDsar = async () => {
-    if (exporting) {
-      return;
-    }
-    setExporting(true);
-    try {
-      const audience = isOwner && includeInternalExport ? "internal" : "customer";
-      const url =
-        audience === "internal"
-          ? `/api/privacy/customers/${encodePathSegment(customer.id)}/export?audience=internal`
-          : `/api/privacy/customers/${encodePathSegment(customer.id)}/export`;
-      const payload = await api<unknown>(url, { method: "GET" });
-      const blob = new Blob([JSON.stringify(payload, null, 2)], {
-        type: "application/json;charset=utf-8",
-      });
-      const objectUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = `rezolv-dsar-${audience}-${customer.id}.json`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(objectUrl);
-      toast.success("GDPR export downloaded.");
-    } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to export customer data.");
-    } finally {
-      setExporting(false);
+    if (address.trim()) {
+      add.mutate(address.trim());
     }
   };
-
-  const openTicketCount = tickets.filter(
-    (t) => t.status === "open" || t.status === "pending" || t.status === "waiting_customer",
-  ).length;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
-      {/* Metrics */}
-      <div className="kpi-grid kpi-grid--three">
-        <div className="kpi-card">
-          <span className="kpi-label">Tickets</span>
-          <span className="kpi-value">{tickets.length}</span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Active</span>
-          <span className="kpi-value">{openTicketCount}</span>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Emails</span>
-          <span className="kpi-value">{identities.length}</span>
-        </div>
-      </div>
-
-      {/* Profile edit form */}
-      <form
-        onSubmit={handleProfileSubmit}
-        style={{ display: "flex", flexDirection: "column", gap: "12px" }}
-      >
-        <h3 className="card-title">Profile</h3>
-        <div className="field">
-          <label className="field-label" htmlFor={`cust-name-${customer.id}`}>
-            Full name
-          </label>
-          <input
-            id={`cust-name-${customer.id}`}
-            className="input"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            required
-          />
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor={`cust-email-${customer.id}`}>
-            Primary email
-          </label>
-          <input
-            id={`cust-email-${customer.id}`}
-            type="email"
-            className="input"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
-        </div>
-        <div className="form-grid">
-          <div className="field">
-            <label className="field-label" htmlFor={`cust-company-${customer.id}`}>
-              Company
-            </label>
-            <input
-              id={`cust-company-${customer.id}`}
-              className="input"
-              value={company}
-              onChange={(e) => setCompany(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor={`cust-phone-${customer.id}`}>
-              Phone
-            </label>
-            <input
-              id={`cust-phone-${customer.id}`}
-              className="input"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-            />
-          </div>
-        </div>
-        <div className="form-actions">
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            loading={updateProfileMutation.isPending}
-          >
-            Save profile
-          </Button>
-        </div>
-      </form>
-
-      {/* Email Identities CRUD */}
-      <section style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-        <h3 className="card-title">Email identities</h3>
-        <ul
-          style={{
-            listStyle: "none",
-            margin: 0,
-            padding: 0,
-            display: "flex",
-            flexDirection: "column",
-            gap: "6px",
-          }}
-        >
-          {identities.map((identity) => (
-            <li
-              key={identity.id}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "8px",
-                padding: "8px 10px",
-                borderRadius: "var(--radius-sm)",
-                border: "1px solid var(--border-subtle)",
-                fontSize: "var(--text-ui)",
-              }}
-            >
-              <div
-                style={{
-                  minWidth: 0,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  flexWrap: "wrap",
-                }}
-              >
-                <span style={{ overflowWrap: "anywhere" }}>{identity.address}</span>
-                {identity.isPrimary ? <Badge tone="green">Primary</Badge> : null}
-              </div>
-              {!identity.isPrimary ? (
-                <div style={{ display: "flex", alignItems: "center", gap: "4px", flexShrink: 0 }}>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={setPrimaryIdentityMutation.isPending}
-                    onClick={() => setPrimaryIdentityMutation.mutate(identity.id)}
-                  >
-                    <Star size={13} aria-hidden="true" />
-                    Primary
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`Remove ${identity.address}`}
-                    disabled={deleteIdentityMutation.isPending}
-                    onClick={() => deleteIdentityMutation.mutate(identity.id)}
-                  >
-                    <Trash2 size={13} aria-hidden="true" />
-                  </Button>
-                </div>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-
-        <form onSubmit={handleAddIdentitySubmit} className="input-group">
-          <label className="sr-only" htmlFor={`cust-add-email-${customer.id}`}>
-            Add email identity
-          </label>
-          <input
-            id={`cust-add-email-${customer.id}`}
-            type="email"
-            className="input input--sm"
-            placeholder="Add alternate email address…"
-            value={newIdentityEmail}
-            onChange={(e) => {
-              setNewIdentityEmail(e.target.value);
-              if (identityConflict) {
-                setIdentityConflict(null);
-              }
+    <section className="stack" style={{ gap: "10px" }}>
+      <h3 className="card-title">Email identities</h3>
+      <ul className="plain-list stack" style={{ gap: "6px" }}>
+        {identities.map((identity) => (
+          <li
+            key={identity.id}
+            className="row row--between"
+            style={{
+              flexWrap: "nowrap",
+              gap: "8px",
+              padding: "8px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: "var(--text-ui)",
             }}
-          />
-          <Button
-            type="submit"
-            variant="secondary"
-            size="sm"
-            loading={addIdentityMutation.isPending}
           >
-            <MailPlus size={14} aria-hidden="true" />
-            Add
-          </Button>
-        </form>
-
-        {identityConflict ? (
-          <div className="banner banner--amber" role="alert">
-            <div style={{ display: "flex", flexDirection: "column", gap: "8px", width: "100%" }}>
-              <div>
-                <strong>{identityConflict.email}</strong> already belongs to another customer.
-              </div>
-              <div className="form-actions" style={{ justifyContent: "flex-start" }}>
-                {isAdminOrOwner ? (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() =>
-                      setPendingMergeTarget({
-                        id: identityConflict.ownerCustomerId,
-                        label: `${identityConflict.email} (${identityConflict.ownerCustomerId})`,
-                      })
-                    }
-                  >
-                    <GitMerge size={14} aria-hidden="true" />
-                    Merge into {customer.name}
-                  </Button>
-                ) : null}
+            <div className="row" style={{ minWidth: 0, gap: "6px" }}>
+              <span style={{ overflowWrap: "anywhere" }}>{identity.address}</span>
+              {identity.isPrimary ? <Badge tone="green">Primary</Badge> : null}
+            </div>
+            {!identity.isPrimary ? (
+              <div className="row" style={{ flexWrap: "nowrap", flexShrink: 0, gap: "4px" }}>
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => onSelectCustomer(identityConflict.ownerCustomerId)}
+                  disabled={makePrimary.isPending}
+                  onClick={() => makePrimary.mutate(identity.id)}
                 >
-                  View existing customer
+                  <Star size={13} aria-hidden="true" />
+                  Primary
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`Remove ${identity.address}`}
+                  disabled={remove.isPending}
+                  onClick={() => remove.mutate(identity.id)}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
                 </Button>
               </div>
-            </div>
-          </div>
-        ) : null}
-      </section>
+            ) : null}
+          </li>
+        ))}
+      </ul>
 
-      {/* Ticket History */}
-      <section style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-        <h3 className="card-title">Ticket history</h3>
-        {tickets.length === 0 ? (
-          <p className="field-hint">No tickets for this customer yet.</p>
-        ) : (
-          <ul className="customer-history">
-            {tickets.map((ticket) => (
-              <li key={ticket.id} className="customer-history-item">
-                <Link to={`/inbox/${encodePathSegment(ticket.id)}`}>
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-meta)" }}>
-                    #{ticket.number}
-                  </span>
-                  <span
-                    style={{
-                      minWidth: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {ticket.subject}
-                  </span>
-                  <Badge tone={STATUS_TONE[ticket.status]}>{STATUS_LABELS[ticket.status]}</Badge>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {/* Team Notes Editor */}
-      <form
-        key={`notes-${customer.id}`}
-        onSubmit={handleNotesSubmit}
-        style={{ display: "flex", flexDirection: "column", gap: "8px" }}
-      >
-        <div className="field">
-          <label className="field-label" htmlFor={`cust-notes-${customer.id}`}>
-            Team notes
-          </label>
-          <textarea
-            id={`cust-notes-${customer.id}`}
-            className="textarea"
-            placeholder="Private notes visible only to your support team…"
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-          />
-        </div>
-        <div className="form-actions">
-          <Button type="submit" variant="secondary" size="sm" loading={saveNotesMutation.isPending}>
-            Save notes
-          </Button>
-        </div>
+      <form onSubmit={handleSubmit} className="input-group">
+        <label className="sr-only" htmlFor={`cust-add-email-${customer.id}`}>
+          Add email identity
+        </label>
+        <input
+          id={`cust-add-email-${customer.id}`}
+          type="email"
+          className="input input--sm"
+          placeholder="Add alternate email address…"
+          value={address}
+          onChange={(event) => {
+            setAddress(event.target.value);
+            setConflict(null);
+          }}
+        />
+        <Button type="submit" variant="secondary" size="sm" loading={add.isPending}>
+          <MailPlus size={14} aria-hidden="true" />
+          Add
+        </Button>
       </form>
 
-      {/* Admin/Owner Merge & GDPR Controls */}
-      {isAdminOrOwner ? (
-        <section
-          className="card card--surface"
-          style={{ display: "flex", flexDirection: "column", gap: "14px" }}
-        >
-          <h3 className="card-title">Administration &amp; Privacy</h3>
-
-          {/* Merge workflow */}
-          <div className="field">
-            <label className="field-label" htmlFor={`cust-merge-search-${customer.id}`}>
-              Merge duplicate customer into {customer.name}
-            </label>
-            <input
-              id={`cust-merge-search-${customer.id}`}
-              type="search"
-              className="input input--sm"
-              placeholder="Search customer by name or email to merge…"
-              value={mergeQuery}
-              onChange={(e) => setMergeQuery(e.target.value)}
-            />
-            {mergeSearching ? <span className="field-hint">Searching…</span> : null}
-            {mergeSearchError ? <span className="field-error">{mergeSearchError}</span> : null}
-            {mergeCandidates.length > 0 ? (
-              <ul
-                style={{
-                  listStyle: "none",
-                  margin: "4px 0 0",
-                  padding: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "4px",
-                }}
-              >
-                {mergeCandidates.map((candidate) => (
-                  <li
-                    key={candidate.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "8px",
-                      padding: "6px 8px",
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-subtle)",
-                      backgroundColor: "var(--bg-canvas)",
-                      fontSize: "var(--text-ui)",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 700 }}>{candidate.name}</div>
-                      <div style={{ fontSize: "var(--text-meta)", color: "var(--fg-muted)" }}>
-                        {candidate.email}
-                      </div>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() =>
-                        setPendingMergeTarget({
-                          id: candidate.id,
-                          label: `${candidate.name} (${candidate.email})`,
-                        })
-                      }
-                    >
-                      <GitMerge size={13} aria-hidden="true" />
-                      Merge
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-
-          {/* GDPR Export */}
-          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-            {isOwner ? (
-              <label
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  fontSize: "var(--text-ui)",
-                  cursor: "pointer",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={includeInternalExport}
-                  onChange={(e) => setIncludeInternalExport(e.target.checked)}
-                />
-                <span>Include internal notes &amp; audit metadata (owner only)</span>
-              </label>
-            ) : null}
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-              <Button
-                variant="ghost"
-                size="sm"
-                loading={exporting}
-                onClick={() => {
-                  void handleExportDsar();
-                }}
-              >
-                <Download size={14} aria-hidden="true" />
-                Export GDPR JSON
-              </Button>
-              <Button variant="danger" size="sm" onClick={() => setEraseDialogOpen(true)}>
-                <Trash2 size={14} aria-hidden="true" />
-                Erase customer
+      {conflict ? (
+        <div className="banner banner--amber" role="alert">
+          <div className="stack" style={{ gap: "8px", width: "100%" }}>
+            <div>
+              <strong>{conflict.email}</strong> already belongs to another customer.
+            </div>
+            <div className="form-actions" style={{ justifyContent: "flex-start" }}>
+              {canMerge ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() =>
+                    onMerge({
+                      id: conflict.ownerId,
+                      label: `${conflict.email} (${conflict.ownerId})`,
+                    })
+                  }
+                >
+                  <GitMerge size={14} aria-hidden="true" />
+                  Merge into {customer.name}
+                </Button>
+              ) : null}
+              <Button variant="ghost" size="sm" onClick={() => onSelectCustomer(conflict.ownerId)}>
+                View existing customer
               </Button>
             </div>
-            <p className="field-hint">Last updated {formatRelativeTime(customer.updatedAt)}.</p>
           </div>
-        </section>
+        </div>
       ) : null}
+    </section>
+  );
+}
 
-      {/* Merge ConfirmAlertDialog */}
-      <ConfirmAlertDialog
-        open={pendingMergeTarget !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) {
-            setPendingMergeTarget(null);
-          }
-        }}
-        title="Merge customers?"
-        description={
-          pendingMergeTarget
-            ? `All tickets, email identities, and CSAT surveys from ${pendingMergeTarget.label} will move into ${customer.name}. The source customer record will be permanently removed.`
-            : ""
-        }
-        confirmLabel="Confirm merge"
-        variant="danger"
-        busy={mergeMutation.isPending}
-        onConfirm={async () => {
-          if (!pendingMergeTarget) {
-            return;
-          }
-          await mergeMutation.mutateAsync(pendingMergeTarget.id);
-        }}
+function MergeSearch({
+  customer,
+  onMerge,
+}: Pick<IdentitiesProps, "customer" | "onMerge">): ReactElement {
+  const { orgId } = useWorkspace();
+  const [text, setText] = useState("");
+  const search = useDebouncedValue(text.trim());
+  const query = useQuery({
+    queryKey: ["customers", orgId, "merge", search],
+    enabled: search.length > 0,
+    queryFn: ({ signal }) =>
+      api<PaginatedResponse<CustomerRecord>>(withQuery("/api/customers", { search, limit: "10" }), {
+        signal,
+      }),
+  });
+  const candidates = search
+    ? (query.data?.items ?? []).filter((candidate) => candidate.id !== customer.id)
+    : [];
+
+  return (
+    <div className="field">
+      <label className="field-label" htmlFor={`cust-merge-search-${customer.id}`}>
+        Merge duplicate customer into {customer.name}
+      </label>
+      <input
+        id={`cust-merge-search-${customer.id}`}
+        type="search"
+        className="input input--sm"
+        placeholder="Search customer by name or email to merge…"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
       />
+      {query.isLoading ? <span className="field-hint">Searching…</span> : null}
+      {query.isError ? <span className="field-error">{getErrorMessage(query.error)}</span> : null}
+      {candidates.length > 0 ? (
+        <ul className="plain-list stack" style={{ marginTop: "4px", gap: "4px" }}>
+          {candidates.map((candidate) => (
+            <li
+              key={candidate.id}
+              className="row row--between"
+              style={{
+                flexWrap: "nowrap",
+                gap: "8px",
+                padding: "6px 8px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-subtle)",
+                backgroundColor: "var(--bg-canvas)",
+                fontSize: "var(--text-ui)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div className="strong">{candidate.name}</div>
+                <div className="meta">{candidate.email}</div>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  onMerge({
+                    id: candidate.id,
+                    label: `${candidate.name} (${candidate.email})`,
+                  })
+                }
+              >
+                <GitMerge size={13} aria-hidden="true" />
+                Merge
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
 
-      {/* GDPR Erasure ConfirmAlertDialog */}
+function PrivacyControls({
+  customer,
+  onErased,
+}: {
+  readonly customer: CustomerRecord;
+  readonly onErased: () => void;
+}): ReactElement {
+  const { isOwner } = useWorkspace();
+  const toast = useToast();
+  const [includeInternal, setIncludeInternal] = useState(false);
+  const [eraseDialogOpen, setEraseDialogOpen] = useState(false);
+  const privacyPath = `/api/privacy/customers/${encodePathSegment(customer.id)}`;
+
+  const exportData = useAppMutation({
+    mutationFn: async () => {
+      const audience = includeInternal ? "internal" : "customer";
+      const data = await api<unknown>(
+        withQuery(`${privacyPath}/export`, { audience: includeInternal ? audience : null }),
+      );
+      saveBlob(
+        new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" }),
+        `rezolv-dsar-${audience}-${customer.id}.json`,
+      );
+    },
+    success: "GDPR export downloaded.",
+    errorFallback: "Failed to export customer data.",
+  });
+
+  const erase = useAppMutation({
+    mutationFn: () => api<EraseCustomerResponse>(privacyPath, { method: "DELETE" }),
+    onSuccess: ({ status, erasedTickets }) => {
+      if (status === "scheduled") {
+        toast.info("Customer erasure scheduled and continuing in background.");
+      } else {
+        toast.success(`Customer data erased (${erasedTickets} tickets removed).`);
+      }
+      onErased();
+    },
+    invalidate: [["customers-list"], ["customers"], ["tickets"], ["ticket-counts"], ["dashboard"]],
+    errorFallback: "Failed to erase customer data.",
+  });
+
+  return (
+    <div className="stack" style={{ gap: "8px" }}>
+      {isOwner ? (
+        <CheckboxField checked={includeInternal} onChange={setIncludeInternal}>
+          Include internal notes &amp; audit metadata (owner only)
+        </CheckboxField>
+      ) : null}
+      <div className="row">
+        <Button
+          variant="ghost"
+          size="sm"
+          loading={exportData.isPending}
+          onClick={() => exportData.mutate()}
+        >
+          <Download size={14} aria-hidden="true" />
+          Export GDPR JSON
+        </Button>
+        <Button variant="danger" size="sm" onClick={() => setEraseDialogOpen(true)}>
+          <Trash2 size={14} aria-hidden="true" />
+          Erase customer
+        </Button>
+      </div>
+      <p className="field-hint">Last updated {formatRelativeTime(customer.updatedAt)}.</p>
+
       <ConfirmAlertDialog
         open={eraseDialogOpen}
         onOpenChange={setEraseDialogOpen}
         title="Erase customer permanently?"
         description={`This permanently deletes ${customer.name} (${customer.email}), all of their tickets, messages, and attachments. This action cannot be undone.`}
         confirmLabel="Erase permanently"
-        variant="danger"
-        busy={eraseMutation.isPending}
-        onConfirm={async () => {
-          await eraseMutation.mutateAsync();
-        }}
+        busy={erase.isPending}
+        onConfirm={() => erase.mutate()}
       />
     </div>
   );
 }
 
-export interface CustomerDetailSheetProps {
-  readonly customerId: string | null;
+function CustomerDetailContent({
+  detail: { customer, identities, tickets },
+  onSelectCustomer,
+  onErased,
+}: {
+  readonly detail: CustomerDetailResponse;
+  readonly onSelectCustomer: (customerId: string) => void;
+  readonly onErased: () => void;
+}): ReactElement {
+  const { isAdmin } = useWorkspace();
+  const [mergeSource, setMergeSource] = useState<MergeSource | null>(null);
+  // Part of the keys below: a merge settles the search or address conflict that led to it.
+  const [mergeCount, setMergeCount] = useState(0);
+
+  const merge = useAppMutation({
+    mutationFn: (source: MergeSource) =>
+      api<MergeCustomersResponse>(`${customerPath(customer.id)}/merge`, {
+        method: "POST",
+        body: { sourceCustomerId: source.id },
+      }),
+    onSuccess: () => {
+      setMergeSource(null);
+      setMergeCount((count) => count + 1);
+    },
+    invalidate: CUSTOMER_KEYS,
+    success: ({ movedTickets, movedIdentities }) =>
+      `Merged customers (${movedTickets} tickets, ${movedIdentities} identities moved).`,
+    errorFallback: "Failed to merge customers.",
+  });
+
+  const activeTickets = tickets.filter(
+    ({ status }) => status !== "resolved" && status !== "closed",
+  );
+
+  return (
+    <div className="stack" style={{ gap: "20px" }}>
+      <div className="kpi-grid kpi-grid--three">
+        <KpiCard label="Tickets" value={tickets.length} />
+        <KpiCard label="Active" value={activeTickets.length} />
+        <KpiCard label="Emails" value={identities.length} />
+      </div>
+
+      <ProfileForm customer={customer} />
+
+      <IdentitiesSection
+        key={mergeCount}
+        customer={customer}
+        identities={identities}
+        canMerge={isAdmin}
+        onMerge={setMergeSource}
+        onSelectCustomer={onSelectCustomer}
+      />
+
+      <section className="stack" style={{ gap: "8px" }}>
+        <h3 className="card-title">Ticket history</h3>
+        {tickets.length === 0 ? (
+          <p className="field-hint">No tickets for this customer yet.</p>
+        ) : (
+          <ul className="customer-history">
+            {tickets.map((ticket) => {
+              const status = STATUS_BADGE[ticket.status];
+              return (
+                <li key={ticket.id} className="customer-history-item">
+                  <Link to={`/inbox/${encodePathSegment(ticket.id)}`}>
+                    <span className="font-mono" style={{ fontSize: "var(--text-meta)" }}>
+                      #{ticket.number}
+                    </span>
+                    <span className="truncate">{ticket.subject}</span>
+                    <Badge tone={status.tone}>{status.label}</Badge>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <NotesForm customer={customer} />
+
+      {isAdmin ? (
+        <section className="card card--surface stack" style={{ gap: "14px" }}>
+          <h3 className="card-title">Administration &amp; Privacy</h3>
+          <MergeSearch key={mergeCount} customer={customer} onMerge={setMergeSource} />
+          <PrivacyControls customer={customer} onErased={onErased} />
+        </section>
+      ) : null}
+
+      <ConfirmTargetDialog
+        target={mergeSource}
+        onClose={() => setMergeSource(null)}
+        title="Merge customers?"
+        description={({ label }) =>
+          `All tickets, email identities, and CSAT surveys from ${label} will move into ${customer.name}. The source customer record will be permanently removed.`
+        }
+        confirmLabel="Confirm merge"
+        busy={merge.isPending}
+        onConfirm={merge.mutate}
+      />
+    </div>
+  );
+}
+
+interface CustomerDetailSheetProps {
+  readonly customerId: string;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSelectCustomer: (customerId: string) => void;
 }
 
+/** Customer profile editor; render it with the customer id as its key. */
 export function CustomerDetailSheet({
   customerId,
   open,
   onOpenChange,
   onSelectCustomer,
 }: CustomerDetailSheetProps): ReactElement {
-  const { session } = useAuth();
-  const orgId = session?.organization.id ?? "workspace";
-  const role: Role = session?.role ?? "agent";
-
-  const detailQuery = useQuery({
-    queryKey: ["customer", orgId, customerId],
-    queryFn: ({ signal }) =>
-      api<CustomerDetailResponse>(`/api/customers/${encodePathSegment(customerId ?? "")}`, {
-        signal,
-      }),
-    enabled: open && Boolean(customerId),
-  });
+  const { orgId } = useWorkspace();
+  const query = useCustomer(orgId, customerId);
 
   return (
     <Sheet
       open={open}
       onOpenChange={onOpenChange}
       eyebrow="Customer"
-      title={detailQuery.data?.customer.name ?? "Customer details"}
-      description={detailQuery.data?.customer.email}
+      title={query.data?.customer.name ?? "Customer details"}
+      description={query.data?.customer.email}
     >
-      {detailQuery.isPending ? (
-        <SkeletonLines lines={6} />
-      ) : detailQuery.isError ? (
-        <ErrorState
-          title="Could not load customer"
-          error={detailQuery.error}
-          onRetry={() => {
-            void detailQuery.refetch();
-          }}
-        />
-      ) : detailQuery.data ? (
-        <CustomerDetailContent
-          key={detailQuery.data.customer.id}
-          detail={detailQuery.data}
-          orgId={orgId}
-          role={role}
-          onSelectCustomer={onSelectCustomer}
-          onCustomerErased={() => onOpenChange(false)}
-        />
-      ) : null}
+      <QueryView query={query} errorTitle="Could not load customer">
+        {(detail) => (
+          <CustomerDetailContent
+            detail={detail}
+            onSelectCustomer={onSelectCustomer}
+            onErased={() => onOpenChange(false)}
+          />
+        )}
+      </QueryView>
     </Sheet>
   );
 }
-
-export default CustomerDetailSheet;

@@ -2,281 +2,199 @@
 // SPDX-FileCopyrightText: 2026 Rezolv Contributors
 
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Lock, RefreshCw, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Lock, ShieldCheck } from "lucide-react";
 import { useState, type ReactElement } from "react";
-import { Badge, Button, ErrorState, SkeletonLines } from "../../../components/ui";
-import { api, queryKeys } from "../../../lib";
+import { Badge, BadgeList } from "../../../components/ui";
+import { api } from "../../../lib";
 import type {
   DeploymentMode,
   OrganizationEncryptionResponse,
   SearchEncryptionMode,
 } from "../../../types/api";
-import { SettingsSectionShell } from "./sectionMeta";
+import { FactList, SettingsQuerySection } from "./sectionMeta";
 
-const DEPLOYMENT_MODE_LABELS: Readonly<Record<DeploymentMode, string>> = {
-  single_tenant: "Single Mode (single_tenant)",
-  invite_only: "Invite Only (invite_only)",
-  multi_tenant: "Multi-Tenant (multi_tenant)",
+const DEPLOYMENT_MODE_META: Readonly<
+  Record<DeploymentMode, { readonly label: string; readonly detail: string }>
+> = {
+  single_tenant: {
+    label: "Single Mode (single_tenant)",
+    detail:
+      "Single Mode locks public signup automatically after first-owner bootstrap. New teammates join only via administrator invitations.",
+  },
+  invite_only: {
+    label: "Invite Only (invite_only)",
+    detail: "Invite-only mode disables public self-registration and requires explicit invitations.",
+  },
+  multi_tenant: {
+    label: "Multi-Tenant (multi_tenant)",
+    detail: "Multi-tenant mode allows multiple organizations on this deployment.",
+  },
 };
 
 const SEARCH_MODE_META: Readonly<
   Record<
     SearchEncryptionMode,
-    { readonly pillClass: string; readonly label: string; readonly detail: string }
+    { readonly pill: string; readonly label: string; readonly detail: string }
   >
 > = {
   blind_tokens: {
-    pillClass: "search-mode-pill search-mode-pill--encrypted",
+    pill: "encrypted",
     label: "Encrypted exact-word search (blind_tokens)",
     detail:
       "Ticket subjects and bodies are indexed via keyed HMAC-SHA256 blind tokens; zero plaintext in FTS5.",
   },
   metadata_only: {
-    pillClass: "search-mode-pill search-mode-pill--strict",
+    pill: "strict",
     label: "Strict metadata search (metadata_only)",
     detail:
       "Maximum privacy mode: search matches ticket numbers and exact customer email blind indexes only.",
   },
   plaintext_fts: {
-    pillClass: "search-mode-pill search-mode-pill--plaintext",
+    pill: "plaintext",
     label: "Plaintext FTS (plaintext_fts)",
     detail:
       "Opt-in full-text search mode indexing decrypted ticket subjects and bodies in SQLite FTS5.",
   },
 };
 
+/**
+ * The API reports only what is still pending, so progress is measured against the highest
+ * pending count seen since the page opened, or by finished tables until that count drops.
+ */
 function computeRotationPercent(
-  pendingTotal: number,
+  { pendingTotal, byTable }: OrganizationEncryptionResponse["rotation"],
   peakPending: number,
-  byTable: readonly { readonly table: string; readonly pending: number }[],
 ): number {
-  if (pendingTotal <= 0) {
-    return 100;
-  }
   if (peakPending > pendingTotal) {
-    return Math.min(
-      99,
-      Math.max(1, Math.round(((peakPending - pendingTotal) / peakPending) * 100)),
-    );
+    const done = (peakPending - pendingTotal) / peakPending;
+    return Math.min(99, Math.max(1, Math.round(done * 100)));
   }
-  if (byTable.length > 0) {
-    const completedTables = byTable.filter((t) => t.pending === 0).length;
-    return Math.min(99, Math.round((completedTables / byTable.length) * 100));
-  }
-  return 0;
+  const finishedTables = byTable.filter((t) => t.pending === 0).length;
+  return Math.min(99, Math.round((finishedTables / Math.max(1, byTable.length)) * 100));
 }
 
-export function SecuritySection(): ReactElement {
-  const [peakPending, setPeakPending] = useState(0);
-
-  const query = useQuery({
-    queryKey: queryKeys.encryptionStatus(),
-    queryFn: ({ signal }) =>
-      api<OrganizationEncryptionResponse>("/api/organization/encryption", { signal }),
-    refetchInterval: (q) => ((q.state.data?.rotation.pendingTotal ?? 0) > 0 ? 5_000 : false),
-  });
-
-  const currentPending = query.data?.rotation.pendingTotal ?? 0;
-  if (currentPending > peakPending) {
-    setPeakPending(currentPending);
-  }
-
-  const refreshButton = (
-    <div style={{ marginTop: "8px" }}>
-      <Button
-        variant="ghost"
-        size="sm"
-        loading={query.isFetching && !query.isPending}
-        onClick={() => {
-          void query.refetch();
-        }}
-      >
-        <RefreshCw size={14} aria-hidden="true" />
-        Refresh
-      </Button>
-    </div>
-  );
-
-  if (query.isPending) {
-    return (
-      <SettingsSectionShell
-        id="security"
-        title="Security & Encryption"
-        description="Application-layer AES-256-GCM Field-Level Encryption (FLE), key rotation progress, search indexing privacy, and Single Mode boundaries."
-      >
-        <SkeletonLines lines={5} />
-      </SettingsSectionShell>
-    );
-  }
-
-  if (query.isError) {
-    return (
-      <SettingsSectionShell
-        id="security"
-        title="Security & Encryption"
-        description="Application-layer AES-256-GCM Field-Level Encryption (FLE), key rotation progress, search indexing privacy, and Single Mode boundaries."
-      >
-        <ErrorState
-          title="Could not load encryption status"
-          error={query.error}
-          onRetry={() => {
-            void query.refetch();
-          }}
-        />
-      </SettingsSectionShell>
-    );
-  }
-
-  const data = query.data;
-  const searchMeta = SEARCH_MODE_META[data.searchEncryptionMode];
-  const rotationPending = data.rotation.pendingTotal;
-  const rotationPercent = computeRotationPercent(
-    rotationPending,
-    peakPending,
-    data.rotation.byTable,
-  );
+function RotationProgress({
+  data,
+  peakPending,
+}: {
+  readonly data: OrganizationEncryptionResponse;
+  readonly peakPending: number;
+}): ReactElement {
+  const pending = data.rotation.pendingTotal;
+  const percent = computeRotationPercent(data.rotation, peakPending);
   const pendingTables = data.rotation.byTable.filter((row) => row.pending > 0);
 
   return (
-    <SettingsSectionShell
-      id="security"
-      title="Security & Encryption"
-      description="Application-layer AES-256-GCM Field-Level Encryption (FLE), key rotation progress, search indexing privacy, and Single Mode boundaries."
-      introExtra={refreshButton}
+    <div
+      className="fle-rotation-progress"
+      style={{
+        marginTop: "16px",
+        paddingTop: "14px",
+        borderTop: "1px solid var(--border-subtle)",
+      }}
+      data-testid="fle-rotation-progress"
     >
-      {/* FLE Status & Keyring */}
+      <div className="fle-rotation-meta">
+        <span>
+          Background key rotation to{" "}
+          <strong className="font-mono" style={{ color: "var(--fg-primary)" }}>
+            {data.activeKeyId}
+          </strong>{" "}
+          in progress ({pending} {pending === 1 ? "row" : "rows"} remaining)
+        </span>
+        <span>{percent}%</span>
+      </div>
+      <div
+        className="fle-rotation-track"
+        role="progressbar"
+        aria-label="Field-Level Encryption key rotation progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+      >
+        <div className="fle-rotation-fill" style={{ width: `${percent}%` }} />
+      </div>
+      <div className="fle-rotation-meta">
+        <span>Polling automatically every 5 seconds while rows are re-encrypting.</span>
+      </div>
+      <BadgeList values={pendingTables.map((entry) => `${entry.table}: ${entry.pending}`)} />
+    </div>
+  );
+}
+
+function SecurityDetails({
+  data,
+  peakPending,
+}: {
+  readonly data: OrganizationEncryptionResponse;
+  readonly peakPending: number;
+}): ReactElement {
+  const searchMeta = SEARCH_MODE_META[data.searchEncryptionMode];
+  const deploymentMeta = DEPLOYMENT_MODE_META[data.deploymentMode];
+
+  return (
+    <>
       <div className="card">
         <div className="card-header">
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <div className="row">
             <ShieldCheck size={18} aria-hidden="true" />
             <h3 className="card-title">Field-Level Encryption (FLE)</h3>
           </div>
           <Badge tone="green">Active — AES-256-GCM</Badge>
         </div>
 
-        <dl
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(140px, auto) minmax(0, 1fr)",
-            gap: "10px 16px",
-            margin: 0,
-            fontSize: "var(--text-ui)",
-          }}
-        >
-          <dt style={{ color: "var(--fg-secondary)", fontWeight: "var(--weight-bold)" }}>
-            Active key ID
-          </dt>
-          <dd style={{ margin: 0 }}>
-            <Badge tone="blue" style={{ fontFamily: "var(--font-mono)" }}>
-              {data.activeKeyId}
-            </Badge>
-          </dd>
+        <FactList
+          items={[
+            [
+              "Active key ID",
+              <Badge tone="blue" className="font-mono">
+                {data.activeKeyId}
+              </Badge>,
+            ],
+            [
+              "Configured keys",
+              <BadgeList
+                values={data.keyIds}
+                tone={(keyId) => (keyId === data.activeKeyId ? "green" : "neutral")}
+              />,
+            ],
+            [
+              "Retired keys",
+              data.retiredKeyIds.length > 0 ? (
+                <BadgeList values={data.retiredKeyIds} tone="amber" />
+              ) : (
+                <span className="body-copy">None</span>
+              ),
+            ],
+            [
+              "R2 attachment SSE-C",
+              <Badge tone={data.r2SsecEnabled ? "green" : "neutral"}>
+                {data.r2SsecEnabled ? "Enabled" : "Disabled"}
+              </Badge>,
+            ],
+          ]}
+        />
 
-          <dt style={{ color: "var(--fg-secondary)", fontWeight: "var(--weight-bold)" }}>
-            Configured keys
-          </dt>
-          <dd style={{ margin: 0, display: "flex", flexWrap: "wrap", gap: "6px" }}>
-            {data.keyIds.map((keyId) => (
-              <Badge
-                key={keyId}
-                tone={keyId === data.activeKeyId ? "green" : "neutral"}
-                style={{ fontFamily: "var(--font-mono)" }}
-              >
-                {keyId}
-              </Badge>
-            ))}
-          </dd>
-
-          <dt style={{ color: "var(--fg-secondary)", fontWeight: "var(--weight-bold)" }}>
-            Retired keys
-          </dt>
-          <dd style={{ margin: 0, display: "flex", flexWrap: "wrap", gap: "6px" }}>
-            {data.retiredKeyIds.length > 0 ? (
-              data.retiredKeyIds.map((keyId) => (
-                <Badge key={keyId} tone="amber" style={{ fontFamily: "var(--font-mono)" }}>
-                  {keyId}
-                </Badge>
-              ))
-            ) : (
-              <span style={{ color: "var(--fg-secondary)" }}>None</span>
-            )}
-          </dd>
-
-          <dt style={{ color: "var(--fg-secondary)", fontWeight: "var(--weight-bold)" }}>
-            R2 attachment SSE-C
-          </dt>
-          <dd style={{ margin: 0 }}>
-            <Badge tone={data.r2SsecEnabled ? "green" : "neutral"}>
-              {data.r2SsecEnabled ? "Enabled" : "Disabled"}
-            </Badge>
-          </dd>
-        </dl>
-
-        {rotationPending > 0 ? (
-          <div
-            className="fle-rotation-progress"
-            style={{
-              marginTop: "16px",
-              paddingTop: "14px",
-              borderTop: "1px solid var(--border-subtle)",
-            }}
-            data-testid="fle-rotation-progress"
-          >
-            <div className="fle-rotation-meta">
-              <span>
-                Background key rotation to{" "}
-                <strong style={{ fontFamily: "var(--font-mono)", color: "var(--fg-primary)" }}>
-                  {data.activeKeyId}
-                </strong>{" "}
-                in progress ({rotationPending} {rotationPending === 1 ? "row" : "rows"} remaining)
-              </span>
-              <span>{rotationPercent}%</span>
-            </div>
-            <div
-              className="fle-rotation-track"
-              role="progressbar"
-              aria-label="Field-Level Encryption key rotation progress"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={rotationPercent}
-            >
-              <div className="fle-rotation-fill" style={{ width: `${rotationPercent}%` }} />
-            </div>
-            <div className="fle-rotation-meta">
-              <span>Polling automatically every 5 seconds while rows are re-encrypting.</span>
-            </div>
-            {pendingTables.length > 0 ? (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "4px" }}>
-                {pendingTables.map((entry) => (
-                  <Badge
-                    key={entry.table}
-                    tone="neutral"
-                    style={{ fontFamily: "var(--font-mono)" }}
-                  >
-                    {entry.table}: {entry.pending}
-                  </Badge>
-                ))}
-              </div>
-            ) : null}
-          </div>
+        {data.rotation.pendingTotal > 0 ? (
+          <RotationProgress data={data} peakPending={peakPending} />
         ) : (
           <p className="field-hint" style={{ marginTop: "12px" }}>
-            All encrypted records are up to date on key{" "}
-            <code style={{ fontFamily: "var(--font-mono)" }}>{data.activeKeyId}</code>.
+            All encrypted records are up to date on key <code>{data.activeKeyId}</code>.
           </p>
         )}
       </div>
 
-      {/* Search Encryption Mode */}
       <div className="card">
         <div className="card-header">
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <div className="row">
             <Lock size={16} aria-hidden="true" />
             <h3 className="card-title">Search Encryption Mode</h3>
           </div>
-          <span className={searchMeta.pillClass}>{searchMeta.label}</span>
+          <span className={`search-mode-pill search-mode-pill--${searchMeta.pill}`}>
+            {searchMeta.label}
+          </span>
         </div>
-        <p style={{ fontSize: "var(--text-ui)", color: "var(--fg-secondary)", lineHeight: 1.5 }}>
+        <p className="body-copy" style={{ lineHeight: 1.5 }}>
           {searchMeta.detail}
         </p>
 
@@ -291,54 +209,68 @@ export function SecuritySection(): ReactElement {
               <span>
                 <strong>Plaintext FTS5 enabled:</strong> Ticket subjects and message bodies are
                 indexed in plaintext inside D1 FTS5 tables. Switch{" "}
-                <code style={{ fontFamily: "var(--font-mono)" }}>SEARCH_ENCRYPTION_MODE</code> to{" "}
-                <code style={{ fontFamily: "var(--font-mono)" }}>blind_tokens</code> or{" "}
-                <code style={{ fontFamily: "var(--font-mono)" }}>metadata_only</code> to eliminate
-                plaintext search indexes.
+                <code>SEARCH_ENCRYPTION_MODE</code> to <code>blind_tokens</code> or{" "}
+                <code>metadata_only</code> to eliminate plaintext search indexes.
               </span>
             </div>
           </div>
         ) : null}
       </div>
 
-      {/* Deployment Mode & Allowed Domains */}
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">Deployment Mode &amp; Allowed Inbox Domains</h3>
           <Badge tone={data.deploymentMode === "single_tenant" ? "green" : "blue"}>
-            {DEPLOYMENT_MODE_LABELS[data.deploymentMode]}
+            {deploymentMeta.label}
           </Badge>
         </div>
-        <p style={{ fontSize: "var(--text-ui)", color: "var(--fg-secondary)", lineHeight: 1.5 }}>
-          {data.deploymentMode === "single_tenant"
-            ? "Single Mode locks public signup automatically after first-owner bootstrap. New teammates join only via administrator invitations."
-            : data.deploymentMode === "invite_only"
-              ? "Invite-only mode disables public self-registration and requires explicit invitations."
-              : "Multi-tenant mode allows multiple organizations on this deployment."}
+        <p className="body-copy" style={{ lineHeight: 1.5 }}>
+          {deploymentMeta.detail}
         </p>
         <div style={{ marginTop: "12px" }}>
           <span className="field-label" style={{ display: "block", marginBottom: "6px" }}>
             Allowed Inbox Domains (ALLOWED_INBOX_DOMAINS)
           </span>
           {data.allowedInboxDomains.length > 0 ? (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-              {data.allowedInboxDomains.map((domain) => (
-                <Badge key={domain} tone="neutral" style={{ fontFamily: "var(--font-mono)" }}>
-                  {domain}
-                </Badge>
-              ))}
-            </div>
+            <BadgeList values={data.allowedInboxDomains} />
           ) : (
             <div className="banner banner--amber">
               <span>
-                No inbox domains configured. Set{" "}
-                <code style={{ fontFamily: "var(--font-mono)" }}>ALLOWED_INBOX_DOMAINS</code> in
-                your Worker configuration.
+                No inbox domains configured. Set <code>ALLOWED_INBOX_DOMAINS</code> in your Worker
+                configuration.
               </span>
             </div>
           )}
         </div>
       </div>
-    </SettingsSectionShell>
+    </>
+  );
+}
+
+export function SecuritySection(): ReactElement {
+  const [peakPending, setPeakPending] = useState(0);
+
+  const query = useQuery({
+    queryKey: ["encryption-status"],
+    queryFn: ({ signal }) =>
+      api<OrganizationEncryptionResponse>("/api/organization/encryption", { signal }),
+    refetchInterval: (q) => ((q.state.data?.rotation.pendingTotal ?? 0) > 0 ? 5_000 : false),
+  });
+
+  const currentPending = query.data?.rotation.pendingTotal ?? 0;
+  if (currentPending > peakPending) {
+    setPeakPending(currentPending);
+  }
+
+  return (
+    <SettingsQuerySection
+      id="security"
+      description="Application-layer AES-256-GCM Field-Level Encryption (FLE), key rotation progress, search indexing privacy, and Single Mode boundaries."
+      query={query}
+      errorTitle="Could not load encryption status"
+      refreshLabel="Refresh"
+    >
+      {(data) => <SecurityDetails data={data} peakPending={peakPending} />}
+    </SettingsQuerySection>
   );
 }
